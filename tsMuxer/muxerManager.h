@@ -3,6 +3,7 @@
 #ifndef MUXER_MANAGER_H_
 #define MUXER_MANAGER_H_
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -216,6 +217,7 @@ class MuxerManager final
     // --cut-pictures=cover: the time each video's key picture at or before --cut-start has, read before the mux by a
     // pass of its own over the sources (see muxerManager.cpp)
     void findCutKeyPictures();
+    std::string readCutPass(const std::function<bool(const MediaPacket&)>& onPacket) const;
     // --cut-pictures=cover: what the outputs that keep their own times are told once the start is known
     void applyCutOrigin();
     [[nodiscard]] int64_t cutKeyBefore(int64_t key) const;
@@ -232,6 +234,10 @@ class MuxerManager final
     [[nodiscard]] bool keepEditions() const { return m_keepEditions; }
     // Also a subTrack= split of an HEVC track that has no enhancement layer to split off.
     void checkTracksBeforeOutput();
+    // --cut-at-key: --cut-start moved to the main video's key picture at or before it (cover), or at or after it
+    // (inside). Called once the meta file is read and the job checked, before anything takes the cut: it reads the
+    // sources up to the cut.
+    void moveCutStartToKeyPicture();
     // Gives the LPCM readers the name of the output a disc or TS mux writes, for the refusal of a speaker layout
     void nameLpcmOutput(const std::vector<StreamInfo>& ci) const;
     void checkTimeshiftFitsClock();
@@ -270,6 +276,11 @@ class MuxerManager final
     bool m_cutLayersKnown = false;
     int64_t m_cutVideoStart = -1;
     bool m_cutCover = true;               // --cut-pictures
+    bool m_cutAtKey = false;              // --cut-at-key
+    bool m_cutMoved = false;              // --cut-at-key: --cut-start is at a key picture (moveCutStartToKeyPicture)
+    bool m_cutPastMainVideo = false;      // --cut-at-key, cover: the main video ends before --cut-start
+    bool m_cutKeySearched = false;        // --cut-at-key: moveCutStartToKeyPicture has run
+    bool m_cutFromZero = false;           // --cut-at-key at a key picture at 0: every track is kept from 0 (doMux)
     int m_cutMainVideo = -1;              // the stream index of the main video, the one a disc playlist follows
     std::map<int, int64_t> m_cutKeyFrom;  // cover: per video stream, the time of its key picture at or before the cut
     bool m_cutStartCovered = false;       // cover: the main video begins at its key picture at or before --cut-start

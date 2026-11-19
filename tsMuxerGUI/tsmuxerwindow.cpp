@@ -1368,6 +1368,7 @@ TsMuxerWindow::TsMuxerWindow()
     connect(ui->cutStartTimeEdit, &QTimeEdit::timeChanged, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->cutEndTimeEdit, &QTimeEdit::timeChanged, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->checkBoxCutInside, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
+    connect(ui->checkBoxCutAtKey, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->cutStartTimeEdit, &QTimeEdit::editingFinished, this, &TsMuxerWindow::checkCut);
     connect(ui->cutEndTimeEdit, &QTimeEdit::editingFinished, this, &TsMuxerWindow::checkCut);
     connect(ui->checkBoxCut, &QCheckBox::checkStateChanged, this, &TsMuxerWindow::checkCut);
@@ -7109,6 +7110,9 @@ QString TsMuxerWindow::getMuxOpts()
     // The video of a cut holds only the pictures shown inside it, as before 3.0.0
     if ((startCut > 0 || endCut > 0) && ui->checkBoxCut->isChecked() && ui->checkBoxCutInside->isChecked())
         rez += QString(" --cut-pictures=inside");
+    // Every track of the cut begins at a key picture, the sound and subtitles with the picture
+    if (startCut > 0 && ui->checkBoxCut->isChecked() && ui->checkBoxCutAtKey->isChecked())
+        rez += QString(" --cut-at-key");
 
     int vbvLen = ui->editVBVLen->value();
     if (vbvLen > 0)
@@ -8885,6 +8889,7 @@ void TsMuxerWindow::onSplitCutParamsChanged()
     ui->cutStartTimeEdit->setEnabled(ui->checkBoxCut->isChecked());
     ui->cutEndTimeEdit->setEnabled(ui->checkBoxCut->isChecked());
     ui->checkBoxCutInside->setEnabled(ui->checkBoxCut->isChecked());
+    ui->checkBoxCutAtKey->setEnabled(ui->checkBoxCut->isChecked());
     updateMetaLines();
 }
 

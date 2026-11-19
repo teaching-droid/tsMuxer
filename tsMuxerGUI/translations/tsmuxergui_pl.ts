@@ -3372,6 +3372,16 @@
         <translation>Gdy zaznaczone, wideo cięcia zawiera tylko obrazy pokazywane między jego początkiem a końcem, jak we wcześniejszych wersjach: obrazy od początku do następnego obrazu kluczowego są tracone, podobnie jak te pokazywane tuż przed końcem. Gdy odznaczone, wideo zaczyna się od obrazu kluczowego przed początkiem, a na płycie Blu-ray lub AVCHD zachowuje także obrazy potrzebne do końca. Płyta odtwarza tylko cięcie; wyjście TS, M2TS lub Matroska pokazuje także obrazy przed początkiem i kończy się tak jak przy zaznaczonym polu.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Zacznij każdą ścieżkę od obrazu kluczowego</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Gdy zaznaczone, każda ścieżka cięcia zaczyna się od obrazu kluczowego wideo: dźwięk i napisy zaczynają się razem z obrazem. Jest to obraz kluczowy przed początkiem albo, przy zaznaczonym polu powyżej, pierwszy po nim. Gdy odznaczone, dźwięk i napisy zaczynają się na początku cięcia, a obraz do jednej grupy obrazów przed nimi lub po nich.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Początek</translation>

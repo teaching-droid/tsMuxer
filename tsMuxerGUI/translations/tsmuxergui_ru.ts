@@ -3480,6 +3480,16 @@ Build the ISO anyway?</source>
         <translation>Если отмечено, видео фрагмента содержит только кадры, показываемые между его началом и концом, как в прежних версиях: кадры от начала до следующего ключевого кадра теряются, как и кадры, показываемые непосредственно перед концом. Если не отмечено, видео начинается с ключевого кадра перед началом, а на диске Blu-ray или AVCHD также сохраняет кадры, нужные для конца. Диск воспроизводит только фрагмент; вывод TS, M2TS или Matroska показывает и кадры перед началом, а заканчивается так же, как при отмеченном флажке.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Начинать все дорожки с ключевого кадра</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Если отмечено, все дорожки фрагмента начинаются с ключевого кадра видео: звук и субтитры начинаются вместе с изображением. Это ключевой кадр перед началом или, при отмеченном флажке выше, первый после него. Если не отмечено, звук и субтитры начинаются в начале фрагмента, а изображение — до одной группы кадров до или после них.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Начало</translation>

@@ -3480,6 +3480,16 @@ Build the ISO anyway?</source>
         <translation>チェックすると、カットの映像には開始から終了までの間に表示されるピクチャーだけが入ります（以前のバージョンと同じ）。開始から次のキーピクチャーまでのピクチャーと、終了の直前に表示されるピクチャーは失われます。チェックしないと、映像は開始の前のキーピクチャーから始まり、Blu-ray または AVCHD のディスクでは終了に必要なピクチャーも残ります。ディスクはカットの範囲だけを再生しますが、TS、M2TS、Matroska の出力では開始の前のピクチャーも表示され、終了はチェックしたときと同じになります。</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>すべてのトラックをキーピクチャーから始める</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>チェックすると、カットのすべてのトラックが映像のキーピクチャーから始まります。音声と字幕は映像と同時に始まります。開始の前のキーピクチャー、または上のボックスをチェックしたときは開始の後の最初のキーピクチャーです。チェックしないと、音声と字幕はカットの開始から始まり、映像はその前後最大 1 グループ分ずれます。</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>開始</translation>

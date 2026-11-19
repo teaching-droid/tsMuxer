@@ -3372,6 +3372,16 @@
         <translation>선택하면 이전 버전처럼, 잘라낸 구간의 비디오에는 시작과 끝 사이에 표시되는 픽처만 남습니다: 시작부터 다음 키 픽처까지의 픽처와 끝 직전에 표시되는 픽처는 손실됩니다. 선택하지 않으면 비디오가 시작 앞의 키 픽처에서 시작하며, Blu-ray 또는 AVCHD 디스크에서는 끝 부분에 필요한 픽처도 유지합니다. 디스크는 잘라낸 구간만 재생합니다. TS, M2TS 또는 Matroska 출력은 시작 앞의 픽처도 표시하며, 끝은 상자를 선택한 경우와 같습니다.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>모든 트랙을 키 픽처에서 시작</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>선택하면 잘라낸 구간의 모든 트랙이 비디오의 키 픽처에서 시작합니다: 소리와 자막이 픽처와 함께 시작합니다. 시작 앞의 키 픽처이며, 위 상자를 선택하면 시작 뒤의 첫 키 픽처입니다. 선택하지 않으면 소리와 자막은 잘라낸 구간의 시작에서 시작하고, 픽처는 그 앞이나 뒤로 최대 한 픽처 그룹만큼 어긋납니다.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>시작</translation>
