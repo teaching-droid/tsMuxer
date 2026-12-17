@@ -17,6 +17,11 @@
 // summary at the end says how each job ended.
 namespace batch
 {
+// The variable that tells a job of a batch which process runs it: the job stops when that one ends (main.cpp,
+// watchBatchParent)
+inline constexpr wchar_t BATCH_PARENT[] = L"TSMUXER_BATCH_PARENT";
+inline constexpr char BATCH_PARENT_NAME[] = "TSMUXER_BATCH_PARENT";
+
 // One line of a job list as the arguments it holds: split at spaces and tabs, a part in double quotes kept whole,
 // the quotes taken off. An empty line, and a line that begins with #, give none.
 std::vector<std::string> splitJobLine(const std::string& line);

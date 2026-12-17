@@ -22,6 +22,8 @@
 #include <sstream>
 #include <thread>
 
+#include "tsDemuxer.h"
+#include "vodCoreException.h"
 #include "vod_common.h"
 
 #ifdef _WIN32
@@ -62,6 +64,7 @@ std::streambuf* consoleErr = nullptr;
 std::vector<std::string> folders;  // the folders left out of paths, longest first
 std::vector<std::string> sources;
 std::string metaName;
+bool sourceInPlaceOfMeta = false;  // two names were given, and the first is a source: a mux without a meta file
 std::string outputName;
 bool inMessages = false;   // the last section written is that of the messages
 bool hadMessages = false;  // a section of messages was written before
@@ -89,20 +92,29 @@ constexpr char LINE_END[] = "\r\n";  // the Notepad of Windows 7 shows a file of
 constexpr char LINE_END[] = "\n";
 #endif
 
+// ** A NAME THAT IS NOT UTF-8 IS A NAME TOO. ** On Windows the path of a name was made from its bytes as UTF-8, which
+// ends with an exception for bytes that are none: a meta file saved in the code page of the system, with a letter
+// outside ASCII in the name of a source, a font or a chapter file. Nothing caught it, and a run with --report ended
+// there, without a line and without its report. The path is made as a file is opened (toWide): from UTF-8, and from the
+// code page of the system for a name that is not UTF-8. The other way a path is turned into text as the names of
+// files are (toUtf8), which has a sign for what UTF-8 cannot hold where the first way ended with an exception.
 std::filesystem::path fsPath(const std::string& utf8)
 {
 #ifdef _WIN32
-    const std::string p = windowsPath(utf8);
+    return {toWide(windowsPath(utf8)).data()};
 #else
-    const std::string& p = utf8;
+    return {std::u8string(utf8.begin(), utf8.end())};
 #endif
-    return {std::u8string(p.begin(), p.end())};
 }
 
 std::string utf8(const std::filesystem::path& p)
 {
+#ifdef _WIN32
+    return toUtf8(p.c_str());
+#else
     const std::u8string s = p.u8string();
     return {s.begin(), s.end()};
+#endif
 }
 
 bool isSep(const char c)
@@ -140,6 +152,9 @@ bool folderAt(const std::string& line, const size_t pos, const std::string& fold
 // folder or a file keeps its letters
 bool pathStart(const std::string& line, const size_t i)
 {
+    // a byte order mark the run keeps (a second one at a line's start) is printed in front of the path
+    if (i >= 3 && line.compare(i - 3, 3, "\xEF\xBB\xBF") == 0)
+        return true;
     const unsigned char before = i == 0 ? ' ' : static_cast<unsigned char>(line[i - 1]);
     return !std::isalnum(before) && before != '_' && before != '-' && before != '.' && before < 0x80;
 }
@@ -441,8 +456,11 @@ void addFile(const std::string& path, const std::string& kind)
             name = parts[k - 1];
             disc = discFolder = true;
         }
+    // Only a source can be a disc folder. Any other name asks nothing of the disk: for a network path of a server
+    // that does not answer, each question took seconds. Nor does a pipe (on Windows the question takes its connection).
     std::error_code ec;
-    const bool folder = std::filesystem::is_directory(fsPath(path), ec);
+    const bool folder =
+        kind == "source" && !TSDemuxer::isStreamFile(path) && std::filesystem::is_directory(fsPath(path), ec);
     if (!disc && !parts.empty())
     {
         name = parts.back();
@@ -488,11 +506,15 @@ void addMetaNames(const std::string& line)
         }
 }
 
-void writeLine(const std::string& line)
+// A line of the report: its own words (own, ownAfter) as they are, and between them what the run or a file gave, with
+// its folders left out and its names replaced. No name is looked for in the report's own words: a word of a text taken
+// for a name, as "1" of "2/1", turned "Exit code: 1" into "Exit code: <file1>".
+void writeLine(const std::string& line, const std::string& own = std::string(),
+               const std::string& ownAfter = std::string())
 {
     if (out == nullptr)
         return;
-    const std::string s = redactFields(replaceNames(shortenPaths(line)));
+    const std::string s = own + (line.empty() ? line : redactFields(replaceNames(shortenPaths(line)))) + ownAfter;
     std::fwrite(s.data(), 1, s.size(), out);
     std::fputs(LINE_END, out);
     std::fflush(out);  // a run that crashes keeps every line written so far
@@ -506,7 +528,7 @@ void record(const unsigned level, const bool onScreen, const std::string& text)
     {
         // a section of its own, the tracks or a listing, came in between
         writeLine("");
-        writeLine(hadMessages ? "== Messages, continued" : "== Messages");
+        writeLine("", hadMessages ? "== Messages, continued" : "== Messages");
         inMessages = hadMessages = true;
     }
     char tag = level <= LT_ERROR ? 'E' : level == LT_WARN ? 'W' : level == LT_INFO ? 'I' : 'D';
@@ -519,7 +541,7 @@ void record(const unsigned level, const bool onScreen, const std::string& text)
     bool first = true;
     while (std::getline(lines, line) || first)
     {
-        writeLine((first ? std::string(head) : std::string(std::strlen(head), ' ')) + line);
+        writeLine(line, first ? std::string(head) : std::string(std::strlen(head), ' '));
         first = false;
     }
 }
@@ -639,8 +661,9 @@ std::string quoted(const std::string& arg)
 
 // The names of the sources on the lines of a meta file: the second field, one name or several joined with "+", each
 // in quotes or not. Every quoted text with a slash names a path too (a chapter file, a font) and has its folder left
-// out.
-void readMeta(const std::string& text)
+// out. Of a text that is no meta file (takeSources false) the same names are hidden, as the run opens the first of
+// them, but they are no sources of the report.
+void readMeta(const std::string& text, const bool takeSources = true)
 {
     std::istringstream lines(text);
     std::string line;
@@ -704,7 +727,8 @@ void readMeta(const std::string& text)
             }
             if (!name.empty() && std::find(sources.begin(), sources.end(), name) == sources.end())
             {
-                sources.push_back(name);
+                if (takeSources)
+                    sources.push_back(name);
                 addPath(name);
                 addFile(name, "source");
             }
@@ -714,6 +738,142 @@ void readMeta(const std::string& text)
         }
     }
     for (const std::string& f : otherFiles) addFile(f, "file");
+}
+
+// A line as the run reads it (TextFile::readLine) has no byte order mark of UTF-8 at its start: one is taken off every
+// line, not only the text's first, as a text joined from files saved with one has it in front of each part
+void dropBom(std::string& line)
+{
+    if (line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+        line.erase(0, 3);
+}
+
+// Whether a text has a line of a meta file: a MUXOPT line, or a track line, whose first field names a codec (V_, A_ or
+// S_; the codec in either case, as the run takes it) and is followed by a comma. A line ends at CR as well, as the run
+// reads it.
+bool hasMetaLine(std::string text)
+{
+    std::replace(text.begin(), text.end(), '\r', '\n');
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        dropBom(line);
+        std::replace(line.begin(), line.end(), '\t', ' ');
+        const std::string t = trimStr(line);
+        if (strStartWith(t, "MUXOPT"))
+            return true;
+        const char kind = t.empty() ? '\0' : static_cast<char>(std::toupper(static_cast<unsigned char>(t[0])));
+        if (t.size() > 2 && (kind == 'V' || kind == 'A' || kind == 'S') && t[1] == '_' &&
+            t.find(',') != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+// How the lines of a text end, as the run reads them: CR LF, a CR alone or an LF alone
+std::string lineEndsText(const std::string& text)
+{
+    size_t crlf = 0, cr = 0, lf = 0;
+    for (size_t i = 0; i < text.size(); ++i)
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
+        {
+            ++crlf;
+            ++i;
+        }
+        else if (text[i] == '\r')
+            ++cr;
+        else if (text[i] == '\n')
+            ++lf;
+    if ((crlf > 0) + (cr > 0) + (lf > 0) > 1)
+        return ", lines ended in more than one way (CR LF, CR, LF)";
+    return crlf > 0 ? ", lines ended CR LF" : cr > 0 ? ", lines ended CR" : ", lines ended LF";
+}
+
+// The text with every line ended by an LF: a CR LF and a CR alone end a line as well, as the run reads them
+std::string endedByLf(const std::string& text)
+{
+    std::string r;
+    r.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i)
+        if (text[i] != '\r')
+            r += text[i];
+        else
+        {
+            r += '\n';
+            if (i + 1 < text.size() && text[i + 1] == '\n')
+                ++i;
+        }
+    return r;
+}
+
+// Bytes no text holds: a control character other than TAB, LF, FF, CR and the end mark of old DOS texts (1A)
+bool holdsNoText(const std::string& text)
+{
+    return std::any_of(text.begin(), text.end(),
+                       [](const char c)
+                       {
+                           const auto u = static_cast<unsigned char>(c);
+                           return (u < 0x20 && u != '\t' && u != '\n' && u != '\f' && u != '\r' && u != 0x1A) ||
+                                  u == 0x7F;
+                       });
+}
+
+// Every word of a text that holds a slash is taken for a path: its folder is left out and its name replaced, as a
+// source's are. A name of one or two characters ("1" of "2/1", "or" of "and/or") is no name: it would be matched in
+// too many other words.
+void hidePaths(const std::string& text)
+{
+    std::string word;
+    for (size_t i = 0; i <= text.size(); ++i)
+    {
+        // a byte order mark at the start of a line is a separator: the run reads the line without it. Anywhere else it
+        // stays inside the word, as the run gives it.
+        const bool bom = (i == 0 || text[i - 1] == '\n') && text.compare(i, 3, "\xEF\xBB\xBF") == 0;
+        if (bom)
+            i += 2;
+        const char c = bom || i >= text.size() ? ' ' : text[i];
+        if (std::strchr(" \t\r\n\"',;=()<>[]", c) == nullptr)  // the terminator of the string is a separator as well
+        {
+            word += c;
+            continue;
+        }
+        if (const size_t sep = word.find_last_of("/\\"); sep != std::string::npos)
+        {
+            addPath(word);
+            if (word.size() - sep - 1 >= 3)
+                addFile(word, "file");
+        }
+        word.clear();
+    }
+}
+
+// The line the run reads first of a text whose lines end with an LF (endedByLf): as the meta file is read, empty lines
+// are stepped over, a byte order mark at the start of a line is taken off (a line of nothing else ends the reading), a
+// tab outside quotes is a space, and comments (#) and MUXOPT lines are stepped over. The run's message about it gives
+// that line whole.
+std::string firstRunLine(const std::string& text)
+{
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        if (line.empty())
+            continue;
+        dropBom(line);
+        if (line.empty())
+            return {};
+        bool quoted = false;
+        for (char& c : line)
+            if (c == '"')
+                quoted = !quoted;
+            else if (c == '\t' && !quoted)
+                c = ' ';
+        const std::string t = trimStr(line);
+        if (!t.empty() && t[0] != '#' && !strStartWith(t, "MUXOPT"))
+            return t;
+    }
+    return {};
 }
 
 std::string hexBytes(const uint8_t* data, const int n)
@@ -726,8 +886,35 @@ std::string hexBytes(const uint8_t* data, const int n)
 
 // What a source is: its size and its first bytes, which tell the kind of file where its name does not. A file inside
 // a disc image is opened as the mux opens it.
+// ** A FILE THE REPORT CANNOT OPEN IS SAID, WITH THE REASON. ** The open of a name inside a disc image that cannot
+// be read (an image that is cut off, or no image at all) ends with an error of its own, not with "no". In the
+// report's start nothing took that error: the run ended there, in the middle of the report, where without --report
+// it says the reason and ends with its exit code. The report takes the error of the open, writes its words beside
+// the name, and the run goes on to say them itself.
+bool openForReport(File& file, const std::string& name, std::string& why)
+{
+    why.clear();
+    try
+    {
+        return file.open(name.c_str(), File::ofRead);
+    }
+    catch (const std::runtime_error& e)  // what an open ends with; nothing else is taken
+    {
+        why = e.what();
+        return false;
+    }
+}
+
 void describeSource(const std::string& name)
 {
+    // ** A PIPE IS NOT OPENED FOR THE REPORT. ** A pipe or a device named as a source (a FIFO, a named pipe) was
+    // opened here to show its size and first bytes: the report waited for a writer for ever, or took the data, before
+    // the mux could refuse it (4.0.0 too). It is named as one, and not opened.
+    if (TSDemuxer::isStreamFile(name))
+    {
+        text(name + ": a pipe or a device, not opened");
+        return;
+    }
     std::error_code ec;
     if (std::filesystem::is_directory(fsPath(name), ec))
     {
@@ -735,9 +922,9 @@ void describeSource(const std::string& name)
         return;
     }
     File file;
-    if (!file.open(name.c_str(), File::ofRead))
+    if (std::string why; !openForReport(file, name, why))
     {
-        text(name + ": cannot be opened");
+        text(name + ": cannot be opened" + (why.empty() ? "" : ": " + why));
         return;
     }
     const int64_t size = file.size();
@@ -851,6 +1038,8 @@ namespace
 // does, and by the full path for a name that is not there yet, as an output.
 bool reportHolds(const std::string& name)
 {
+    if (TSDemuxer::isStreamFile(name))
+        return false;  // a pipe is no report, and to compare it opens it (on Windows takes its connection)
     std::error_code ec;
     if (std::filesystem::equivalent(fsPath(reportName), fsPath(name), ec) && !ec)
         return true;
@@ -874,14 +1063,15 @@ bool reportHolds(const std::string& name)
 // ** A REPORT NEVER TAKES THE PLACE OF A FILE OF THE JOB. ** Opening the report empties its file. It was opened first
 // of all, so a report named as a source or a meta file took that file away before the job began, and one named as the
 // output ended up as neither. The files are opened here, with the sources known, as an output named as a source is
-// refused.
-bool openFiles(const std::vector<std::string>& names)
+// refused. Such a name is a fault of the command line (exit code 1), as an output named as a source is; it ended with
+// 3, the code of a report that cannot be written.
+int openFiles(const std::vector<std::string>& names)
 {
     for (const std::string& name : names)
         if (reportHolds(name))
         {
             std::cerr << "--report names a file of the job: " << name << ". Give the report another name." << std::endl;
-            return false;
+            return ExitCode::Usage;
         }
 #ifdef _WIN32
     out = _wfopen(toWide(windowsPath(reportName)).data(), L"wb");
@@ -891,7 +1081,7 @@ bool openFiles(const std::vector<std::string>& names)
     if (out == nullptr)
     {
         std::cerr << "The report " << reportName << " cannot be written: " << std::strerror(errno) << std::endl;
-        return false;
+        return ExitCode::Output;
     }
     if (framesAsked)
     {
@@ -907,7 +1097,7 @@ bool openFiles(const std::vector<std::string>& names)
                       << std::endl;
             std::fclose(out);
             out = nullptr;
-            return false;
+            return ExitCode::Output;
         }
         std::fputs(
             "kind	part	packet	PID	track	key	PTS	DTS	time_s	bytes	PCR	"
@@ -917,7 +1107,23 @@ bool openFiles(const std::vector<std::string>& names)
         std::fputs(LINE_END, framesOut);
         framesActive = true;
     }
-    return true;
+    return ExitCode::Done;
+}
+
+// A line of the report's own words, indented as text() indents them
+void ownText(const std::string& line)
+{
+    const std::lock_guard<std::recursive_mutex> guard(lock);
+    writeLine("", "  " + line);
+}
+
+// A section of the report's own, its title in its own words; a name after it (the meta file's) is replaced
+void ownSection(const std::string& title, const std::string& name = std::string())
+{
+    const std::lock_guard<std::recursive_mutex> guard(lock);
+    inMessages = false;
+    writeLine("");
+    writeLine(name, "== " + title);
 }
 }  // namespace
 
@@ -998,10 +1204,24 @@ bool takeOptions(int& argc, char** argv)
     return true;
 }
 
-bool writeStart(const int argc, char** argv)
+// The run's own question about the first name, which opens it: an error of that open is "no" here, and the run says
+// it when it opens the name itself
+bool asked(bool (*const sourceNotMeta)(const std::string&), const std::string& name)
+{
+    try
+    {
+        return sourceNotMeta(name);
+    }
+    catch (const std::runtime_error&)
+    {
+        return false;
+    }
+}
+
+int writeStart(const int argc, char** argv, bool (*const sourceNotMeta)(const std::string&))
 {
     if (!active)
-        return true;
+        return ExitCode::Done;
     // The folders first, so every line below is written without them
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i)
@@ -1025,6 +1245,14 @@ bool writeStart(const int argc, char** argv)
                 addFile(value, "file");
             }
     std::string metaText;
+    bool metaNotRead = false;
+    bool metaNoLines = false;   // a text with no line of a meta file: only its start is shown
+    bool metaNoText = false;    // ... and bytes that are no text: nothing of it is shown
+    int64_t metaSize = 0;       // of the whole file
+    std::string metaLineEnds;   // how its lines end
+    size_t metaShown = 0;       // of such a text, the bytes shown
+    bool metaCut = false;       // only the start of the file is in metaText
+    std::string metaNotOpened;  // why the first name could not be opened, where its open ended with a reason
     if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--bdmv-to-iso") == 0; }) &&
         positional.size() == 2)
     {
@@ -1046,22 +1274,86 @@ bool writeStart(const int argc, char** argv)
             addFile(outputName, "output");
         }
     }
+    // ** A SOURCE IN PLACE OF THE META FILE IS A SOURCE HERE TOO. ** The first of two names was read as a meta file
+    // whatever it was. Of a source given in its place (tsMuxeR film.ts out.ts) the first megabyte went into the report
+    // as the text of a meta file, and what stood behind a comma in it as the names of thousands of sources, each
+    // "cannot be opened" and each with a listing of its own: a report of the bytes it is there to keep out, and on
+    // Windows the run ended at the first of those names that was not UTF-8. Such a name is the one source of the run,
+    // as the run takes it; the meta file made for it is in the messages, where the run shows it.
+    else if (positional.size() == 2 && sourceNotMeta != nullptr && asked(sourceNotMeta, positional[0]))
+    {
+        sourceInPlaceOfMeta = true;
+        sources.push_back(positional[0]);
+        outputName = positional[1];
+        addFile(positional[0], "source");
+        addFile(outputName, "output");
+    }
     else if (positional.size() == 2)
     {
         metaName = positional[0];
         outputName = positional[1];
         addFile(metaName, "meta file");
         addFile(outputName, "output");
+        // ** A TEXT SUBTITLE FILE IN PLACE OF THE META FILE IS NOT READ AS ONE. ** The run refuses such a first name
+        // (.srt, .vtt, .ass, .ssa) as no meta file. The report read it as one all the same: up to a megabyte of the
+        // subtitles under "Meta file", and what stood behind a comma in them as the names of sources. It is named
+        // as the file given, and not read.
+        const std::string ext = strToLowerCase(extractFileExt(metaName));
+        metaNotRead = ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa";
         File file;
-        if (file.open(metaName.c_str(), File::ofRead))
+        if (!metaNotRead && openForReport(file, metaName, metaNotOpened))
         {
             const int64_t size = file.size();
             metaText.resize(static_cast<size_t>(std::clamp<int64_t>(size, 0, 1 << 20)));
             const int n = file.read(metaText.data(), static_cast<uint32_t>(metaText.size()));
             metaText.resize(static_cast<size_t>((std::max)(n, 0)));
+            metaSize = (std::max)(size, static_cast<int64_t>(metaText.size()));
+            metaCut = metaSize > static_cast<int64_t>(metaText.size());
             file.close();
         }
-        readMeta(metaText);
+        // ** A TEXT THAT IS NO META FILE GIVES NO SOURCES. ** Any other text given as the first of two names (a letter,
+        // a table, a log) went into the report whole as the meta file, and what stood behind a comma on each of its
+        // lines as the name of a source, each "cannot be opened" and each with a listing after the run, which itself
+        // stops at the first line. A text with no MUXOPT line and no track line gives no sources; its names are
+        // hidden as before. Only its start is shown (20 lines, 4 KB, cut where a character ends), enough to see what a
+        // meta file with a mistake in every line was meant to be, with every word that holds a slash hidden as a
+        // path; of a file with bytes that are no text, nothing. A line ends at a CR alone as well, as the run reads
+        // it. A meta file saved in UTF-16 is read as before: the run says what it is.
+        const bool utf16 = metaText.size() >= 2 && ((metaText[0] == '\xFF' && metaText[1] == '\xFE') ||
+                                                    (metaText[0] == '\xFE' && metaText[1] == '\xFF'));
+        if (utf16)
+            metaLineEnds =
+                std::count(metaText.begin(), metaText.end(), '\r') > 0 ? ", lines ended CR LF" : ", lines ended LF";
+        else
+        {
+            metaLineEnds = lineEndsText(metaText);
+            metaText = endedByLf(metaText);
+        }
+        metaNoLines = !metaText.empty() && !utf16 && !hasMetaLine(metaText);
+        metaNoText = metaNoLines && holdsNoText(metaText);
+        if (!metaNoLines)
+            readMeta(metaText);
+        else
+        {
+            const std::string first = firstRunLine(metaText);
+            const size_t bom = strStartWith(metaText, "\xEF\xBB\xBF") ? 3 : 0;
+            size_t cut = metaNoText ? bom : (std::min)(metaText.size(), bom + 4096);
+            while (cut > bom && cut < metaText.size() && (static_cast<unsigned char>(metaText[cut]) & 0xC0) == 0x80)
+                --cut;
+            for (size_t i = bom, lines = 0; i < cut; ++i)
+                if (metaText[i] == '\n' && ++lines == 20)
+                    cut = i + 1;
+            metaCut = metaCut || cut < metaText.size();
+            metaText.resize(cut);
+            metaShown = cut - bom;
+            // The names of what is shown, and of the line the run reads first, whatever bytes the text holds and
+            // wherever that line stands: the run's message gives it whole. Nothing else of the text comes into the
+            // report.
+            const std::string shown = metaText.substr(bom);
+            readMeta(shown + "\n" + first, false);
+            hidePaths(shown);
+            hidePaths(first.substr(0, 16384));
+        }
     }
     else if (positional.size() == 1)
     {
@@ -1074,46 +1366,49 @@ bool writeStart(const int argc, char** argv)
     for (int i = 1; i < argc; ++i)
         if (strStartWith(argv[i], "--add-report="))
             jobFiles.push_back(unquoteStr(argv[i] + 13));
-    if (!openFiles(jobFiles))
+    if (const int code = openFiles(jobFiles); code != ExitCode::Done)
     {
         active = false;
-        return false;
+        return code;
     }
 
-    writeLine("tsMuxeR diagnostic report");
-    writeLine("Version: " TSMUXER_VERSION);
-    writeLine("Build: " + buildText());
-    writeLine("System: " + systemText());
-    writeLine("Processors: " + std::to_string(std::thread::hardware_concurrency()) + "; memory: " + memoryText());
-    writeLine("Started: " + localTime());
-    writeLine(keepPaths   ? "Paths: as given (--report-full-paths)"
-              : keepNames ? "Paths: folders left out, \"<folder>\" for one alone; names as given (--report-keep-names)"
-                          : "Paths: folders left out, \"<folder>\" for one alone; the names of files, titles, track "
-                            "names and chapter names replaced by placeholders, described under Names");
-    writeLine(
-        "Lines: seconds since the start, then E error, W warning, I information, D detail; a lower-case letter "
-        "marks a line that was not shown on the screen");
+    writeLine("", "tsMuxeR diagnostic report");
+    writeLine("", "Version: " TSMUXER_VERSION);
+    writeLine("", "Build: " + buildText());
+    writeLine("", "System: " + systemText());
+    writeLine("", "Processors: " + std::to_string(std::thread::hardware_concurrency()) + "; memory: " + memoryText());
+    writeLine("", "Started: " + localTime());
+    writeLine("", keepPaths ? "Paths: as given (--report-full-paths)"
+                  : keepNames
+                      ? "Paths: folders left out, \"<folder>\" for one alone; names as given (--report-keep-names)"
+                      : "Paths: folders left out, \"<folder>\" for one alone; the names of files, titles, track "
+                        "names and chapter names replaced by placeholders, described under Names");
+    writeLine("",
+              "Lines: seconds since the start, then E error, W warning, I information, D detail; a lower-case letter "
+              "marks a line that was not shown on the screen");
     if (framesActive)
     {
         std::string range = "the whole output";
         if (framesFrom >= 0 || framesTo >= 0)
             range = "from " + (framesFrom >= 0 ? doubleToStr(framesFrom, 3) + " s" : std::string("the start")) +
                     " to " + (framesTo >= 0 ? doubleToStr(framesTo, 3) + " s" : std::string("the end"));
-        writeLine("Frames: " + framesName + ", " + range +
-                  ". kind pes: a PES of a transport stream mux (part = output file of a split, packet = its first "
-                  "packet in that file, PTS/DTS/PCR in 90 kHz, early_ms = DTS minus the clock when it was written). "
-                  "kind buffer: an MPEG-2 picture taken out of the decoder's buffer at its DTS (EB_bytes = the "
-                  "buffer then, early_ms = how long its first byte waited, late = not whole in time).");
+        writeLine(
+            framesName, "Frames: ",
+            ", " + range +
+                ". kind pes: a PES of a transport stream mux (part = output file of a split, packet = its first "
+                "packet in that file, PTS/DTS/PCR in 90 kHz, early_ms = DTS minus the clock when it was written). "
+                "kind buffer: an MPEG-2 picture taken out of the decoder's buffer at its DTS (EB_bytes = the "
+                "buffer then, early_ms = how long its first byte waited, late = not whole in time).");
     }
 
     if (!keepNames && !filesInOrder.empty())
     {
         // What the placeholders keep of each name: what problems with names depend on, and what tsMuxeR takes from a
         // name. Written through the same rules, each name here is its placeholder.
-        section("Names");
+        ownSection("Names");
         for (const NamedFile& f : filesInOrder)
         {
-            std::string line = f.name + ": the name " + nameInfo(f.name);
+            std::string line = f.placeholder + f.name.substr(f.stem.size()) + ": the name " + nameInfo(f.name);
             if (f.name.find(' ') != std::string::npos)
                 line += ", with spaces";
             if (const std::string lang = f.source ? langFromFileName(f.name) : std::string(); !lang.empty())
@@ -1128,22 +1423,32 @@ bool writeStart(const int argc, char** argv)
                 if (networkPath(absolute, 0))
                     line += ", on a network share";
             }
-            text(line);
+            ownText(line);
         }
     }
 
-    section("Command line");
+    ownSection("Command line");
     std::string line = "tsMuxeR";
     for (int i = 1; i < argc; ++i) line += " " + quoted(argv[i]);
     text(line);
 
     if (!metaName.empty())
     {
-        section("Meta file " + metaName);
+        ownSection("Meta file ", metaName);
         const bool bom = strStartWith(metaText, "\xEF\xBB\xBF");
-        const size_t crlf = std::count(metaText.begin(), metaText.end(), '\r');
-        text(std::to_string(metaText.size()) + " bytes" + (bom ? ", UTF-8 with a byte order mark" : "") +
-             (crlf > 0 ? ", lines ended CR LF" : ", lines ended LF"));
+        std::string kind;
+        if (metaNoText)
+            kind = "; no MUXOPT line and no track line, and bytes that are no text: not shown";
+        else if (metaNoLines)
+            kind = "; no MUXOPT line and no track line: no meta file, so no sources are described" +
+                   (metaCut ? "; the first " + std::to_string(metaShown) + " bytes:" : std::string());
+        if (metaNotRead)
+            ownText("a text subtitle file, which is no meta file: not read");
+        else if (!metaNotOpened.empty())
+            text("cannot be opened: " + metaNotOpened);
+        else
+            ownText(std::to_string(metaSize) + " bytes" + (bom ? ", UTF-8 with a byte order mark" : "") +
+                    (metaNoText ? std::string() : metaLineEnds) + kind);
         std::istringstream lines(bom ? metaText.substr(3) : metaText);
         while (std::getline(lines, line))
         {
@@ -1154,21 +1459,22 @@ bool writeStart(const int argc, char** argv)
     }
     if (!sources.empty())
     {
-        section("Sources");
+        ownSection("Sources");
         for (const std::string& s : sources) describeSource(s);
     }
-    return true;
+    return ExitCode::Done;
 }
 
 void trace(const unsigned level, const int errIndex, const std::string& text)
 {
-    // printed exactly as LTRACE prints without a report
+    // printed exactly as LTRACE prints without a report: the line and its line end in one piece, so that a line of the
+    // other output does not come between them where both outputs go to one file
     if ((errIndex & 2) != 0)
     {
         if (level <= LT_WARN)
-            std::cerr << text << std::endl;
+            std::cerr << text + '\n' << std::flush;
         else if (level == LT_INFO)
-            std::cout << text << std::endl;
+            std::cout << text + '\n' << std::flush;
         if (level <= LT_INFO)
             sLastMsg = true;
     }
@@ -1181,6 +1487,18 @@ void trace(const unsigned level, const int errIndex, const std::string& text)
         diagReport::text(full);
     else
         record(level, onScreen, full);
+}
+
+void traceShownLater(const unsigned level, const std::string& text)
+{
+    if (!active)
+        return;
+    const std::lock_guard<std::recursive_mutex> guard(lock);
+    const bool onScreen =
+        level <= LT_INFO && (level <= LT_WARN ? std::cerr.rdbuf() == consoleErr : std::cout.rdbuf() == consoleOut);
+    const std::string full = pending + nameAlias::shown(text);
+    pending.clear();
+    record(level, onScreen, full);
 }
 
 void partial(const unsigned level, const std::string& text)
@@ -1250,13 +1568,13 @@ bool keepingNames() { return keepNames; }
 
 void setOutput(const std::string& output) { outputName = output; }
 
-bool muxRun() { return !metaName.empty(); }
+bool muxRun() { return !metaName.empty() || sourceInPlaceOfMeta; }
 
 void writeOutput(const std::string& output)
 {
     if (!active || output.empty())
         return;
-    section("Output");
+    ownSection("Output");
     std::error_code ec;
     const std::filesystem::path root = fsPath(output);
     if (std::filesystem::is_regular_file(root, ec))
@@ -1303,7 +1621,7 @@ void writeOutput(const std::string& output)
     if (folder.empty())
         folder = std::filesystem::current_path(ec);
     if (const auto space = std::filesystem::space(folder, ec); !ec)
-        text("Free space there: " + std::to_string(space.available) + " bytes");
+        ownText("Free space there: " + std::to_string(space.available) + " bytes");
 }
 
 void close(const int exitCode)
@@ -1315,11 +1633,11 @@ void close(const int exitCode)
         record(LT_INFO, true, pending);
     pending.clear();
     writeOutput(outputName);
-    section("End");
+    ownSection("End");
     std::ostringstream s;
     s << std::fixed << std::setprecision(3) << seconds();
-    text("Exit code: " + exitText(exitCode));
-    text("Run time: " + s.str() + " s");
+    ownText("Exit code: " + exitText(exitCode));
+    ownText("Run time: " + s.str() + " s");
     active = false;
     std::fclose(out);
     out = nullptr;

@@ -151,12 +151,14 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     struct SubPicture
     {
         std::unique_ptr<VobSubDecoder> decoder;
-        std::vector<uint8_t> unit;   // the unit being put together
-        int64_t pts = -1;            // its time, 90 kHz
-        std::vector<int64_t> times;  // of an .idx file, ms
+        std::vector<uint8_t> unit;         // the unit being put together
+        int64_t pts = -1;                  // its time, 90 kHz
+        std::vector<int64_t> times;        // of an .idx file, ms
+        std::map<int64_t, size_t> timeAt;  // the line of times of the unit that begins at a place of the .sub file
         bool timesRead = false;
         size_t done = 0;  // the units read
         bool timesRanOut = false;
+        int64_t unitAt = -1;  // where the pack of the unit being put together begins in the file
     };
     std::map<int, SubPicture> m_subPictures;
     bool m_subFlushed = false;
@@ -166,6 +168,9 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     // Matroska block is (ParsedCopyTrackData, MatroskaCopyStreamReader), not drawn as PGS
     std::set<int> m_rawSubPictures;
     bool m_vobSubPair = false;  // an .idx/.sub pair: the times of its units are those of the .idx file
+    bool m_vobSubLostSaid = false;
+    int64_t m_readOffset = 0;  // the bytes of the file read so far
+    int64_t m_packAt = -1;     // where the last pack header read begins in the file
     // The time line of the video the units are placed on: the joined parts of a title, or the parts of a VOB between
     // two jumps of the clock, follow on one after the other, as the video's pictures do. A part begins with the first
     // picture shown, which is not always the first one coded, and is as long as its pictures (scanVideo).

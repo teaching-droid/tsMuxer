@@ -163,7 +163,9 @@ uint8_t* MPEGSequenceHeader::deserializeExtension(BitStreamReader& bitReader)
     height |= vert_size_ext << 12;
 
     bit_rate_ext = bitReader.getBits<int16_t>(12); /* XXX: handle it */
-    bit_rate += (bit_rate_ext << 18) * 400;
+    // unsigned, as bit_rate is: the 12 bits shifted by 18 and taken by 400 overflow an int where the extension holds a
+    // large value, as the bytes of another codec read as one can
+    bit_rate += (static_cast<unsigned>(bit_rate_ext) << 18) * 400u;
 
     bitReader.skipBit();  // marker
 

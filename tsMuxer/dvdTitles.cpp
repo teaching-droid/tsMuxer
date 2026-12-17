@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -301,7 +302,7 @@ bool isFolder(const std::string& path)
     if (discImage::split(path, nullptr, nullptr))
         return discImage::isDir(path);
     std::error_code ec;
-    return std::filesystem::is_directory(std::u8string(path.begin(), path.end()), ec);
+    return std::filesystem::is_directory(filesystemName(path), ec);
 }
 
 std::string withoutEndSeparators(std::string s)
@@ -1189,7 +1190,7 @@ bool isVobSubPair(const std::string& path)
     return path.size() > 4 && strToLowerCase(path.substr(path.size() - 4)) == ".sub" && fileExists(idxFileOf(path));
 }
 
-std::vector<int64_t> vobSubTimes(const std::string& subPath, const int index)
+std::vector<int64_t> vobSubTimes(const std::string& subPath, const int index, std::vector<int64_t>* filepos)
 {
     std::vector<int64_t> times;
     int track = -1;
@@ -1210,7 +1211,23 @@ std::vector<int64_t> vobSubTimes(const std::string& subPath, const int index)
         else if (line.rfind("timestamp:", 0) == 0 && track == index)
         {
             if (idxTime(trimStr(line.substr(10)), ms))
+            {
                 times.push_back(ms + delay);
+                if (filepos)
+                {
+                    // "timestamp: 00:00:01:234, filepos: 00000a800", in hexadecimal digits
+                    int64_t at = -1;
+                    if (const size_t f = line.find("filepos:"); f != std::string::npos)
+                    {
+                        const char* digits = line.c_str() + f + 8;
+                        char* end = nullptr;
+                        const long long value = strtoll(digits, &end, 16);
+                        if (end != digits && value >= 0)
+                            at = value;
+                    }
+                    filepos->push_back(at);
+                }
+            }
             else
                 ++unread;
         }

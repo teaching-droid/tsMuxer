@@ -86,7 +86,9 @@ bool deleteFile(const string& fileName)
         dryRun::forget(fileName);
         return true;
     }
-    return unlink(fileName.c_str()) == 0;
+    const bool gone = unlink(fileName.c_str()) == 0;
+    writtenFiles::removed(fileName, gone);  // its number may go to another file next
+    return gone;
 }
 
 // What an entry of a directory listing is. A symbolic link reports itself as a link, and some file systems report

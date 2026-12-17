@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace text_subtitles
@@ -137,6 +138,9 @@ class DvbSubDecoder final : public BitmapSubDecoder
    public:
     DvbSubDecoder(const uint8_t* priv, int privSize, double videoFps);
     void decode(const uint8_t* data, int size, int64_t pts, int64_t duration, std::vector<uint8_t>& out) override;
+    // The places in the data of the next decode() where bytes were lost on the way, as the counter of the packets that
+    // carried it shows them; an object that lost data there shows the lines of it that came whole
+    void setLosses(std::vector<int> offsets) { m_losses = std::move(offsets); }
 
    private:
     struct Clut
@@ -163,6 +167,11 @@ class DvbSubDecoder final : public BitmapSubDecoder
         uint8_t id;
         int x, y;
     };
+    // the pixels of all regions together: one region may have 4096x4096, and the display is at most 1920x1080; also
+    // the drawing one display set may do (spend)
+    static constexpr size_t MAX_REGION_PIXELS = 4096 * 4096;
+    // the bitmap objects one region places: a region usually holds a line or two of text, an object each
+    static constexpr size_t MAX_REGION_OBJECTS = 256;
     double m_videoFps;
     int m_compositionPage = -1;
     int m_ancillaryPage = -1;
@@ -174,14 +183,24 @@ class DvbSubDecoder final : public BitmapSubDecoder
     std::map<uint8_t, Region> m_regions;
     std::map<uint8_t, Clut> m_cluts;
     bool m_warnedDamage = false, m_warnedMethod = false, m_warnedSize = false;
+    bool m_warnedRegions = false, m_warnedPlaced = false, m_warnedObjects = false;
+    bool m_warnedLarge = false, m_warnedSegment = false, m_warnedWork = false, m_warnedLost = false;
+    std::vector<int> m_losses;  // setLosses
+    // the drawing of the display set being decoded: pixels allocated, filled, written and copied, and bits of object
+    // data read, together at most MAX_REGION_PIXELS (spend)
+    size_t m_work = 0;
 
     Clut& clut(uint8_t id);
+    bool spend(size_t units);
     void displayDefinition(const uint8_t* seg, int len);
     void pageComposition(const uint8_t* seg, int len);
     void regionComposition(const uint8_t* seg, int len);
     void clutDefinition(const uint8_t* seg, int len);
-    void objectData(const uint8_t* seg, int len);
-    void drawField(Region& region, const uint8_t* data, int len, int x0, int y, bool nonModifying) const;
+    // cut: where in an object segment bytes were lost on the way, -1 where none; shift: how many, -1 where not known
+    void objectData(const uint8_t* seg, int len, int cut = -1, int shift = -1);
+    void lostObjectData(const uint8_t* seg, int len, int cut, int shift);
+    bool drawField(Region* region, const uint8_t* data, int len, int x0, int y, bool nonModifying,
+                   std::vector<std::pair<int, int>>* lines = nullptr);
     void render();
 };
 

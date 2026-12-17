@@ -2,26 +2,34 @@
 // Apache License 2.0, see LICENSE and NOTICE.
 #include <fs/directory.h>
 #include <fs/discImage.h>
+#include <fs/file.h>
 #include <fs/systemlog.h>
 #include <fs/textfile.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include "aac.h"
 #include "audioConvert.h"
 #include "batchRunner.h"
 #include "bdSsifImport.h"
@@ -32,6 +40,7 @@
 #include "discMeta.h"
 #include "discTitles.h"
 #include "dvdTitles.h"
+#include "encryptedInput.h"
 #include "h264StreamReader.h"
 #include "hevcStreamReader.h"
 #include "iso_writer.h"
@@ -48,6 +57,7 @@
 #include "singleFileMuxer.h"
 #include "streamReport.h"
 #include "subTrackFilter.h"
+#include "tsDemuxer.h"
 #include "tsMuxer.h"
 #include "vodCoreException.h"
 
@@ -59,17 +69,47 @@ TSMuxerFactory tsMuxerFactory;
 MatroskaMuxerFactory matroskaMuxerFactory;
 SingleFileMuxerFactory singleFileMuxerFactory;
 
+// An error about the output: what main says it is, and a write the system refused (fs/file.h, FileWriteError), which
+// the writers that write directly let through as it came (#74)
+static bool aboutOutput(const std::exception& e)
+{
+    return dynamic_cast<const OutputError*>(&e) != nullptr || dynamic_cast<const FileWriteError*>(&e) != nullptr;
+}
+
+// ** A STOP WHILE THE OUTPUT IS FINISHED REMOVES IT TOO. ** Only the mux loop looked at a stop request: one that came
+// after it, while the index, the clips, the playlists or the image were written, ended the program at once (exit code
+// 4), and the whole new output stayed beside the old one under its temporary name, 8 GB in one case (the window's Abort
+// of a queue at that moment, Ctrl+Break, SIGTERM). The job's whole run is watched now, and the request is acted on
+// just before the new output takes the place of the old one: it is removed as after a stop in the loop, and the old
+// output stays. A request during that last step is taken after it, when the output is complete.
+struct FinishWatch
+{
+    FinishWatch() { setStopWatched(true); }
+    ~FinishWatch() { setStopWatched(false); }
+    FinishWatch(const FinishWatch&) = delete;
+    FinishWatch& operator=(const FinishWatch&) = delete;
+};
+static void stopBeforeCommit()
+{
+    if (const int sig = stopSignal(); sig != 0)
+        THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(sig) << " before it was finished.")
+}
+
 // A UTF-8 path for std::filesystem. On Windows a long one gets the \\?\ prefix (windowsPath), as every file tsMuxeR
 // opens does: without it the old output kept until a new one is complete, and the image of --bdmv-to-iso, were not
 // found on a path of 248 characters or more.
+// ** A NAME THAT IS NOT UTF-8 IS A NAME TOO. ** On Windows the path was made from the bytes as UTF-8, which ends with
+// an exception for bytes that are none: a meta file saved in the code page of the system names its sources so, and the
+// mux ended with the bare line "No mapping for the Unicode character exists in the target multi-byte code page." and
+// exit 2, though the files open by those names (toWide). The path is made as a file is opened: from UTF-8, and from the
+// code page of the system for a name that is not UTF-8; a UTF-8 name gives the path it gave.
 static std::filesystem::path fsPath(const string& utf8)
 {
 #ifdef _WIN32
-    const string p = windowsPath(utf8);
+    return {toWide(windowsPath(utf8)).data()};
 #else
-    const string& p = utf8;
+    return {std::u8string(utf8.begin(), utf8.end())};
 #endif
-    return {std::u8string(p.begin(), p.end())};
 }
 
 static constexpr char EXCEPTION_ERR_MSG[] =
@@ -94,25 +134,51 @@ static constexpr char EXCEPTION_ERR_MSG[] =
         }                                                \
     }
 // An option the command line does not know, given before a source or a meta file, was taken as the name of the meta
-// file ("Error opening file --foo=1: ...") or listed as a file that does not exist: it is said to be an option
-static void refuseUnknownOption(const std::string& arg)
+// file ("Error opening file --foo=1: ...") or listed as a file that does not exist: it is said to be an option.
+// ** THE MESSAGE SAYS HOW TO NAME A FILE THAT BEGINS WITH "-". ** "tsMuxeR film.meta -film.ts" is refused as an
+// option, and nothing said how such an output is named. A name with one "-" in front gets the way in the same line.
+// ** "-" ALONE IS NO NAME EITHER. ** "tsMuxeR film.meta -" made a demux folder named "-" and said "Demux complete.",
+// where "-" stands for the standard output in many programs. It is refused, unless a file or folder of that name is
+// there. --make-sample and --bdmv-to-iso take the same rule: the first refused every word that begins with "-", an
+// existing file too, the second took an unknown one as the name of its folder or image.
+static std::string unknownOptionError(const std::string& arg, const std::string& after)
 {
     std::error_code ec;
-    if (arg.size() < 2 || arg[0] != '-' || std::filesystem::exists(fsPath(arg), ec))
-        return;
-    THROW(ERR_USAGE, "Unknown option " << arg
-                                       << ". tsMuxeR --help lists the options of the command line; the options of a "
-                                          "mux go on the MUXOPT line of the meta file.")
+    if (arg.empty() || arg[0] != '-' || std::filesystem::exists(fsPath(arg), ec))
+        return {};
+    const std::string way = " A file or folder whose name begins with \"-\" is given with ./ in front: ./" + arg + ".";
+    if (arg == "-")
+        return "\"-\" names no file or folder here: tsMuxeR does not read the standard input or write the standard "
+               "output." +
+               way;
+    return "Unknown option " + arg + after + (arg[1] != '-' ? way : std::string());
+}
+
+static void refuseUnknownOption(const std::string& arg)
+{
+    if (const std::string error = unknownOptionError(arg,
+                                                     ". tsMuxeR --help lists the options of the command line; the "
+                                                     "options of a mux go on the MUXOPT line of the meta file.");
+        !error.empty())
+        THROW(ERR_USAGE, error)
 }
 
 // A meta file saved in UTF-16, as some editors save text, was refused as "Invalid codec format" with the raw bytes of
 // its first line, and a folder given as the meta file was read as an empty one and said "No tracks selected". Both are
 // said as what they are, before anything reads the file.
+// ** A TEXT SUBTITLE FILE IS NO META FILE. ** It has no zero byte, so it is not taken for a source (isSourceNotMeta),
+// and "tsMuxeR subs.srt out.mkv" was refused as "Invalid codec format: 1", its first line read as a track. A file
+// named as the text subtitles tsMuxeR reads is said to be one, with where it goes.
 static void refuseUnreadableMeta(const std::string& metaFileName)
 {
     std::error_code ec;
     if (std::filesystem::is_directory(fsPath(metaFileName), ec))
         THROW(ERR_USAGE, metaFileName << " is a folder, not a meta file.")
+    if (const std::string ext = strToLowerCase(extractFileExt(metaFileName));
+        ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa")
+        THROW(ERR_USAGE, metaFileName << " is a text subtitle file, not a meta file. Subtitles go on a line of a meta "
+                                         "file, beside the video they belong to: tsMuxeR "
+                                      << metaFileName << " lists the track.")
     File file;
     uint8_t bom[2] = {};
     if (!file.open(metaFileName.c_str(), File::ofRead) || file.read(bom, 2) != 2)
@@ -151,6 +217,33 @@ static bool isSourceNotMeta(const std::string& name)
     return got > 0 && std::find(head, head + got, 0) != head + got;
 }
 
+// ** A META FILE GIVEN ALONE IS SAID TO BE ONE. ** "tsMuxeR film.meta" listed it as a source, and so did "tsMuxeR
+// film.meta --report=r.ts", whose report option is taken out wherever it stands: "Can't detect stream type", at exit
+// code 0. A text file whose first line is a MUXOPT line or a track line is a meta file, and it is said how one is
+// muxed.
+static void refuseMetaListed(const std::string& name)
+{
+    File file;
+    char head[4096];
+    if (isSourceNotMeta(name) || !file.open(name.c_str(), File::ofRead))
+        return;
+    const int got = file.read(head, sizeof(head));
+    std::string text(head, got > 0 ? static_cast<size_t>(got) : 0);
+    if (strStartWith(text, "\xEF\xBB\xBF"))
+        text.erase(0, 3);
+    for (const std::string& raw : splitStr(text.c_str(), '\n'))
+    {
+        const std::string line = trimStr(raw);
+        if (line.empty() || line[0] == '#')
+            continue;
+        if (strStartWith(line, "MUXOPT") || (line.size() > 2 && (line[0] == 'V' || line[0] == 'A' || line[0] == 'S') &&
+                                             line[1] == '_' && line.find(',') != std::string::npos))
+            THROW(ERR_USAGE, name << " is a meta file, not a source: tsMuxeR " << name << " <output> muxes it, and "
+                                  << "tsMuxeR --scan " << name << " <output> checks the job without writing.")
+        return;
+    }
+}
+
 // ** --languages=<list>: THE TRACKS OF THE LANGUAGES WANTED. ** A source given in place of the meta file was muxed with
 // every track, so a film with twelve dubs and thirty subtitle tracks came out with all of them, and a batch of such
 // files could only be thinned out by a meta file for each. With --languages=deu,eng only the sound and subtitle
@@ -177,7 +270,12 @@ static bool languageWanted(const CheckStreamRez& stream)
             tag[entry.size()] == '-')
             return true;
         // a tag with a region (fr-CA) takes only that tag where the track has one: the other French track is fr-FR
-        if ((entry.find('-') == std::string::npos || tag.empty()) && !lang.empty() && iso639FromBcp47(entry) == lang)
+        // ** EITHER FORM OF THE CODE, HOWEVER THE TRACK IS LISTED. ** The language an entry stands for was compared
+        // with the code of the track as it is listed. A track listed as ger, with --lang-codes=bibliographic or as
+        // the source has it with --lang-codes=source, was not taken by de or deu, which the window's "Languages to
+        // take" takes. The two are compared in one form now.
+        if ((entry.find('-') == std::string::npos || tag.empty()) && !lang.empty() &&
+            iso639FromBcp47(entry) == toIso639_2T(lang))
             return true;
         // a word of the name: VFQ in a name such as "Francais VFQ 5.1"
         std::string spaced = name;
@@ -192,8 +290,9 @@ static bool languageWanted(const CheckStreamRez& stream)
 
 static DetectStreamRez listingOfPlaylist(const std::string& playlist);
 
-// The meta file for a mux of every track of `source` that tsMuxeR reads, to an output of the kind its name says
-static std::string metaFromSource(const std::string& source, const std::string& output)
+// The meta file for a mux of every track of `source` that tsMuxeR reads, to an output of the kind its name says;
+// playlistPlayed is the --playlist-clips of the command line
+static std::string metaFromSource(const std::string& source, const std::string& output, const bool playlistPlayed)
 {
     const std::string ext = strToUpperCase(extractFileExt(output));
     static const char* const kinds[] = {"TS", "M2TS", "MTS", "M2T", "MKV", "MKA", "MKS", "WEBM"};
@@ -208,29 +307,58 @@ static std::string metaFromSource(const std::string& source, const std::string& 
     // the playlist with the track of the clip. It was read as a stream file of its own: the bytes of the playlist
     // were taken for some sound, the line had no track, and the mux ended with "need track parameter".
     const std::string sourceExt = strToLowerCase(extractFileExt(source));
+    // ** THE LOOK AT THE SOURCE SAYS NO PAUSE OF THE SOUND. ** A mux is made of the source, and the look at a transport
+    // stream said the pauses of the sound of its tracks before the mux said them again: the first pause of a track
+    // stood there twice. The look of a mux job leaves them to the mux, and it is a mux job's look while a METADemuxer
+    // exists (DetectStreamReader): none existed here yet, so one is held while the source is looked at.
+    const METADemuxer muxJobLook(readManager);
     DetectStreamRez listing = sourceExt == "mpls" || sourceExt == "mpl"
                                   ? listingOfPlaylist(source)
                                   : METADemuxer::DetectStreamReader(readManager, source, true);
     if (listing.streams.empty() && !listing.noTracksReason.empty())
         THROW(ERR_SOURCE, listing.noTracksReason)
-    std::string meta = "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500\n";
+    std::string meta = "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500";
+    // ** --playlist-clips GOES ON THE LINE. ** A mux takes it from its MUXOPT line, and the line made here had none:
+    // "tsMuxeR --playlist-clips=whole 00000.mpls out.mkv" muxed only the parts the playlist plays, without a word,
+    // where the listing of the same playlist took the option. It is written on the line when it is not the default.
+    if ((sourceExt == "mpls" || sourceExt == "mpl") && playlistPlayed != PLAYLIST_CLIPS_PLAYED_BY_DEFAULT)
+        meta += playlistPlayed ? " --playlist-clips=played" : " --playlist-clips=whole";
+    meta += "\n";
     int tracks = 0;
     // ** A TRACK THE OUTPUT CANNOT CARRY IS LEFT OUT. ** VP8, VP9, Vorbis, FLAC, ALAC, MPEG-4 ASP, ProRes and WavPack
     // have no form in a transport stream (MuxerManager::checkMatroskaOnlyCodecs): a source of such a track beside its
     // film was refused whole for a .ts or .m2ts output, where the meta file is made to take every track that output
     // can have. It is left out and said; a Matroska output takes it. Not the film itself: where all its video, or all
     // its sound, is of such a codec, the job is refused as before, with what can be done.
+    // ** ARIB CAPTIONS TOO. ** They go into a Matroska file only, and a source of a recording with them was refused
+    // whole for a .ts or .m2ts output ("ARIB captions can only go into a Matroska file"): they are left out and said.
+    // The same for a .webm output, which has no form for them either.
     const bool matroskaOut = ext == "MKV" || ext == "MKA" || ext == "MKS" || ext == "WEBM";
     const auto onlyInMatroska = [&](const CheckStreamRez& stream)
     {
         const std::string& name = stream.codecInfo.programName;
+        if (name == aribCodecInfo.programName)
+            return !matroskaOut || ext == "WEBM";
         return !matroskaOut && (name == vp8CodecInfo.programName || name == vp9CodecInfo.programName ||
                                 name == vorbisCodecInfo.programName || name == flacCodecInfo.programName ||
                                 name == alacCodecInfo.programName || name == mpeg4AspCodecInfo.programName ||
                                 name == proresCodecInfo.programName || name == wavpackCodecInfo.programName);
     };
+    // ** A TRACK THAT CANNOT BE READ IS LEFT OUT TOO. ** AAC that an ADTS header cannot describe (7.1 from ffmpeg and
+    // others, aac.h adtsProblem) is refused on a meta line, with convert= on that line as the way out. Here there is no
+    // line: `tsMuxeR film.mkv out.mkv` and the jobs of "Add a folder..." stopped at such a track with that advice. The
+    // track is left out and said, as one the output cannot carry; where it is all the sound of the source, the job is
+    // refused with what can be done here.
+    const auto whyLeftOut = [](const CheckStreamRez& stream)
     {
-        int video = 0, videoOnly = 0, sound = 0, soundOnly = 0;
+        std::string why = stream.leftOut;
+        if (const size_t at = why.find(AACCodec::ADTS_WAY_OUT); at != std::string::npos)
+            why.erase(at);  // the way out that names the line of a meta file
+        return why;
+    };
+    {
+        int video = 0, videoOnly = 0, sound = 0, soundOnly = 0, soundUnread = 0;
+        std::string unreadWhy;
         for (const CheckStreamRez& stream : listing.streams)
         {
             if (stream.codecInfo.programName.empty() || stream.unused)
@@ -239,8 +367,22 @@ static std::string metaFromSource(const std::string& source, const std::string& 
             if (kind == 'V')
                 ++video, videoOnly += onlyInMatroska(stream);
             else if (kind == 'A')
-                ++sound, soundOnly += onlyInMatroska(stream);
+            {
+                ++sound;
+                if (!stream.leftOut.empty())
+                {
+                    ++soundUnread;
+                    if (unreadWhy.empty())
+                        unreadWhy = whyLeftOut(stream);
+                }
+                else
+                    soundOnly += onlyInMatroska(stream);
+            }
         }
+        if (sound > 0 && soundUnread > 0 && soundOnly + soundUnread == sound)
+            THROW(ERR_USAGE, "The sound of " << source << " cannot be muxed as it is: " << unreadWhy
+                                             << ". Write a meta file with convert=lpcm or convert=ac3 (up to 5.1) on "
+                                             << "its sound line (by your ffmpeg, see --ffmpeg).")
         if (video > 0 && videoOnly == video)
             THROW(ERR_USAGE, "The video of " << source << " can only be muxed into a Matroska file (.mkv); a "
                                              << "transport stream has no form for it. Name the output .mkv.")
@@ -250,12 +392,43 @@ static std::string metaFromSource(const std::string& source, const std::string& 
                                              << "a meta file with convert=ac3 or convert=lpcm on its sound line (by "
                                              << "your ffmpeg, see --ffmpeg).")
     }
+    // ** A TEXT SUBTITLE GETS WHAT IT NEEDS ON ITS LINE. ** A Matroska output keeps it as text (keep-text, as the
+    // window does); a transport stream draws it as pictures, at the size and frame rate of the first video of the
+    // source, which its listing gives ("Resolution: 1280:720p  Frame rate: 24"). Its line had neither, and every source
+    // with a text subtitle ended with exit code 2 before anything was written (#72). Without a video to draw it for,
+    // it is left out of a transport stream and said.
+    std::string drawFor;
+    bool videoThere = false;  // a video the output takes, whether or not its size and rate are known
+    for (const CheckStreamRez& stream : listing.streams)
+    {
+        if (stream.codecInfo.programName.empty() || stream.unused || stream.codecInfo.programName[0] != 'V' ||
+            onlyInMatroska(stream))
+            continue;
+        videoThere = true;
+        const std::string& d = stream.streamDescr;
+        const size_t r = d.find("Resolution: ");
+        const size_t f = d.find("Frame rate: ");
+        if (r == std::string::npos || f == std::string::npos)
+            break;
+        int width = 0, height = 0;
+        double rate = 0.0;
+        // 1280:720p, and AV1 writes 1920x1080 (av1StreamReader.cpp)
+        if (sscanf(d.c_str() + r + 12, "%d%*[:x]%d", &width, &height) == 2 &&
+            sscanf(d.c_str() + f + 12, "%lf", &rate) == 1 && width > 0 && height > 0 && rate > 0.0)
+        {
+            std::string rateText = d.substr(f + 12);
+            rateText = rateText.substr(0, rateText.find_first_not_of("0123456789."));
+            drawFor = ", video-width=" + std::to_string(width) + ", video-height=" + std::to_string(height) +
+                      ", fps=" + rateText;
+        }
+        break;
+    }
     // --languages: when no sound track is of a language wanted, the sound is all taken, as a film without sound is
     // not what was asked for; a track the output cannot carry is no sound of the film here
     bool soundWanted = false;
     for (const CheckStreamRez& stream : listing.streams)
         soundWanted |= !stream.codecInfo.programName.empty() && stream.codecInfo.programName[0] == 'A' &&
-                       !stream.unused && !onlyInMatroska(stream) && languageWanted(stream);
+                       !stream.unused && !onlyInMatroska(stream) && stream.leftOut.empty() && languageWanted(stream);
     if (!g_takeLanguages.empty() && !soundWanted)
         LTRACE(LT_WARN, 2,
                "Warning: no sound track of " << source << " is of a language of --languages, so every "
@@ -273,6 +446,15 @@ static std::string metaFromSource(const std::string& source, const std::string& 
             LTRACE(LT_INFO, 2, "Track " << stream.trackID << " of the source is left out: tsMuxeR does not read it.");
             continue;
         }
+        if (!stream.leftOut.empty())  // (see above)
+        {
+            LTRACE(LT_INFO, 2,
+                   "Track " << stream.trackID << " (" << stream.codecInfo.displayName
+                            << ") is left out: " << whyLeftOut(stream)
+                            << ". A meta file with convert=lpcm or convert=ac3 on its line converts it (by your "
+                            << "ffmpeg, see --ffmpeg).");
+            continue;
+        }
         if (onlyInMatroska(stream))  // (see above)
         {
             LTRACE(LT_INFO, 2,
@@ -287,6 +469,28 @@ static std::string metaFromSource(const std::string& source, const std::string& 
                             << ") is left out: its language is not in --languages.");
             continue;
         }
+        const bool text = stream.codecInfo.codecID == CODEC_S_SRT;
+        if (text && !matroskaOut && drawFor.empty())
+        {
+            LTRACE(LT_INFO, 2,
+                   "Track " << stream.trackID << " (text subtitles) is left out: a transport stream draws them as "
+                            << "pictures, at the size and frame rate of a video, and "
+                            << (videoThere ? "those of the video of the source are not known" : "the source has none")
+                            << ". A Matroska output (.mkv) keeps them as text.");
+            continue;
+        }
+#ifndef _WIN32
+        // Here a text subtitle is drawn only with a font named on its line (textSubtitlesRenderFT.cpp: Windows draws
+        // with one of its own choosing), and a source in place of the meta file has no line to name it on
+        if (text && !matroskaOut)
+        {
+            LTRACE(LT_INFO, 2,
+                   "Track " << stream.trackID << " (text subtitles) is left out: a transport stream draws them as "
+                            << "pictures, and here that needs a font named on the line (font-name=), so a meta "
+                            << "file is needed for them. A Matroska output (.mkv) keeps them as text.");
+            continue;
+        }
+#endif
         std::string line = stream.codecInfo.programName + ", \"" + source + "\"";
         if (stream.trackID != 0)
             line += ", track=" + std::to_string(stream.trackID);
@@ -314,6 +518,8 @@ static std::string metaFromSource(const std::string& source, const std::string& 
             line += ", timeshift=" + std::to_string(stream.delay) + "ms";
         if (stream.isSecondary)
             line += ", secondary";
+        if (text)
+            line += matroskaOut ? ", keep-text" : drawFor;
         meta += line + "\n";
         ++tracks;
     }
@@ -379,8 +585,10 @@ DiskType checkBluRayMux(const char* metaFileName, int& autoChapterLen, vector<do
                                                             "hh:mm:ss.zzz, such as --start-time=00:10:00.")
                     // A clock time is read as a chapter time is, minutes and seconds below 60: 99:99:99 was taken as
                     // 100:40:39 and 00:00:10s as 10 s. Ticks beyond 15 digits did not fit when doubled to 90 kHz.
+                    // A wrong time here, and in --custom-chapters, is a fault of the meta file and ends with exit code
+                    // 1, as a wrong value of the line does; it ended with 2, the code of a source that cannot be read.
                     if (paramPair[0] == "--start-time" && v.find(':') != std::string::npos)
-                        chapterTimeToSeconds(v, "--start-time");
+                        chapterTimeToSeconds(v, "--start-time", ERR_USAGE);
                     if (paramPair[0] == "--start-time" && digits && v.size() > 15)
                         THROW(ERR_USAGE, "--start-time=" << v << " is past the clock's limit of about 26.5 hours.")
                     // The numbers of a disc's files as well: --mplsOffset=5abc was read as 5, --m2tsOffset=1e3 as 1
@@ -436,7 +644,8 @@ DiskType checkBluRayMux(const char* metaFileName, int& autoChapterLen, vector<do
                     // An empty place between two semicolons is no chapter: it was read as a chapter at 0:00
                     for (const string& chap : chapList)
                         if (!trimStr(chap).empty())
-                            customChaptersList.push_back(chapterTimeToSeconds(trimStr(chap), "--custom-chapters"));
+                            customChaptersList.push_back(
+                                chapterTimeToSeconds(trimStr(chap), "--custom-chapters", ERR_USAGE));
                 }
                 else if (paramPair[0] == "--chapters-file")
                 {
@@ -1408,6 +1617,55 @@ static std::vector<uint8_t> blankPatternAt(uint8_t* pattern, const int patternSi
 
 static std::string utf8Path(const std::filesystem::path& p);
 
+// ** A FOLDER FOR TEMPORARY FILES THAT IS NOT THERE IS SAID. ** Where the system gives none (TMPDIR, TMP or TEMP names
+// a folder that is not there, or a file), the files tsMuxeR writes there (the copy of a sample, its report, the meta
+// file of a source, the video of a blank playlist) went to the working folder without a word. They still do, and the
+// first of them says so.
+static std::filesystem::path tempFolder()
+{
+    std::error_code ec;
+    std::filesystem::path folder = std::filesystem::temp_directory_path(ec);
+    if (!ec)
+        return folder;
+    static bool said = false;
+    if (!said)
+    {
+        said = true;
+        std::string why = ec.message();
+        while (!why.empty() && (why.back() == '.' || why.back() == ' ' || why.back() == '\r' || why.back() == '\n'))
+            why.pop_back();  // as some systems end it
+        LTRACE(LT_WARN, 2,
+               "Warning: the folder for temporary files cannot be used: "
+                   << why << ". Set TMPDIR, TMP or TEMP to a folder that is there. The working folder is used in its "
+                   << "place.");
+    }
+    return {};
+}
+
+// The blank playlist's video, in the temp folder. It was written beside the program, which a user may not be able to
+// write to: an installed program, an AppImage. The job then stopped after the whole mux, and the finished output was
+// removed with it.
+static string blankStreamName()
+{
+    const auto fname_time = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::high_resolution_clock::now().time_since_epoch())
+                                .count();
+    return utf8Path(tempFolder() / ("tsMuxeR_blank_" + std::to_string(fname_time) + ".264"));
+}
+
+// ** THE TEMP FOLDER IS TRIED BEFORE THE MUX. ** The blank playlist's video is written there after the mux: a temp
+// folder that cannot be written stopped the job then, after the whole mux, and the new disc was removed. A file is
+// made there and removed again before the output is written.
+static void tryBlankStreamFolder()
+{
+    const string name = blankStreamName();
+    File file;
+    if (!file.open(name.c_str(), File::ofWrite | File::ofForReal))
+        THROW(ERR_OUTPUT, "can't create file " << name)
+    file.close();
+    deleteFile(name);
+}
+
 void muxBlankPL(BlurayHelper& blurayHelper, const PIDListMap& pidList, DiskType dt, int blankNum)
 {
     unsigned videoWidth = 1920;
@@ -1455,15 +1713,7 @@ void muxBlankPL(BlurayHelper& blurayHelper, const PIDListMap& pidList, DiskType 
         pattern = pattern_1280;
         patternSize = sizeof(pattern_1280);
     }
-    auto fname_time = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::high_resolution_clock::now().time_since_epoch())
-                          .count();
-    // In the temp folder. It was written beside the program, which a user may not be able to write to: an installed
-    // program, an AppImage. The job then stopped here, after the whole mux, and the finished output was removed with
-    // it.
-    std::error_code tempError;
-    const string tmpFileName = utf8Path(std::filesystem::temp_directory_path(tempError) /
-                                        ("tsMuxeR_blank_" + std::to_string(fname_time) + ".264"));
+    const string tmpFileName = blankStreamName();  // (blankStreamName, tryBlankStreamFolder)
     // Gone on every way out, a mux that fails as well. Before the File, which closes first.
     struct TemporaryFile
     {
@@ -1529,7 +1779,9 @@ void showHelp()
     constexpr char help[] =
         R"help(
 tsMuxeR is a simple program to mux video to TS/M2TS/MKV files or create BD disks.
-tsMuxeR does not use external filters (codecs).
+tsMuxeR does not re-encode video. It starts your own ffmpeg only to convert
+sound when asked (convert=, stereo=, --convert-audio) and to make the picture
+of a Dolby Vision layer on a Blu-ray output (see --ffmpeg).
 
 Examples:
     tsMuxeR <media file name>
@@ -1555,8 +1807,13 @@ dvd-title=<number> names a DVD title by the disc's own number.
 angle=<n> on such a line, or on the line of a playlist, takes that angle.
 
 Meta file format:
-File MUST have the .meta extension and be encoded in UTF-8 (but see README.md).
-This file defines the files you want to multiplex.
+A meta file is a text file in UTF-8 (see USAGE.md, Encoding), usually named
+.meta. Given with an output, the first name is read as a meta file whatever
+its ending (a text subtitle file is refused as one). A file that is not text
+is taken as a source and muxed with all its tracks into a .ts, .m2ts or .mkv
+output; a disc or a demux needs a meta file.
+This file defines the files you want to multiplex. A line that begins with #
+is left out; the GUI writes unticked tracks so.
 The first line of a meta file contains additional parameters that apply to all
 tracks. In this case the first line should begin with the word MUXOPT.
 
@@ -1575,11 +1832,16 @@ into BD disc. The input file name can reference an elementary stream or a track
 located inside a container.
 
 Supported input containers:
-- TS/M2TS/MTS
+- TS/M2TS/MTS/M2T/SSIF
 - EVO/VOB/MPG/MPEG
-- MKV
-- MOV/MP4
+- MKV/MKA/MKS/MK3D/WebM
+- MOV/MP4/M4A/M4V
+- Ogg/OGA/Opus
+- WavPack (.wv)
 - MPLS (Blu-ray media play list file)
+- Blu-ray and DVD disc folders and disc images
+Elementary streams (such as .264, .hevc, .ac3, .dts, IVF, WAV and W64) and
+subtitle files (.srt, .vtt, .ass, .ssa, .sup, .idx with .sub) are read too.
 
 Names of codecs in the meta file:
 - V_MPEGI/ISO/VVC   H.266/VVC
@@ -1621,12 +1883,15 @@ Common additional parameters for any type of track:
 
 Additional parameters for audio tracks:
 - timeshift         Shift a track by the given time: 120ms, 1.5s, 500us or 2000ns.
-                    A number alone is in milliseconds. Video too, see below.
+                    A number alone is in milliseconds. Video and subtitles too.
                     Can be negative.
 - convert           Converts the track by your ffmpeg (see --ffmpeg), to a kind a Blu-ray
-                    carries: convert=ac3, convert=ac3:448 (kbit/s: 192 to 320 stereo, 384
-                    to 640 for more channels), convert=lpcm, convert=lpcm:24 (or 16 bit),
-                    convert=lpcm:24:96 (48, 96 or 192 kHz); :stereo makes it stereo, such as
+                    carries: convert=ac3, convert=ac3:448 (an AC-3 rate in kbit/s, 32 to
+                    640; usual are 192 to 320 for stereo and 384 to 640 for more
+                    channels; ffmpeg may not encode many channels at a low rate, and the
+                    job then says so),
+                    convert=lpcm, convert=lpcm:24 (or 16 bit), convert=lpcm:24:96 (48, 96
+                    or 192 kHz); :stereo makes it stereo, such as
                     convert=ac3:224:stereo. Without a rate the choice is made from the
                     track: AC-3 a step above the rate of a lossy track (AC-3 needs more
                     bits than AAC for the same sound), the most for a lossless one; LPCM
@@ -1658,7 +1923,10 @@ Additional parameters for audio tracks:
                     the bytes exactly as the disc carries them; the other two are what a decoder
                     that cannot read the pair wants. It costs twice the disk space of the one
                     file, so ask for it when you want the halves rather than by habit.
-- secondary         Mux as secondary audio. Available for DD+ and DTS-Express.
+- secondary         Mux as secondary audio. A Blu-ray player plays DD+ without
+                    an AC-3 core and DTS Express as secondary audio; on a
+                    Blu-ray disc any other track marked so is muxed with a
+                    warning.
 - default           Mark this track as the default. Used for Blu-ray, and written as the
                     Matroska default flag when the output is MKV. Without it the first track
                     of each type is the default.
@@ -1675,8 +1943,8 @@ Additional parameters for audio tracks:
                     fraction (e.g. 25/24), from 0.5 up to 2. Useful for fixing A/V
                     sync issues caused by frame rate discrepancies. Audio tracks only.
 
-TrueHD + AC-3 core merge (MKV only):
-- merge-ac3-track   Matroska track number of a classic AC-3 (Dolby Digital) stream to interleave with this A_MLP
+TrueHD + AC-3 core merge (TrueHD from a container file, such as an MKV):
+- merge-ac3-track   Track number of a classic AC-3 (Dolby Digital) stream of the same file to interleave with this A_MLP
                     TrueHD track for BD muxing. Requires track=<TrueHD track number>; do not add the AC-3 track as
                     a separate line in the meta file.
                     Example: A_MLP, "movie.mkv", track=2, merge-ac3-track=3
@@ -1714,6 +1982,7 @@ Additional parameters for video tracks:
 - insertSEI         If the original stream does not contain SEI picture timing,
                     SEI buffering period or VUI parameters, add this data to
                     the stream. This option is recommended for BD muxing.
+- autoSEI           The same as insertSEI.
 - forceSEI          Add SEI picture timing, buffering period and VUI parameters
                     to the stream and rebuild this data if it already exists.
 - contSPS           If the original video doesn't contain repetitive SPS/PPS,
@@ -1725,15 +1994,20 @@ Additional parameters for video tracks:
                     the AVC part. For a dual layer Dolby Vision track, 1 is
                     the base layer and 2 is the enhancement layer. The two
                     cases do not number their parts the same way.
-- secondary         Mux as secondary video (PIP).
+- secondary         Mux as secondary video (PIP), shown over the main video, in
+                    step with it, where the pip options place it. On a Blu-ray
+                    disc that is not UHD, a PIP video other than up to 720x480
+                    (720x576 on a 25 Hz disc), progressive, at the main video's
+                    rate is muxed with a warning.
 - pipCorner         Corner for PIP video. Allowed values: "TopLeft","TopRight",
                     "BottomRight", "BottomLeft". 
 - pipHOffset        PIP window horizontal offset from the corner in pixels.
 - pipVOffset        PIP window vertical offset from the corner in pixels.
 - pipScale          PIP window scale factor. Allowed values: "1", "1/2", "1/4",
                     "1.5", "fullScreen".
-- pipLumma          Allow the PIP window to be transparent. Transparent colors
-                    are lumma colors in range [0..pipLumma].
+- pipLumma          Luma key of the PIP window, always on: pixels with a luma
+                    from 0 up to this value (0-255, 3 if not given) are
+                    transparent.
 
 Additional parameters for HEVC video tracks:
 - level             Overwrite the level in the HEVC stream, for example
@@ -1775,8 +2049,14 @@ Additional parameters for PG and SRT tracks:
                     flag, =0 clears it. A Matroska source's own flags are kept otherwise.
 - enabled           MKV output only: enabled=0 (or =no) marks the track as one a player
                     does not play (FlagEnabled 0). Every track is enabled otherwise.
-- fps               Video fps. It is recommended to define this parameter in
-                    order to enable more careful timing processing.
+- timeshift         The same option listed under audio: it shifts a subtitle
+                    track as well.
+- fps               Video fps. A text subtitle is drawn at this rate. A PGS
+                    track of another file than the video's has its times
+                    scaled from the rate of its display sets to this one; a
+                    PGS track of the video's own file keeps the times of its
+                    video and is marked
+                    with this rate. A PGS track takes the PGS frame rates only.
 - 3d-plane          Defines the number of the '3D offset track' which is placed
                     inside the MVC track. Each message has an individual 3D
                     offset. This information is stored inside 3D offset track.
@@ -1797,8 +2077,10 @@ Additional parameters for SRT tracks:
 - font-strike-out   Strikethrough text.
 - font-charset      Font character set (numeric). Allows selection of a specific
                     character set for font rendering.
-- bottom-offset     Distance from the lower edge while displaying text.
-- font-border       Outline width: a number from 0.
+- bottom-offset     Distance from the lower edge while displaying text. Text
+                    subtitles only: a PGS line does not use it.
+- font-border       Outline width: a number from 0. Also on a PGS line whose
+                    pictures are scaled: an outline of that width around them.
 - fadein-time       Time in seconds for smooth subtitle appearance, for
                     example 0.25.
 - fadeout-time      Time in seconds for smooth subtitle disappearance, for
@@ -1843,8 +2125,11 @@ Additional parameters for SRT tracks:
                     the font parameters above do not apply to them.
 
 tsMuxeR supports additional tags inside SRT tracks. The syntax and parameters
-coincide with HTML: <b>, <i>, <u>, <strike>, <font>. Default relative font size
-(used in these tags) is 3.  For example:
+coincide with HTML: <b>, <i>, <u>, <strike>, <font>, also written <bold>,
+<italic> and <underline>; <f> or <force> marks the text as forced. Default
+relative font size (used in these tags) is 3. A tag in braces such as {\an8}
+({\an1} to {\an9}, or {\a1} to {\a11}) places the subtitle; every other tag in
+braces, {\pos} too, is left out of the picture. For example:
 
 <b><font size=5 color="deepskyblue" name="Arial"><u>Test</u>
 <font size= 4 color="#806040">colored</font>text</font>
@@ -1866,8 +2151,9 @@ All parameters in this group start with two dashes:
                       own the word changes nothing.
 --minbitrate          Sets the lower limit of the muxing rate, in kbps. If the
                       streams together come to less, null packets are inserted
-                      to make up the difference. Has no effect unless --bitrate
-                      or --maxbitrate is given as well.
+                      to make up the difference. Works with --maxbitrate only:
+                      alone it has no effect, and beside --bitrate, which pads
+                      to its own rate, it is ignored with a warning.
 --maxbitrate          Set a ceiling on the muxing rate, in kbps. The stream is
                       paced so it never asks to be read faster than that. The
                       rate counts the transport stream. In an .m2ts file and on
@@ -1915,6 +2201,10 @@ All parameters in this group start with two dashes:
                       output then has none, and a demux writes no chapter
                       files. Chapters given with --custom-chapters or
                       --chapters-file still go into a Matroska output.
+                      A disc takes no chapters from the source in any case:
+                      give them with --custom-chapters, --chapters-file or
+                      --auto-chapters (the GUI writes the source's chapters
+                      into --custom-chapters itself).
 --demux               Run in demux mode : the selected audio and video tracks are
                       stored as separate files. The output name must be a folder
                       name. All selected effects (such as changing the level of
@@ -1939,7 +2229,9 @@ All parameters in this group start with two dashes:
                       SSIF files for BD3D discs are not created in this case. If
                       the output name has an .iso extension, then the disc is
                       created directly as an image file.
---blu-ray-v3          As above - except mux to UHD BD discs.
+--blu-ray-v3          As above - except mux to UHD BD discs. A Blu-ray output
+                      with an HEVC track is made a UHD disc without it too,
+                      and an info line says so.
 --avchd               Mux to AVCHD disc.
 --cut-start           Where to start, measured from the beginning of the file.
                       Followed by "ms", "s" or "min" (90s, 1.5min), or a clock
@@ -2152,7 +2444,10 @@ All parameters in this group start with two dashes:
                       output except plain *.ts, values below 524280 ticks (11.65 s)
                       are raised to 524280: below that point Blu-ray players cannot
                       navigate back to the start of the disc (their 32-bit 45 kHz
-                      registers underflow).
+                      registers underflow). On a plain *.ts it can be as low as 0;
+                      below --vbv-len the decoder gets less time to fill its buffer,
+                      and where the first decoding time would fall below 0 the start
+                      is raised by that much, with a warning.
 --mplsOffset          The number of the first MPLS file.  Used for BD disc mode.
 --m2tsOffset          The number of the first M2TS file.  Used for BD disc mode.
 --insertBlankPL       Add an additional short playlist. Used for cropped video
@@ -2161,6 +2456,10 @@ All parameters in this group start with two dashes:
                       gets the same number, so it must differ from --mplsOffset
                       and from the main title's clips (from --m2tsOffset on, one
                       a part when the output is split).
+--no-navigation       Disc folder output: writes the clips, the clip information
+                      and the playlists of the title without index.bdmv and
+                      MovieObject.bdmv, for adding the title to a disc whose
+                      navigation is made elsewhere. Not for an .iso output.
 --label               Disk label when muxing to ISO.
 --meta-dir            Blu-ray: the disc's title and the pictures a player such as
                       the PS3 shows, from this folder: bdmt_eng.xml and the like,
@@ -2184,7 +2483,8 @@ All parameters in this group start with two dashes:
                       (e.g. 24438784s, the "Free Sectors" a burning program shows).
 --allow-extra-tracks  Write more than 32 tracks of one kind to a Blu-ray disc,
                       with a warning. Some players show the tracks past the
-                      32nd, others leave them out.
+                      32nd, others leave them out. A playlist still holds at
+                      most 255 tracks of one kind; more are refused.
 --allow-oversize      With --disc-size, downgrade an over-capacity overrun from a
                       hard error to a warning and build the (oversized) image anyway.
 --layer-break-guard   Dual-layer safety padding for ISO output: place <n> megabytes
@@ -2235,19 +2535,24 @@ All parameters in this group start with two dashes:
                       and the image is then laid out from it as --bdmv-to-iso
                       --inner-only --3d-single-copy --original-order lays it out, so
                       the drive needs room for both while it runs. The folder is
-                      removed at the end; it is kept as an ordinary Blu-ray folder
-                      only when the finished image does not fit the disc. Replaces
+                      removed at the end; it is kept as an ordinary Blu-ray folder,
+                      <name>.tsmuxer-inner, only when the finished image does not fit
+                      the disc: one for each image, as a later run whose image does
+                      not fit either puts its disc in that place (where it cannot, in
+                      a folder of its own, which the run names). Replaces
                       --layer-break-guard (a line with both is refused). Each
                       layer holds an even share at the centre of the disc; only the
                       breaks at the outer edge (the 1st and 3rd) are padded. A single
                       layer disc has nothing to pad.
 --bdmv-to-iso         Separate mode: tsMuxeR --bdmv-to-iso [options] <BDMV_folder> <out.iso>
                       The folder can also be a disc image, read without mounting it.
+                      A folder whose .m2ts or .ssif files are still encrypted is refused.
                       Wrap an existing BDMV folder into a UDF 2.50 BD-ROM ISO byte-for-byte
                       - no re-mux, no re-numbering - so BD-J menus and
                       all clip/playlist references stay valid, while applying the
-                      dual-layer guard band. The largest .m2ts is written first so the
-                      main title straddles the layer break and gets the guard.
+                      dual-layer guard band. The navigation files are written first, at
+                      the start of layer 0, then the largest .m2ts, so the main title
+                      straddles the layer break and gets the guard.
                       Options for this mode:
                         --layer-break-guard=<MB>         see above
                         --layer-break-guard-before=<MB>  see above
@@ -2285,9 +2590,10 @@ All parameters in this group start with two dashes:
                               nothing to pad and is written as without it.
                         --constant-iso-hdr  An image header that does not depend on the
                               program version or the current time, as in a MUXOPT line.
-                        --original-order  Write the files in disc order instead of largest
-                              .m2ts first. Better for seamless branching titles, whose many
-                              segments should stay physically close to their playback order.
+                        --original-order  Write the streams in disc order instead of the
+                              largest .m2ts first (the navigation files still come first).
+                              Better for seamless branching titles, whose many segments
+                              should stay physically close to their playback order.
                         --no-layer-fit  Do not move a file that would cross the layer break to
                               start after it; split it instead.
                         --label=<string>  Volume label for the image; Blu-Ray when not given.
@@ -2309,14 +2615,96 @@ tsMuxeR's own.
 #ifdef _WIN32
 #include <shellapi.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
+// Why the folder dir cannot take a new file (and, with folders, new folders) of this program, asked of the system
+// without writing; empty when it can, or when the system does not say
+static std::string whyNotWritable(const std::filesystem::path& dir, [[maybe_unused]] const bool folders)
+{
+#ifdef _WIN32
+    // A folder's attributes say nothing about it: one marked read-only takes new files. The folder is opened for
+    // adding to it, which the system (on a network drive the server) allows or refuses by its rights and its drive.
+    const HANDLE h = CreateFileW(dir.c_str(), FILE_ADD_FILE | (folders ? FILE_ADD_SUBDIRECTORY : 0),
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(h);
+        return {};
+    }
+    const DWORD error = GetLastError();
+    if (error == ERROR_ACCESS_DENIED)
+        return utf8Path(dir) + ": access is denied";
+    if (error == ERROR_WRITE_PROTECT)
+        return utf8Path(dir) + " is on a drive that cannot be written";
+    return {};
+#else
+    if (access(dir.c_str(), W_OK | X_OK) != 0)
+        return utf8Path(dir) + ": " + std::strerror(errno);
+    return {};
+#endif
+}
+
+// ** A SCAN SAYS WHEN THE OUTPUT IS A LINK THAT IS NOT WRITTEN THROUGH. ** The run ends at such a link before it
+// writes (saveSrtLinkRefused); a scan, which is pointed at a name of its own, did not ask and said "Scan: no
+// warnings." It asks of the output as given and refuses with the run's line. Not for a split, which is never
+// written through a link: the run does not ask there either.
+static void scanRefusesLink(const std::string& given, const bool file, const bool split)
+{
+    if (!file || split)
+        return;
+    std::string shownName = given;
+#ifdef _WIN32
+    std::replace(shownName.begin(), shownName.end(), '/', '\\');
+#endif
+    if (std::string why; saveSrtLinkRefused(given, why))
+        throw OutputError(saveSrtLinkRefusedLine("The output", shownName, why));
+}
+
+// ** A SCAN SAYS WHEN THE OUTPUT'S FOLDER CANNOT BE WRITTEN. ** The mux makes the folders of its output and is refused
+// at its start where it cannot: a folder that cannot be written (a read-only drive, a container's volume mounted
+// read-only, a user without rights in it), a file in the path. A scan writes nothing, so nothing tried, and it said
+// "Scan: no warnings." It asks the system now, without writing, whether the nearest folder of the output that is there
+// takes what the run makes in it, and refuses as the mux does. file: the output is a file, else a folder of files.
+static void refuseUnwritablePlace(const std::string& given, const bool file, const bool split = false)
+{
+    scanRefusesLink(given, file, split);
+    const std::filesystem::path out = fsPath(given);
+    std::filesystem::path dir = file ? out.parent_path() : out;
+    if (dir.empty())
+        dir = ".";
+    std::error_code ec;
+    bool folders = false;  // folders are made in it: of the path, or of the disc or demux folder
+    while (!std::filesystem::exists(dir, ec))
+    {
+        folders = true;
+        if (!dir.has_parent_path() || dir.parent_path() == dir)
+        {
+            if (dir.is_relative() && !dir.has_root_name())
+                dir = ".";  // the first folder of a relative path is made in the current one
+            break;
+        }
+        dir = dir.parent_path();
+    }
+    if (!std::filesystem::exists(dir, ec))
+        THROW(ERR_OUTPUT, "The output " << given << " cannot be written: " << utf8Path(dir) << " is not there.")
+    if (!std::filesystem::is_directory(dir, ec))
+        THROW(ERR_OUTPUT,
+              "The output " << given << " cannot be written: " << utf8Path(dir) << " is a file, not a folder.")
+    if (const std::string why = whyNotWritable(dir, folders || !file); !why.empty())
+        THROW(ERR_OUTPUT, "The output " << given << " cannot be written: " << why << ".")
+}
+
 // Wrap an existing BDMV folder into a burnable UDF 2.50 BD-ROM ISO byte-for-byte (works with any
-// unprotected BDMV, authored or copied), applying the dual-layer guard band. No re-mux, no re-numbering
-// - so BD-J menus and every clip/playlist
-// reference stay valid. The largest .m2ts (the main movie) is written FIRST so it straddles the ~25 GB
-// physical layer break and gets the guard band; the rest fill layer 1. Skips MakeMKV helper folders.
+// unencrypted BDMV, authored or copied; a folder of still encrypted clips is refused), applying the dual-layer
+// guard band. No re-mux, no re-numbering - so BD-J menus and every clip/playlist
+// reference stay valid. The navigation files come first, at the start of layer 0; then the largest .m2ts (the main
+// movie), so it straddles the ~25 GB physical layer break and gets the guard band; the rest fill layer 1. Skips
+// MakeMKV helper folders.
 // Read one PCR (90 kHz base units) from an .m2ts file near the given byte offset, scanning up to
 // ~7.7 MB of source packets backward (dir=-1) or forward (dir=+1). Used to translate a guard pad's
 // position inside a stream file into an approximate playback time.
@@ -2421,9 +2809,14 @@ static bool writeSsifGroup(IsoWriter* iso, const string& srcRoot, const BdSsifGr
         return false;
     }
     ISOFile* baseOut = iso->createFile();
-    baseOut->open(g.baseRel.c_str(), File::ofWrite);
     ISOFile* depOut = iso->createFile();
-    depOut->open(g.depRel.c_str(), File::ofWrite);
+    // the image is the output: an entry that cannot be made is about it (exit code 3), not about a source
+    if (!baseOut->open(g.baseRel.c_str(), File::ofWrite) || !depOut->open(g.depRel.c_str(), File::ofWrite))
+    {
+        delete baseOut;
+        delete depOut;
+        throw OutputError("Can't add " + g.baseRel + " and " + g.depRel + " to the image");
+    }
 
     auto copyChunk = [&](File& in, ISOFile* out, int64_t bytes)
     {
@@ -2516,6 +2909,9 @@ struct GuardedIsoOptions
     // removed is said after that error, and not at all when outIso is the temporary name of KeepOldOutput
     bool partOfMux = false;
     bool tempName = false;
+    // --bdmv-to-iso over an image that is there: the new image takes the old one's place (KeepOldOutput), before the
+    // run says it is complete
+    std::function<void()> beforeSuccess;
 };
 
 // ** AN OUTPUT A FAILED JOB MADE IS SAID TO BE REMOVED. ** One line, after the error that ended the job: while an
@@ -2527,13 +2923,79 @@ static std::vector<std::string>& removedOutputNotes()
     return notes;
 }
 
-static void noteRemovedOutput(const std::string& name, const bool afterError = false)
+static void noteAfterError(std::string line, const bool afterError = false)
 {
-    std::string line = "The unfinished output " + name + " was removed.";
     if (afterError || std::uncaught_exceptions() > 0)
         removedOutputNotes().push_back(std::move(line));
     else
         LTRACE(LT_WARN, 2, line);
+}
+
+static void noteRemovedOutput(const std::string& name, const bool afterError = false)
+{
+    noteAfterError("The unfinished output " + name + " was removed.", afterError);
+}
+
+// ** A FILE KNOWN TO BE ANOTHER ONE STAYS, AND IS SAID ONCE. ** A failed job removed the file under the name of its
+// unfinished output also where another program had put its own file there while the job ran. Where the name is known
+// to open another file than the one this program wrote by it (writtenFiles), that file stays now, with one line, said
+// once for a name however many clean-ups come to it; where that cannot be told, the file goes, as before. True where
+// the file stays; shownName is the name as given, where the caller has it.
+static bool keepAnotherFile(const std::filesystem::path& p, const bool afterError = false,
+                            const std::string& shownName = {})
+{
+    const std::u8string u = p.u8string();
+    std::string name(u.begin(), u.end());
+    if (writtenFiles::madeHere(name) != 0)
+        return false;
+    if (!shownName.empty())
+        name = shownName;
+#ifdef _WIN32
+    else  // without the prefix of a long path (fsPath)
+    {
+        std::replace(name.begin(), name.end(), '/', '\\');
+        if (strStartWith(name, "\\\\?\\UNC\\"))
+            name = "\\" + name.substr(7);
+        else if (strStartWith(name, "\\\\?\\"))
+            name = name.substr(4);
+    }
+#endif
+    static std::set<std::string> said;
+    std::error_code ec;
+    const std::filesystem::path full = std::filesystem::absolute(p, ec);
+    const std::u8string key = (ec ? p : full).lexically_normal().u8string();
+#ifdef _WIN32
+    if (said.insert(strToLowerCase(std::string(key.begin(), key.end()))).second)
+#else
+    if (said.insert(std::string(key.begin(), key.end())).second)
+#endif
+        noteAfterError("The file " + name + " was not removed: it is not the file this job wrote.", afterError);
+    return true;
+}
+
+// ** A FILE OF THE JOB THAT IS REMOVED LETS ITS NUMBER GO, ONE THAT STAYS KEEPS IT. ** Removes p, then tells the
+// record the result (writtenFiles::removed): a file that went lets its number go, so that a new file given that number
+// is not taken for the job's; a file whose removal failed (no right, or on Windows held open) is still the job's at the
+// next clean-up of its name.
+static bool removeOwnFile(const std::filesystem::path& p, std::error_code& ec)
+{
+    const bool gone = std::filesystem::remove(p, ec);
+    const std::u8string u = p.u8string();
+    writtenFiles::removed(std::string(u.begin(), u.end()), gone);
+    return gone;
+}
+
+// An output that is there is kept until the new one is complete (KeepOldOutput), so the drive needs room for both
+static void warnRoomForBoth(const std::filesystem::path& dir, const int64_t estimate)
+{
+    std::error_code ec;
+    const auto space = std::filesystem::space(dir, ec);
+    if (!ec && estimate > 0 && static_cast<int64_t>(space.available) < estimate)
+        LTRACE(LT_WARN, 2,
+               "Warning: the output exists already. It is kept until the new one is complete, so the drive needs "
+               "room for both: about "
+                   << space.available / 1000000 << " MB are free, and the new output may need about "
+                   << estimate / 1000000 << " MB. If the drive fills up, the job stops and the old output stays.");
 }
 
 static void printRemovedOutputNotes()
@@ -2544,12 +3006,64 @@ static void printRemovedOutputNotes()
 
 // sizeRefused, when given, comes back true when the finished image was refused because it does not fit the disc
 static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused = nullptr);
+static int buildIsoKeepingOld(GuardedIsoOptions& opt);
 static bool endBySignal();
+static void markOutputInPlace();
 
 // "100.0% complete" was printed when the sources were read, and a job that then failed, a track found empty, an image
 // too big for the disc, had shown it before its error. The progress lines stop at 99.9 percent, and this is printed
 // once every final check has passed, right before the job says it has succeeded. A job that fails never shows it.
 static void reportJobComplete() { cout << "100.0% complete" << std::endl; }
+
+// The folder in which a run of --inner-only whose image did not fit the disc keeps its disc: <name>.tsmuxer-inner
+// beside the image <name>.iso (see keepInnerDisc)
+static std::filesystem::path keptInnerDisc(const std::string& image)
+{
+    const std::filesystem::path out = fsPath(image);
+    const std::u8string name = out.stem().u8string() + u8".tsmuxer-inner";
+    return (out.has_parent_path() ? out.parent_path() : std::filesystem::path(".")) / std::filesystem::path(name);
+}
+
+// ** THE REFUSAL NAMES THE OPTIONS OF THE SAME IMAGE. ** A run of --inner-only whose image did not fit the disc said
+// that an image can be made from the kept disc with --bdmv-to-iso, and named no option. Made so, the image is not the
+// one a mux lays out: its files are in another order, a 3D disc plays in 2D only, and a label or extra room the job
+// gave is not in it. The options that give the image of a mux are named now: those every disc needs, --3d-single-copy
+// for a 3D disc, those of the job's own that an image takes, and the size of the disc, with its breaks where the job
+// gave breaks.
+static std::string sameImageOptions(const bool stereo, const bool label, const bool extraSpace,
+                                    const bool constantHeader, const bool breaks)
+{
+    std::string options = "--inner-only --original-order";
+    if (stereo)
+        options += " --3d-single-copy";
+    std::vector<std::string> own;
+    if (label)
+        own.emplace_back("--label");
+    if (extraSpace)
+        own.emplace_back("--extra-iso-space");
+    if (constantHeader)
+        own.emplace_back("--constant-iso-hdr");
+    for (size_t i = 0; i < own.size(); ++i)
+        options += (i == 0 ? ", the " : i + 1 == own.size() ? " and " : ", ") + own[i];
+    if (!own.empty())
+        options += " of this job";
+    return options +
+           (breaks ? " and the --disc-size and --layer-break-lbn of the disc" : " and the --disc-size of the disc");
+}
+
+// ** A KEPT DISC IS NAMED AFTER A RUN THAT SUCCEEDS. ** The disc a refused run kept stayed beside the image when a
+// later run of the output made it, and nothing said that it was still there.
+static void noteKeptInnerDisc(const std::string& image)
+{
+    const std::filesystem::path kept = keptInnerDisc(image);
+    if (std::error_code ec; std::filesystem::is_directory(std::filesystem::symlink_status(kept, ec)))
+    {
+        const std::u8string u = kept.u8string();
+        LTRACE(LT_INFO, 2,
+               "The disc an earlier run of this output kept, as its image did not fit the disc, is still in "
+                   << std::string(u.begin(), u.end()) << ". It can be removed when it is no longer needed.");
+    }
+}
 
 static int bdmvFolderToGuardedIso(const int argc, char** argv)
 {
@@ -2669,6 +3183,11 @@ static int bdmvFolderToGuardedIso(const int argc, char** argv)
                 }
                 extraIsoSpace = static_cast<int>(strToInt32(v.c_str()));
             }
+            else if (const std::string unknown = unknownOptionError(a, " for --bdmv-to-iso."); !unknown.empty())
+            {
+                LTRACE(LT_ERROR, 2, unknown);  // (see unknownOptionError)
+                return ExitCode::Usage;
+            }
             else
                 positional.push_back(a);
         }
@@ -2699,6 +3218,15 @@ static int bdmvFolderToGuardedIso(const int argc, char** argv)
     if (discSizeSectors > 0)
         discCapacitySectors = discSizeSectors;
     GuardedIsoOptions opt;
+    // ** THE IMAGE HAS AN IMAGE NAME. ** An output without .iso, as "film" for "film.iso", a folder ending in a slash
+    // or a name of spaces, was opened as a disc folder, which has no image writer, and the copy ended with a crash
+    // (a segmentation fault). It is refused with what to give, as --make-sample asks for a .zip.
+    if (!isValidFileName(positional[1]) || !strEndWith(strToLowerCase(positional[1]), ".iso"))
+    {
+        LTRACE(LT_ERROR, 2,
+               "The image is written as an .iso file: name the output <name>.iso, not \"" << positional[1] << "\".");
+        return ExitCode::Usage;
+    }
     opt.srcRoot = positional[0];
     opt.outIso = positional[1];
     opt.layerBreakGuardMB = layerBreakGuardMB;
@@ -2711,7 +3239,7 @@ static int bdmvFolderToGuardedIso(const int argc, char** argv)
     opt.singleCopy3d = singleCopy3d;
     opt.innerOnly = innerOnly;
     opt.noLayerBreakGuard = noLayerBreakGuard;
-    // Decided 27 Oct: a guard given by size is written, and the line says the other option is not used.
+    // A guard given by size is written, and the line says the other option is not used.
     if (noLayerBreakGuard && (layerBreakGuardMB >= 0 || layerBreakGuardBeforeMB >= 0))
         LTRACE(LT_WARN, 2,
                "Warning: --no-layer-break-guard and a guard size are both given; the guard of the size given is "
@@ -2721,10 +3249,14 @@ static int bdmvFolderToGuardedIso(const int argc, char** argv)
     opt.extraIsoSpace = extraIsoSpace;
     opt.discLabel = discLabel;
     opt.metaDir = metaDir;
-    const int result = buildGuardedIso(opt);
-    // stopped during the copy: after Ctrl+C the program ends here as the system ends a stopped one
-    if (result == ExitCode::Stopped)
-        endBySignal();
+    const std::string image = opt.outIso;  // as given: buildIsoKeepingOld names the file it writes
+    const int result = buildIsoKeepingOld(opt);
+    // stopped during the copy, or asked to stop while the image was finished and then refused: after Ctrl+C the
+    // program ends here as the system ends a stopped one
+    if (result != 0 && endBySignal())
+        return ExitCode::Stopped;
+    if (result == 0)
+        noteKeptInnerDisc(image);
     return result;
 }
 
@@ -2786,14 +3318,16 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
             }
         }
     }
-    // A disc image as the source is read where it is; written over by the new image, it would be gone.
+    // A disc image as the source is read where it is; written over by the new image, it would be gone. The output as
+    // given: over an image that is there, outIso is its temporary name (buildIsoKeepingOld).
     if (std::string image; discImage::split(srcRoot, &image, nullptr))
     {
         std::error_code ec;
-        if (std::filesystem::equivalent(fsPath(image), fsPath(outIso), ec) && !ec)
+        if (std::filesystem::equivalent(fsPath(image), fsPath(shownOutputName(outIso)), ec) && !ec)
         {
             LTRACE(LT_ERROR, 2,
-                   "The output " << outIso << " is the disc image the folder is read from, and writing it would "
+                   "The output " << shownOutputName(outIso)
+                                 << " is the disc image the folder is read from, and writing it would "
                                  << "destroy that source. Choose another output name.");
             return ExitCode::Usage;
         }
@@ -2933,6 +3467,35 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
     }
     for (const auto& s : skippedTop)
         LTRACE(LT_INFO, 2, "  skipping \"" << s << "\" (not part of the BDMV disc structure)");
+
+    // ** A FOLDER OF STILL ENCRYPTED CLIPS IS REFUSED. ** Its .m2ts and .ssif files were copied into the image byte for
+    // byte without a word, while a mux refuses the same clips, and an image of them does not play. Each stream file
+    // of the image is tested as a mux tests a clip (encryptedInput.h), and the folder is refused before the image is
+    // opened. Nothing is decrypted. The folder a mux with --inner-only has just made is its own output and is not
+    // tested.
+    if (!opt.partOfMux)
+    {
+        size_t streamFiles = 0;
+        size_t encrypted = 0;
+        bool aacsFolder = false;
+        for (const auto& item : items)
+        {
+            aacsFolder = aacsFolder || strToUpperCase(item.rel).rfind("AACS/", 0) == 0;
+            const string ext = strToUpperCase(extractFileExt(item.rel));
+            if (ext != "M2TS" && ext != "SSIF")
+                continue;
+            ++streamFiles;
+            if (isEncryptedInput(item.full, true))
+                ++encrypted;
+        }
+        if (encrypted > 0)
+            THROW(ERR_SOURCE, "bdmv-to-iso: " << encrypted << " of the " << streamFiles
+                                              << " stream files (.m2ts, .ssif) of " << srcRoot
+                                              << (encrypted == 1 ? " is" : " are") << " still encrypted"
+                                              << (aacsFolder ? ", and the folder has an AACS folder" : "")
+                                              << ". tsMuxeR cannot read an encrypted file and does not decrypt; the "
+                                                 "folder needs to be decrypted first. Nothing was written.")
+    }
 
     // Two names of one folder that a UDF file identifier cannot tell apart: a name in 16 bit characters keeps only
     // its first 127. The writer refused them only when it finished the image, so a refused image was left behind,
@@ -3121,14 +3684,6 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
             LTRACE(LT_INFO, 2, "  standard folders: generated BACKUP from " << backup.size() << " navigation file(s)");
     }
 
-    // Default: largest .m2ts first, so the main movie straddles the layer break and gets the guard
-    // band. --original-order keeps the files in their disc order instead; better for seamless
-    // branching titles whose many segments should stay physically close to their playback order.
-    if (originalOrder)
-        std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.rel < b.rel; });
-    else
-        std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.size > b.size; });
-
     // A stream file, and the first view of a 3D group, starts on a 64 KB boundary of the image: up to 31 sectors of
     // zeros before each, which the arithmetic below keeps room for
     auto isStreamItem = [](const Item& it)
@@ -3136,6 +3691,22 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         const string r = strToUpperCase(it.rel);
         return it.ssifGroup >= 0 || strEndWith(r, ".M2TS") || strEndWith(r, ".SSIF");
     };
+    // The navigation files (every file under BDMV but the streams, and CERTIFICATE) come first, at the start of layer
+    // 0, where a player reads them before any stream; they keep the order of the listing. BACKUP is written behind all
+    // the data by IsoWriter in any case. Then the streams and any other file: by default the largest first, so the main
+    // movie straddles the layer break and gets the guard band; --original-order keeps them in the order of the listing,
+    // better for seamless branching titles whose many segments should stay physically close to their playback order.
+    auto isNavigationItem = [&isStreamItem](const Item& it)
+    {
+        if (isStreamItem(it))
+            return false;
+        const string r = strToUpperCase(it.rel);
+        return (r.rfind("BDMV/", 0) == 0 && r.rfind("BDMV/BACKUP/", 0) != 0) || r.rfind("CERTIFICATE/", 0) == 0;
+    };
+    const auto afterNavigation = std::stable_partition(items.begin(), items.end(), isNavigationItem);
+    if (!originalOrder)
+        std::stable_sort(afterNavigation, items.end(), [](const Item& a, const Item& b) { return a.size > b.size; });
+
     const int64_t alignSectors = 31 * static_cast<int64_t>(std::count_if(items.begin(), items.end(), isStreamItem));
 
     // The copy buffer below, named here because two pieces of arithmetic depend on its size: a guard
@@ -3263,8 +3834,8 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
             // whole MB, as the guard has always been given
             std::vector<int> guardMB;
             for (const int64_t g : guard) guardMB.push_back(static_cast<int>(g * 2048 / (1024 * 1024)));
-            // With --bdmv-to-iso a guard is taken beside --inner-only, as it was when released, with a warning (decided
-            // 12 Oct). The guard was replaced without a word. A meta line refuses the two together, so this is that
+            // With --bdmv-to-iso a guard is taken beside --inner-only, as it was when released, with a warning.
+            // The guard was replaced without a word. A meta line refuses the two together, so this is that
             // route only.
             if (layerBreakGuardMB >= 0)
                 LTRACE(LT_WARN, 2,
@@ -3416,19 +3987,23 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         "bdmv-to-iso: " << items.size() << " files, " << static_cast<int64_t>(total / 1000000) << " MB -> " << outIso);
     if (layerBreakGuardMB >= 0 && !defaultGuard)
     {
-        // the first-file size is only meaningful for largest-first (it names the main movie);
-        // in original order the first file is typically a tiny playlist and "0 MB" reads broken
+        // the size of the first file after the navigation files is only meaningful for largest-first (it names the
+        // main movie); in original order it is any clip
         if (originalOrder)
             LTRACE(LT_INFO, 2,
                    "  layer-break guard " << layerBreakGuardMB << " MB after"
                                           << (layerBreakGuardBeforeMB >= 0 ? " + custom before-zone" : "")
                                           << "; original file order");
         else
+        {
+            const auto firstAfterNavigation = std::find_if_not(items.begin(), items.end(), isNavigationItem);
+            const int64_t firstMB =
+                firstAfterNavigation == items.end() ? 0 : static_cast<int64_t>(firstAfterNavigation->size / 1000000);
             LTRACE(LT_INFO, 2,
                    "  layer-break guard " << layerBreakGuardMB << " MB after"
                                           << (layerBreakGuardBeforeMB >= 0 ? " + custom before-zone" : "")
-                                          << "; largest file first (" << static_cast<int64_t>(items[0].size / 1000000)
-                                          << " MB)");
+                                          << "; largest file first (" << firstMB << " MB)");
+        }
     }
 
     // Fit-to-disc check. Of the three padding paths only --inner-only ever consulted the target
@@ -3489,6 +4064,14 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
                 guardOverrunSectors += overrunSectors;
             }
         }
+    }
+    // over an image that is there, written under a temporary name (buildIsoKeepingOld): the room for both images, by
+    // the size of this one with the room for its file system; a mux has said it by its own estimate
+    if (opt.tempName && !opt.partOfMux)
+    {
+        const std::filesystem::path image = fsPath(outIso);
+        warnRoomForBoth(image.has_parent_path() ? image.parent_path() : std::filesystem::path("."),
+                        (payloadSect + guardZoneSectors + UDF_MARGIN_SECTORS) * 2048);
     }
     // --inner-only is exempt from the ESTIMATE only. It has already done this arithmetic against the
     // same capacity, reserving both the UDF margin and the overrun, so its guard is by construction
@@ -3564,7 +4147,16 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
                 return;
             if (!sideFileExisted)
                 std::filesystem::remove(fsPath(name + ".layerbreak.txt"), ec);
-            if (std::filesystem::remove(fsPath(name), ec) && !quiet)
+            // ** THE LINK OF AN UNFINISHED IMAGE STAYS. ** An image named by a symbolic link to a file that was not
+            // there was written through the link, and when it was not finished the link itself was removed here,
+            // with the line that the output was removed. The link is the user's: it stays. The file written through
+            // it goes with the output this job made (KeepOldOutput), which says the line, once; where the name of
+            // that file could not be worked out it stays, and that is said there.
+            if (std::filesystem::is_symlink(fsPath(name), ec))
+                return;
+            if (keepAnotherFile(fsPath(name), afterError, name))
+                return;
+            if (removeOwnFile(fsPath(name), ec) && !quiet)
                 noteRemovedOutput(name, afterError);
         }
     } unfinished;
@@ -3587,6 +4179,11 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         return ExitCode::Output;
     }
     IsoWriter* iso = helper.isoWriter();
+    if (iso == nullptr)  // not an image name: the callers give one (bdmvFolderToGuardedIso), and a crash is no answer
+    {
+        LTRACE(LT_ERROR, 2, "Can't create output ISO " << outIso << ": it is not named .iso");
+        return ExitCode::Output;
+    }
     if (!innerBefore.empty())
         iso->setLayerBreakGuards(innerBefore, innerAfter);
     // The volume label, as the direct ISO path sets it: "Blu-Ray" when none is given. Without --label, or with an empty
@@ -3658,7 +4255,9 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         }
         // freed on every way out of the copy: a stop, like a write error before it, left it behind
         const std::unique_ptr<ISOFile> out(iso->createFile());
-        out->open(item.rel.c_str(), File::ofWrite);
+        // the image is the output: an entry of it that cannot be made or written ended with 2, as a source does (#74)
+        if (!out->open(item.rel.c_str(), File::ofWrite))
+            throw OutputError("Can't add " + item.rel + " to the image");
         const int64_t dataLbn = iso->currentImageLBA();
         int n;
         int64_t copied = 0;
@@ -3669,7 +4268,7 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
             if (out->write(buf.data(), static_cast<uint32_t>(n)) < 0)
             {
                 LTRACE(LT_ERROR, 2, "Write error on " << item.rel);
-                return ExitCode::Source;
+                return ExitCode::Output;
             }
             copied += n;
             written += n;
@@ -3833,6 +4432,8 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
     }
     else if (opt.layerBreakLbns.empty())
         reportBd50Layout(outIso, "--disc-size=bd100", "--disc-size=32585728s");
+    if (opt.beforeSuccess)
+        stopBeforeCommit();  // (see buildIsoKeepingOld): a stop removes the image, and its map
     unfinished.keep = true;
     // Written in place over an image that was there (--bdmv-to-iso), an image with no pads left the layer break map of
     // the old image beside it, which described a disc that was no longer there. Over a temporary name (KeepOldOutput)
@@ -3842,6 +4443,8 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         std::error_code ec;
         std::filesystem::remove(fsPath(outIso + ".layerbreak.txt"), ec);
     }
+    if (opt.beforeSuccess)
+        opt.beforeSuccess();
     if (!opt.partOfMux)  // a mux prints it with its own success
         reportJobComplete();
     LTRACE(LT_INFO, 2, "bdmv-to-iso complete -> " << shownOutputName(outIso));
@@ -4150,7 +4753,12 @@ static void reportFinishedDiscSize(const std::string& outputRoot, const int64_t 
 static void reportSplitWithoutParameterSets(const MuxerManager& muxerManager)
 {
     const auto mainMuxer = dynamic_cast<TSMuxer*>(muxerManager.getMainMuxer());
-    if (mainMuxer == nullptr || !mainMuxer->isSplitting())
+    // A cut that begins after the start is one too, a demux of one as well: it begins after the parameter sets of the
+    // source. Not a Matroska file, whose CodecPrivate holds them.
+    const bool split = mainMuxer != nullptr && mainMuxer->isSplitting();
+    const bool cut =
+        muxerManager.getCutStart() > 0 && dynamic_cast<MatroskaMuxer*>(muxerManager.getMainMuxer()) == nullptr;
+    if (!split && !cut)
         return;
 
     for (const StreamInfo& si : muxerManager.getStreamInfo())
@@ -4161,13 +4769,22 @@ static void reportSplitWithoutParameterSets(const MuxerManager& muxerManager)
         if (reader == nullptr || !reader->isSubStream() || reader->spsPpsRepeatedInStream())
             continue;
         const std::string name = si.m_fullStreamName.empty() ? ("\"" + si.m_streamName + "\"") : si.m_fullStreamName;
-        LTRACE(LT_WARN, 2,
-               "Warning: " << name
-                           << " (the second view of a 3D stream) was split, and its parameter sets appear only "
-                              "once at the start, so every part after the first refers to a parameter set it does "
-                              "not contain and will not decode on its own. Add contSPS to that line to repeat them "
-                              "before each key frame. The parts already written are affected; this is not a "
-                              "warning about the next run.");
+        if (split)
+            LTRACE(LT_WARN, 2,
+                   "Warning: " << name
+                               << " (the second view of a 3D stream) was split, and its parameter sets appear only "
+                                  "once at the start, so every part after the first refers to a parameter set it does "
+                                  "not contain and will not decode on its own. Add contSPS to that line to repeat them "
+                                  "before each key frame. The parts already written are affected; this is not a "
+                                  "warning about the next run.");
+        else
+            LTRACE(LT_WARN, 2,
+                   "Warning: " << name
+                               << " (the second view of a 3D stream) was cut, and its parameter sets appear only once "
+                                  "at the start of the source, before --cut-start, so the output refers to a parameter "
+                                  "set it does not contain and its second view will not decode. Add contSPS to that "
+                                  "line to repeat them before each key frame. The output already written is affected; "
+                                  "this is not a warning about the next run.");
     }
 }
 
@@ -4240,6 +4857,270 @@ static bool pathIsInside(const std::filesystem::path& child, const std::filesyst
 // not exist yet is written in place, as before. A demux into a folder that exists is written into a temporary folder
 // inside it: a demux refused at its end (a cut past the end of the sources) had emptied the files of an earlier demux
 // of the same sources.
+// ** ONE RUN OF AN OUTPUT AT A TIME. ** The temporary names carry the number of the process, and two runs of one output
+// at the same time in two containers (each process 1 there) took the same names: the second removed the files of the
+// first as left by an earlier run, the first went on into removed files, and the output was broken while both said
+// they had succeeded. Two runs of a new output wrote into the same file even with numbers of their own. A run now holds
+// a lock of the system on <output>.tsmuxer-lock beside the output while it runs; a second run of that output is
+// refused before it writes anything. The system frees the lock when a run ends in any way, killed too, so a run that
+// did not end never stops a later one, and what such a run left is surely not that of a run still going. The file
+// goes when the run ends, also when a stop ends it at once; one a killed run left is taken on by the next run. Where
+// the file cannot be made (a folder that is not there yet, or cannot be written), the run goes on without it, as
+// before.
+class OutputLock
+{
+   public:
+    OutputLock() = default;
+    OutputLock(const OutputLock&) = delete;
+    OutputLock& operator=(const OutputLock&) = delete;
+    ~OutputLock() { release(); }
+
+    // the lock file of an output beside it: its name and ".tsmuxer-lock", the name cut short at a character to stay
+    // within 255 bytes
+    static std::filesystem::path besideName(const std::filesystem::path& dir, const std::u8string& name)
+    {
+        const std::u8string tag = u8".tsmuxer-lock";
+        size_t keep = (std::min)(name.size(), static_cast<size_t>(255) - tag.size());
+        while (keep > 0 && keep < name.size() && (static_cast<uint8_t>(name[keep]) & 0xC0) == 0x80)
+            --keep;  // not inside a UTF-8 sequence
+        return dir / std::filesystem::path(name.substr(0, keep) + tag);
+    }
+
+    // Takes the lock in the file given for the output shown; throws OutputError when another run holds it. On
+    // Windows the name of the lock file is taken in the form its own length asks for (windowsPath): it is longer than
+    // the name of the output it lies beside, and can need the long form where that name does not. A name that is no
+    // text (half a pair of UTF-16 units in the name of a folder above the output) cannot be judged that way: it is
+    // used as it is, and shown with a mark in place of what is no text.
+    void take(const std::filesystem::path& given, const std::string& shown)
+    {
+        if (!m_path.empty())
+            return;
+#ifdef _WIN32
+        std::filesystem::path lockFile = given;
+        if (const std::string text = toUtf8(given.c_str()); given.native() == toWide(text).data())
+            lockFile = std::filesystem::path(toWide(windowsPath(text)).data());
+#else
+        const std::filesystem::path& lockFile = given;
+#endif
+        for (int attempt = 0; attempt < 5; ++attempt)
+        {
+            switch (tryOnce(lockFile))
+            {
+            case Got:
+                m_path = lockFile;
+                for (auto& slot : s_held)
+                    if (const std::filesystem::path::value_type* none = nullptr;
+                        slot.compare_exchange_strong(none, m_path.c_str()))
+                    {
+                        m_listed = true;
+                        break;
+                    }
+                return;
+            case Held:
+            {
+#ifdef _WIN32
+                const std::string held = toUtf8(lockFile.c_str());
+#else
+                const std::u8string u = lockFile.u8string();
+                const std::string held(u.begin(), u.end());
+#endif
+                throw OutputError("Another run writes " + shown + " now: it holds " + held +
+                                  ". Run this job again when that run has ended, or give another output. Nothing "
+                                  "was written.");
+            }
+            case Replaced:
+                // the run that held it ended and removed it, or it cannot be opened yet: again, with the file of that
+                // name now; after the last try the run goes on without a lock
+                continue;
+            case NoLock:
+                return;
+            }
+        }
+    }
+
+    // A stop that ends the program at once (onStopSignal, onConsoleEvent) runs no destructor: the lock files held
+    // are removed there, by what a signal handler may call
+    static void removeHeld()
+    {
+        for (auto& slot : s_held)
+            if (const auto* name = slot.exchange(nullptr))
+#ifdef _WIN32
+                DeleteFileW(name);
+#else
+                unlink(name);
+#endif
+    }
+
+    [[nodiscard]] bool held() const { return !m_path.empty(); }
+
+   private:
+    using Name = std::atomic<const std::filesystem::path::value_type*>;
+    static_assert(Name::is_always_lock_free);
+    static inline Name s_held[64] = {};
+    bool m_listed = false;
+    // Takes the file off the list; false when a stop has taken it off to remove it, and the program is ending
+    bool unhold()
+    {
+        if (!m_listed)
+            return true;
+        m_listed = false;
+        for (auto& slot : s_held)
+            if (const std::filesystem::path::value_type* mine = m_path.c_str();
+                slot.compare_exchange_strong(mine, nullptr))
+                return true;
+        return false;
+    }
+    // a stop on another thread (the console window closed) removes the file and ends the program: the name it
+    // removes stays as it is until then
+    static void waitForTheEnd()
+    {
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    enum Outcome
+    {
+        Got,
+        Held,
+        Replaced,
+        NoLock
+    };
+    std::filesystem::path m_path;
+#ifdef _WIN32
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+    static bool sameFile(const HANDLE h, const std::filesystem::path& p)
+    {
+        const HANDLE now = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (now == INVALID_HANDLE_VALUE)
+            return false;
+        BY_HANDLE_FILE_INFORMATION a{}, b{};
+        const bool same = GetFileInformationByHandle(h, &a) && GetFileInformationByHandle(now, &b) &&
+                          a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+                          a.nFileIndexLow == b.nFileIndexLow;
+        CloseHandle(now);
+        return same;
+    }
+    Outcome tryOnce(const std::filesystem::path& p)
+    {
+        const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            // a file the run that held it has just removed is there until its last handle closes, and cannot be
+            // opened: again in a moment (take)
+            if (GetLastError() == ERROR_ACCESS_DENIED)
+            {
+                Sleep(20);
+                return Replaced;
+            }
+            return NoLock;
+        }
+        OVERLAPPED ov{};
+        if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov))
+        {
+            const DWORD err = GetLastError();
+            CloseHandle(h);
+            return err == ERROR_LOCK_VIOLATION ? Held : NoLock;
+        }
+        if (!sameFile(h, p))
+        {
+            CloseHandle(h);
+            return Replaced;
+        }
+        m_handle = h;
+        return Got;
+    }
+    void release()
+    {
+        if (m_handle == INVALID_HANDLE_VALUE)
+            return;
+        if (!unhold())
+            waitForTheEnd();
+        DeleteFileW(m_path.c_str());  // removed while held: a run that opens it now finds it replaced (tryOnce)
+        CloseHandle(m_handle);
+        m_handle = INVALID_HANDLE_VALUE;
+        m_path.clear();
+    }
+#else
+    int m_fd = -1;
+    Outcome tryOnce(const std::filesystem::path& p)
+    {
+        // for writing, as an exclusive lock over NFS needs; only for reading where another user's file allows no more
+        int fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+        if (fd < 0 && errno == EACCES)
+            fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0)
+            return NoLock;
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+        {
+            const int err = errno;
+            close(fd);
+            return err == EWOULDBLOCK ? Held : NoLock;
+        }
+        struct stat held = {};
+        struct stat named = {};
+        if (fstat(fd, &held) != 0 || stat(p.c_str(), &named) != 0 || held.st_dev != named.st_dev ||
+            held.st_ino != named.st_ino)
+        {
+            close(fd);
+            return Replaced;
+        }
+        m_fd = fd;
+        return Got;
+    }
+    void release()
+    {
+        if (m_fd < 0)
+            return;
+        if (!unhold())
+            waitForTheEnd();
+        unlink(m_path.c_str());  // removed while held: a run that opens it now finds it replaced (tryOnce)
+        close(m_fd);
+        m_fd = -1;
+        m_path.clear();
+    }
+#endif
+};
+
+// ** THE FILE OF A LINK, ALSO WHERE THE WHOLE PATH CANNOT BE WORKED OUT. ** The file an output's symbolic link names
+// was asked of the system as a whole path, which it cannot give where a folder above the output may not be read (a job
+// started in a folder it could no longer reach by its path). No file was found then: a job over a file that was there
+// replaced the link with a plain file and left the file with the old output. There the link is followed by the name
+// it holds, through a link of a link too, and the file it ends at is taken where the system says that it is the file
+// the link opens. Empty, with ec set, where there is none.
+static std::filesystem::path fileOfLink(const std::filesystem::path& link, std::error_code& ec)
+{
+    std::filesystem::path file = std::filesystem::canonical(link, ec);
+    if (!ec)
+    {
+        // a whole path can be worked out without the link being opened: it is taken only where the system opens
+        // that file through the link
+        if (std::filesystem::equivalent(link, file, ec) && !ec)
+            return file;
+        if (!ec)
+            ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {};
+    }
+    file = link;
+    for (int links = 0; links < 40; ++links)
+    {
+        if (!std::filesystem::is_symlink(std::filesystem::symlink_status(file, ec)))
+            break;
+        const std::filesystem::path to = std::filesystem::read_symlink(file, ec);
+        if (ec)
+            return {};
+        file = to.is_absolute() ? to : file.parent_path() / to;
+    }
+    // a ring of links, nothing where the name ends, or another file than the one the link opens
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(file, ec)) || ec ||
+        !std::filesystem::equivalent(link, file, ec) || ec)
+    {
+        if (!ec)
+            ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {};
+    }
+    return file;
+}
+
 // ** AN OUTPUT THE JOB MADE GOES WHEN THE JOB FAILS. ** An output that did not exist was written in place and left as
 // far as the job had come: a meta line with the wrong codec, a track a WebM file cannot hold or a mux that stopped
 // before its sources were read left a file, a disc folder or a demux folder that looked like a result. Only what this
@@ -4249,10 +5130,10 @@ static bool pathIsInside(const std::filesystem::path& child, const std::filesyst
 // says the output holds what the file has, and a new output is kept then (keepNewOutput), as that message says.
 // ** A JOB WITH ITS OWN NUMBERS ADDS TO A DISC FOLDER. ** --mplsOffset and --m2tsOffset are there to put a title beside
 // the others of a disc, one run for each title. Replacing the BDMV folder removed the titles of the runs before. With
-// either option the new files join the folder, and the files a run writes for every title (index.bdmv,
-// MovieObject.bdmv) replace those there, as they always did. A playlist or clip number that is taken is refused, not
-// replaced; the blank playlist is the same one for each run. The job is still written beside the folder first, so a
-// failed one adds nothing.
+// either option the new files join the folder. The files a run writes for every title (index.bdmv, MovieObject.bdmv)
+// replace those there with ones that keep the folder's titles and add the new one (writeBluRayFiles). A playlist or
+// clip number that is taken is refused, not replaced; the blank playlist is the same one for each run. The job is still
+// written beside the folder first, so a failed one adds nothing.
 class KeepOldOutput
 {
    public:
@@ -4268,56 +5149,99 @@ class KeepOldOutput
             return;
         std::error_code ec;
         if (m_folder || m_demux)
-            std::filesystem::remove_all(m_tmp, ec);
-        else
-            for (const auto& p : ownFiles()) std::filesystem::remove(p, ec);
+            std::filesystem::remove_all(m_tmp, ec);  // a folder named by this run's process: whole, by its name
+        else if (!m_keepWritten)
+            for (const auto& p : ownFiles()) removeFile(p);
+        // ** A FAILED JOB SAYS THAT THE OUTPUT THERE STAYS. ** A job that failed over an existing output, on a full
+        // drive for one, named only the temporary file it had written, and nothing said that the output of that name
+        // was still there as before.
+        noteAfterError("The output " + shown(m_givenName) + " is as it was before the job.");
     }
 
-    // A file output (TS, M2TS, ISO, Matroska): returns the name to write. Its split parts are name.split.n.ext.
-    std::string forFile(const std::string& dst, const int64_t estimate)
+    // A file output (TS, M2TS, ISO, Matroska): returns the name to write. Its split parts are name.split.n.ext; split
+    // says the job writes them in place of the file.
+    std::string forFile(const std::string& given, const int64_t estimate, const bool split)
     {
+        // ** A LINKED OUTPUT IS REPLACED WHERE THE LINK POINTS. ** An output named by a symbolic link to a file was
+        // replaced by a plain file holding the new output, and the file the link pointed to kept the old one. The new
+        // output is written beside that file and takes its place; the link stays and points to it. A split writes no
+        // file of that name, only its parts, which are named and placed by the name as given, beside the link.
+        std::string dst = given;
+        std::error_code ec;
+        std::filesystem::path throughLink;  // the file a link to nothing names: the job writes it through the link
+        if (!split && std::filesystem::is_symlink(fsPath(given), ec))
+        {
+            // An output is written through a link only where the system follows the link to it: else the job ends
+            // here, before anything is written (saveSrtLinkRefused).
+            if (std::string why; saveSrtLinkRefused(given, why))
+                throw OutputError(saveSrtLinkRefusedLine("The output", shown(given), why));
+            const std::filesystem::path target = fileOfLink(fsPath(given), ec);
+            if (!ec && std::filesystem::is_regular_file(target, ec) &&
+                strToLowerCase(pathStr(target.extension())) == strToLowerCase(pathStr(fsPath(given).extension())))
+                dst = pathStr(target);
+            // The job writes through the link only where the link names nothing. That is so only where the system
+            // itself followed the link and found no file (a link it cannot follow gives another error, and nothing
+            // is written through it), and where the name the link ends at is not there either. Any other link is
+            // held beside itself, and nothing is removed through it.
+            else if (std::filesystem::status(fsPath(given), ec).type() == std::filesystem::file_type::not_found)
+                if (const std::string named = saveSrtWrittenName(given); named != given)
+                    if (const std::filesystem::path file = fsPath(named);
+                        std::filesystem::symlink_status(file, ec).type() == std::filesystem::file_type::not_found)
+                        throughLink = file;
+        }
         const std::filesystem::path out = fsPath(dst);
         const std::filesystem::path dir = out.has_parent_path() ? out.parent_path() : std::filesystem::path(".");
         const std::string stem = pathStr(out.stem());
         const std::string ext = pathStr(out.extension());
-        std::error_code ec;
+        // The lock of an output named by a link lies beside the file the link names, there or not: a run that names
+        // that file itself, or by another link, is a run of the same output.
+        const std::filesystem::path& held = throughLink.empty() ? out : throughLink;
+        m_lock.take(OutputLock::besideName(held.has_parent_path() ? held.parent_path() : std::filesystem::path("."),
+                                           held.filename().u8string()),
+                    shown(given));
+        m_dir = dir;
+        m_ext = ext;
+        m_newPrefix = newPrefix(stem, ext);
+        if (strToLowerCase(ext) == ".iso")
+            m_imageSideFile = ext.substr(1) + ".layerbreak.txt";
+        clearLeftoverFiles();
+        // ** A SPLIT PART LEFT BESIDE A LINK TO NOTHING DOES NOT REPLACE THE LINK. ** A name that begins like a split
+        // part of the output counted as "the output is there": the job then wrote beside the link and put its file
+        // in the place of the link, which became a plain file, and the file the link names was never written. Such
+        // a job writes through its link as without that name; the names that were there are not this job's parts,
+        // and a failed job leaves them.
         bool exists = std::filesystem::exists(out, ec);
+        bool partsThere = false;
         for (const auto& e : std::filesystem::directory_iterator(dir, ec))
             if (startsWithName(pathStr(e.path().filename()), stem + ".split."))
-                exists = true;
+                (throughLink.empty() ? exists : partsThere) = true;
         if (!exists)
         {
             // Neither the file nor a split part of it is there: whatever of them a failed job writes goes again. An
             // image this job makes and does not finish holds no disc: it goes also when a source is cut off.
             m_freshFile = out;
+            m_freshWasLink = std::filesystem::is_symlink(out, ec);
+            m_freshLinkFile = throughLink;
+            m_freshPartsWereThere = partsThere;
+            m_freshSplit = split;
             m_freshName = dst;
             m_freshDir = dir;
             m_freshSplitPrefix = stem + ".split.";
+            m_freshExt = ext;
             m_freshIsImage = strToLowerCase(ext) == ".iso";
             m_createdDirs = missingFolders(dir);
             return dst;
         }
-        m_dir = dir;
         m_oldPrefix = stem + ".";
-        m_ext = ext;
-        // A name of up to 255 bytes, as a file name may have, made a temporary name longer than that: it could not be
-        // created, and an existing output of such a name could no longer be replaced. The stem is cut short in the
-        // temporary name, at a character, so that it, its split parts (".split.<n>") and the layer break map of an
-        // image stay within 255 bytes.
-        const std::string tag = ".tsmuxer-new-" + std::to_string(processId()) + ".";
-        const size_t longest = tag.size() + std::string("split.99999.layerbreak.txt").size() + ext.size();
-        size_t keep = longest < 255 ? (std::min)(stem.size(), 255 - longest) : 0;
-        while (keep > 0 && keep < stem.size() && (static_cast<uint8_t>(stem[keep]) & 0xC0) == 0x80)
-            --keep;  // not inside a UTF-8 sequence
-        m_newPrefix = stem.substr(0, keep) + tag;
-        if (strToLowerCase(ext) == ".iso")
-            m_imageSideFile = ext.substr(1) + ".layerbreak.txt";
+        refuseHeldOutput(out, stem, ext, given);
+        m_givenName = given;
         m_armed = true;
         warnRoom(dir, estimate);
         // the messages name stem.ext and stem.split.n.ext, as the user gave them
         const std::string written = pathStr(dir / u8path(m_newPrefix.substr(0, m_newPrefix.size() - 1)));
-        setShownOutputName(written,
-                           strEndWith(dst, ext) ? dst.substr(0, dst.size() - ext.size()) : pathStr(dir / u8path(stem)));
+        const std::string givenExt = pathStr(fsPath(given).extension());
+        setShownOutputName(written, strEndWith(given, givenExt) ? given.substr(0, given.size() - givenExt.size())
+                                                                : pathStr(dir / u8path(stem)));
         if (ext.empty())
             return written;
         return pathStr(dir / u8path(m_newPrefix + ext.substr(1)));
@@ -4338,6 +5262,20 @@ class KeepOldOutput
     {
         const std::filesystem::path out = fsPath(dst);
         std::error_code ec;
+        std::filesystem::path base = out;
+        if (!base.has_filename())
+            base = base.parent_path();
+        lockFolder(base, shown(dst));
+        const std::string tag = ".tsmuxer-new-" + std::to_string(processId());
+        std::filesystem::path beside = base;
+        beside += u8path(tag);
+        const std::filesystem::path inside = out / u8path(tag);
+        for (const auto& left : {beside, inside})  // (see clearLeftoverFiles)
+            if (std::filesystem::exists(left, ec))
+            {
+                putBackOldDisc(left, out, dst);
+                removeLeftover(left, true);
+            }
         if (!std::filesystem::exists(out / "BDMV", ec) && !std::filesystem::exists(out / "CERTIFICATE", ec))
         {
             m_fresh = out;
@@ -4348,20 +5286,16 @@ class KeepOldOutput
         }
         if (numbers.given)
         {
-            refuseTaken(out, "PLAYLIST", numbers.firstPlaylist, "playlist", "--mplsOffset", dst);
-            refuseTaken(out, "STREAM", numbers.firstClip, "clip", "--m2tsOffset", dst);
+            refuseTakenNumbers(dst, numbers);
             m_addToDisc = true;
             m_blankNumber = numbers.blank;
         }
-        std::filesystem::path base = out;
-        if (!base.has_filename())
-            base = base.parent_path();
         m_dir = out;
-        m_tmp = base;
-        m_tmp += u8path(".tsmuxer-new-" + std::to_string(processId()));
+        m_tmp = discTempFolder(beside, inside);
+        m_givenName = dst;
         m_folder = true;
         m_armed = true;
-        warnRoom(base.has_parent_path() ? base.parent_path() : std::filesystem::path("."), estimate);
+        warnRoom(m_tmp.has_parent_path() ? m_tmp.parent_path() : std::filesystem::path("."), estimate);
         setShownOutputName(pathStr(m_tmp), dst);
         return pathStr(m_tmp);
     }
@@ -4372,6 +5306,7 @@ class KeepOldOutput
     {
         const std::filesystem::path out = fsPath(dst);
         std::error_code ec;
+        lockFolder(out.has_filename() ? out : out.parent_path(), shown(dst));
         if (!std::filesystem::is_directory(out, ec))
         {
             // Only a folder this job makes. A file of that name is not a folder of the job's, and was never removed
@@ -4386,7 +5321,9 @@ class KeepOldOutput
         }
         m_dir = out;
         m_tmp = out / u8path(".tsmuxer-new-" + std::to_string(processId()));
-        std::filesystem::remove_all(m_tmp, ec);  // left by a job of an earlier process with the same number
+        if (std::filesystem::exists(m_tmp, ec))
+            removeLeftover(m_tmp, true);  // left by a job of an earlier process with the same number
+        m_givenName = dst;
         m_demux = true;
         m_armed = true;
         warnRoom(out, estimate);
@@ -4394,12 +5331,74 @@ class KeepOldOutput
         return pathStr(m_tmp);
     }
 
+    // ** A SAVE-SRT FILE IS HELD AS THE OUTPUT IS. ** Its temporary name carries the number of the process too, and two
+    // runs at the same time that wrote one .srt in two containers wrote the same temporary file. The file save-srt
+    // writes has its own lock beside it, taken before anything is written: a second run that writes that .srt is
+    // refused as a second run of its output is.
+    // a link the system does not follow to its file is not written through: the job ends here, and a scan says so
+    static void refuseSaveSrtLink(const std::string& name)
+    {
+        if (std::string why; saveSrtLinkRefused(name, why))
+            throw OutputError(saveSrtLinkRefusedLine("The save-srt file", shown(name), why));
+    }
+    void lockSaveSrt(const std::string& name)
+    {
+        // one look at the link: whether it is written through, and where the file is written
+        bool refused = false;
+        std::string why;
+        const std::string place = saveSrtFixPlace(name, refused, why);
+        if (refused)
+            throw OutputError(saveSrtLinkRefusedLine("The save-srt file", shown(name), why));
+        const std::filesystem::path p = fsPath(place);
+        const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+        m_srtLocks.push_back(std::make_unique<OutputLock>());
+        m_srtLocks.back()->take(OutputLock::besideName(dir, p.filename().u8string()), shown(name));
+    }
+
     // The job ends with an error over a source that is cut off, and that error says the output holds what the file
     // has: a new file or disc folder is kept, as before. An image still goes, and an old output stays as it was.
     void keepNewOutput() { m_keepNew = true; }
 
+    // The new output stays under its temporary name, beside the old one, which stays as it was: an image refused as
+    // too big for its disc, whose refusal names it
+    void keepWritten() { m_keepWritten = true; }
+
     // The output is written under a temporary name, as one of that name exists
     [[nodiscard]] bool armed() const { return m_armed; }
+
+    // The disc folder a job with its own numbers adds its title to (DiscNumbers), whose index.bdmv and
+    // MovieObject.bdmv keep their titles; empty for any other output
+    [[nodiscard]] std::string addsTitleTo() const { return m_folder && m_addToDisc ? pathStr(m_dir) : std::string(); }
+
+    // A folder a job makes beside its output under a name with the number of the process (the disc of --inner-only
+    // before its image is laid out). One of that name was left by an earlier run of the same number: one that did not
+    // end, or one whose image did not fit the disc, which kept it as a whole disc and said so. It goes first, and is
+    // said, as in clearLeftoverFiles; one that cannot be removed refuses the job, as it would be written into.
+    static void clearLeftoverFolder(const std::filesystem::path& p)
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::symlink_status(p, ec)))
+            return;
+        std::filesystem::remove_all(p, ec);
+        std::error_code there;
+        if (ec || std::filesystem::exists(std::filesystem::symlink_status(p, there)))
+            throw OutputError(pathStr(p) + ", left by an earlier run of this output, cannot be removed: " +
+                              (ec ? reason(ec) : std::string("it is still there")) +
+                              ". Remove it, and run the job again. Nothing was written.");
+        LTRACE(LT_INFO, 2, "Removed " << pathStr(p) << ", left by an earlier run of this output.");
+    }
+
+    // The playlist and clip numbers a job with its own numbers begins with are free in the disc folder dst. A scan
+    // writes under a name of its own, and asks this of the output as given: it said "Scan: no warnings." where the
+    // mux refused the numbers.
+    static void refuseTakenNumbers(const std::string& dst, const DiscNumbers& numbers)
+    {
+        if (!numbers.given)
+            return;
+        const std::filesystem::path out = fsPath(dst);
+        refuseTaken(out, "PLAYLIST", numbers.firstPlaylist, "playlist", "--mplsOffset", dst);
+        refuseTaken(out, "STREAM", numbers.firstClip, "clip", "--m2tsOffset", dst);
+    }
 
     // The job has succeeded: the new output takes the old one's place. When that fails, the new output is left where
     // the message says it is: it used to be removed as the job ended, after the message had named it as complete.
@@ -4435,37 +5434,9 @@ class KeepOldOutput
             std::filesystem::remove_all(m_tmp, ec);
         }
         else if (m_folder && m_addToDisc)
-        {
-            std::vector<std::filesystem::path> entries;
-            for (const auto& e : std::filesystem::recursive_directory_iterator(m_tmp, ec)) entries.push_back(e.path());
-            for (const auto& p : entries)
-            {
-                const std::filesystem::path to = m_dir / p.lexically_relative(m_tmp);
-                if (std::filesystem::is_directory(p, ec))
-                    std::filesystem::create_directories(to, ec);
-                else
-                    std::filesystem::rename(p, to, ec);
-                if (ec)
-                    throw OutputError("The new title is complete in " + pathStr(m_tmp) + ", but " + pathStr(to) +
-                                      " could not be written: " + ec.message());
-            }
-            std::filesystem::remove_all(m_tmp, ec);
-        }
+            moveTitleIn();
         else if (m_folder)
-        {
-            for (const char* sub : {"BDMV", "CERTIFICATE"})
-            {
-                std::filesystem::remove_all(m_dir / sub, ec);
-                if (std::filesystem::exists(m_tmp / sub))
-                {
-                    std::filesystem::rename(m_tmp / sub, m_dir / sub, ec);
-                    if (ec)
-                        throw OutputError("The new disc is complete in " + pathStr(m_tmp) + ", but its " + sub +
-                                          " folder could not be moved into " + pathStr(m_dir) + ": " + ec.message());
-                }
-            }
-            std::filesystem::remove_all(m_tmp, ec);
-        }
+            moveDiscIn();
         else
         {
             // An image with no layer break pads has no layer break map of its own: the map of the old image stayed
@@ -4497,6 +5468,305 @@ class KeepOldOutput
     }
 
    private:
+    // A name of up to 255 bytes, as a file name may have, made a temporary name longer than that: it could not be
+    // created, and an existing output of such a name could no longer be replaced. The stem is cut short in the
+    // temporary name, at a character, so that it, its split parts (".split.<n>") and the layer break map of an image
+    // stay within 255 bytes.
+    static std::string newPrefix(const std::string& stem, const std::string& ext)
+    {
+        const std::string tag = ".tsmuxer-new-" + std::to_string(processId()) + ".";
+        const size_t longest = tag.size() + std::string("split.99999.layerbreak.txt").size() + ext.size();
+        size_t keep = longest < 255 ? (std::min)(stem.size(), 255 - longest) : 0;
+        while (keep > 0 && keep < stem.size() && (static_cast<uint8_t>(stem[keep]) & 0xC0) == 0x80)
+            --keep;  // not inside a UTF-8 sequence
+        return stem.substr(0, keep) + tag;
+    }
+
+    // A name of the forms this job writes under its temporary prefix: the output, its split parts and the layer break
+    // map of an image. Any other name that begins so is not the job's, and was committed and removed with it.
+    [[nodiscard]] bool isOwnName(const std::string& name) const
+    {
+        const std::string main =
+            m_ext.empty() ? m_newPrefix.substr(0, m_newPrefix.size() - 1) : m_newPrefix + m_ext.substr(1);
+        const auto same = [](const std::string& a, const std::string& b)
+        { return a.size() == b.size() && startsWithName(a, b); };
+        return same(name, main) || isPartOf(name, m_newPrefix + "split.", m_ext) ||
+               (!m_imageSideFile.empty() && same(name, m_newPrefix + m_imageSideFile));
+    }
+
+    // ** WHAT AN EARLIER RUN OF THE SAME NUMBER LEFT GOES FIRST. ** The temporary names carry the number of the
+    // process, and a run that was ended hard (a container killed, the machine going down) left its files under them. A
+    // later run of the same number, as every run in a container has, took them for its own: a split of parts from two
+    // jobs, a disc with clips that no playlist plays, a title nobody asked for. The names of the forms this job writes
+    // are removed before it writes, and each is said; one that cannot be removed refuses the job, as it would be taken
+    // in.
+    void clearLeftoverFiles() const
+    {
+        std::vector<std::filesystem::path> left;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
+            if (isOwnName(pathStr(e.path().filename())))
+                left.push_back(e.path());
+        std::sort(left.begin(), left.end());
+        for (const auto& p : left) removeLeftover(p, false);
+    }
+    // ** THE OLD DISC IN A LEFTOVER IS NOT REMOVED. ** A run ended hard while its new disc took the old one's place
+    // (the machine going down, a container killed) leaves the old disc in its temporary folder, in old. Where the disc
+    // folder has no BDMV, the old one is put back first, and said. Where it has one, the new disc came in: the old one
+    // is the user's earlier disc (or the files a title added to it replaced), and the job is refused, so that it is not
+    // removed with the leftover.
+    static void putBackOldDisc(const std::filesystem::path& left, const std::filesystem::path& out,
+                               const std::string& dst)
+    {
+        const std::filesystem::path old = left / "old";
+        std::error_code ec;
+        if (!std::filesystem::exists(old, ec))
+            return;
+        const bool noDisc = !std::filesystem::exists(out / "BDMV", ec);  // as the run left it, before anything is back
+        for (const char* sub : {"BDMV", "CERTIFICATE"})
+            if (std::error_code there;
+                noDisc && std::filesystem::exists(old / sub, there) && !std::filesystem::exists(out / sub, there))
+            {
+                std::filesystem::rename(old / sub, out / sub, ec);
+                if (ec)
+                    throw OutputError("The disc that was in " + shown(dst) + " is in " + pathStr(old) +
+                                      ", left by an earlier " +
+                                      "run of this output that did not end, and could not be put back: " + reason(ec) +
+                                      ". Move it back, and run the job again. Nothing was written.");
+                LTRACE(LT_INFO, 2,
+                       "Put back " << pathStr(out / sub) << " from " << pathStr(old)
+                                   << ", where an earlier run of this output that did not end had moved it.");
+            }
+        for (const char* sub : {"BDMV", "CERTIFICATE"})
+            if (std::filesystem::exists(old / sub, ec))
+                throw OutputError(pathStr(left) +
+                                  ", left by an earlier run of this output that did not end, holds the " +
+                                  "files that were in " + shown(dst) + " before that run, in " + pathStr(old) +
+                                  ". Move it away or remove it, and run the job again. Nothing was written.");
+    }
+    // the system's reason, without the full stop some systems end it with
+    static std::string reason(const std::error_code& ec)
+    {
+        std::string text = ec.message();
+        while (!text.empty() &&
+               (text.back() == '.' || text.back() == ' ' || text.back() == '\r' || text.back() == '\n'))
+            text.pop_back();
+        return text;
+    }
+    static void removeLeftover(const std::filesystem::path& p, const bool folder)
+    {
+        std::error_code ec;
+        if (folder)
+            std::filesystem::remove_all(p, ec);
+        else
+            std::filesystem::remove(p, ec);
+        std::error_code there;
+        if (ec || std::filesystem::exists(p, there))
+            throw OutputError(pathStr(p) + ", left by an earlier run of this output that did not end, cannot be " +
+                              "removed: " + (ec ? reason(ec) : std::string("it is still there")) +
+                              ". Remove it, and run the job again. Nothing was written.");
+        LTRACE(LT_INFO, 2, "Removed " << pathStr(p) << ", left by an earlier run of this output that did not end.");
+    }
+
+    // ** AN OUTPUT HELD OPEN IS REFUSED BEFORE THE JOB. ** On Windows a file that another program holds open cannot be
+    // replaced: the new output was written whole beside it and then could not take its place, an image of --bdmv-to-iso
+    // after the whole copy, a mux after the whole mux. The output and its split parts are opened alone first, as the
+    // replacing needs them; one that another program holds refuses the job at once.
+    void refuseHeldOutput([[maybe_unused]] const std::filesystem::path& out, [[maybe_unused]] const std::string& stem,
+                          [[maybe_unused]] const std::string& ext, [[maybe_unused]] const std::string& given) const
+    {
+#ifdef _WIN32
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(out, ec))
+            files.push_back(out);
+        for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
+            if (isPartOf(pathStr(e.path().filename()), stem + ".split.", ext) && e.is_regular_file(ec))
+                files.push_back(e.path());
+        for (const auto& p : files)
+        {
+            const HANDLE h = CreateFileW(p.c_str(), DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+                CloseHandle(h);
+            else if (GetLastError() == ERROR_SHARING_VIOLATION)
+                throw OutputError((p == out ? shown(given) : pathStr(p)) +
+                                  " is open in another program, and the new output could not take its place. Close "
+                                  "it there and run the job again. Nothing was written.");
+        }
+#endif
+    }
+
+    // ** A DISC FOLDER BEHIND A LINK OR A MOUNT POINT IS REPLACED TOO. ** The new disc is written into a folder beside
+    // the disc folder and renamed into it at the end. Behind a symbolic link, a junction, a mount point or a bind mount
+    // (a container's volume) the rename crosses to another file system and is refused, and the job failed at its end.
+    // Whether it can be renamed is tried with the empty folder first: when it cannot, the disc is written into a folder
+    // inside the disc folder, from where it can. Also when the folder beside cannot be made, at the top of a drive.
+    static std::filesystem::path discTempFolder(const std::filesystem::path& beside,
+                                                const std::filesystem::path& inside)
+    {
+        std::error_code ec;
+        if (std::filesystem::create_directory(beside, ec) && !ec)
+        {
+            std::filesystem::rename(beside, inside, ec);
+            if (!ec)
+            {
+                std::filesystem::rename(inside, beside, ec);
+                return ec ? inside : beside;
+            }
+            std::filesystem::remove(beside, ec);
+        }
+        return inside;
+    }
+
+    // ** THE OLD DISC GOES ASIDE FIRST, AND IS REMOVED LAST. ** The old BDMV and CERTIFICATE folders were removed
+    // before the new ones were renamed into the disc folder. Where that rename failed, neither disc was left; on
+    // Windows a file held open in the old disc stopped the removal half way, and a stop in that time left no disc
+    // either. The old folders are now renamed aside into the temporary folder, the new ones renamed in, and the old
+    // ones removed when the new disc is in place. A rename that is refused puts back what had moved: the old disc stays
+    // as it was, and the new one is complete in the temporary folder, as the message says.
+    void moveDiscIn() const
+    {
+        const std::filesystem::path aside = m_tmp / "old";
+        const char* const subs[] = {"BDMV", "CERTIFICATE"};
+        std::vector<const char*> movedAside, movedIn;
+        std::error_code ec;
+        const auto putBack = [&]
+        {
+            std::error_code back;
+            for (auto it = movedIn.rbegin(); it != movedIn.rend() && !back; ++it)
+                std::filesystem::rename(m_dir / *it, m_tmp / *it, back);
+            for (auto it = movedAside.rbegin(); it != movedAside.rend() && !back; ++it)
+                std::filesystem::rename(aside / *it, m_dir / *it, back);
+            if (!back)
+                std::filesystem::remove(aside, back);
+            return !back;
+        };
+        const auto fail = [&](const std::string& what, const std::string& why)
+        {
+            if (putBack())
+                throw OutputError("The new disc is complete in " + pathStr(m_tmp) + ", but " + what + ": " + why +
+                                  ". The old disc in " + pathStr(m_dir) + " is as it was.");
+            throw OutputError(
+                "The new disc could not take the place of the old one in " + pathStr(m_dir) + ": " + what + ": " + why +
+                ". What had moved could not be put back either: of the old disc, what is " + "not in " +
+                pathStr(m_dir) + " is in " + pathStr(aside) + ", and of the new one in " + pathStr(m_tmp) + ".");
+        };
+        std::filesystem::create_directory(aside, ec);
+        if (ec)
+            fail("the old disc could not be moved aside", reason(ec));
+        for (const char* sub : subs)
+            if (std::error_code there; std::filesystem::exists(m_dir / sub, there))
+            {
+                std::filesystem::rename(m_dir / sub, aside / sub, ec);
+                if (ec)
+                    fail(std::string("the old ") + sub + " folder of " + pathStr(m_dir) + " could not be moved aside",
+                         reason(ec));
+                movedAside.push_back(sub);
+            }
+        for (const char* sub : subs)
+            if (std::error_code there; std::filesystem::exists(m_tmp / sub, there))
+            {
+                std::filesystem::rename(m_tmp / sub, m_dir / sub, ec);
+                if (ec)
+                    fail(std::string("its ") + sub + " folder could not be moved into " + pathStr(m_dir), reason(ec));
+                movedIn.push_back(sub);
+            }
+        std::filesystem::remove_all(m_tmp, ec);
+        if (std::error_code there; std::filesystem::exists(m_tmp, there))
+            LTRACE(LT_WARN, 2,
+                   "Warning: the new disc is in place, but the old one could not be removed from "
+                       << pathStr(aside) << (ec ? ": " + reason(ec) : std::string()) << ".");
+    }
+
+    // ** A TITLE IS ADDED WHOLE OR NOT AT ALL. ** Its files were renamed into the disc folder one by one, over the
+    // files every run writes (index.bdmv, MovieObject.bdmv and their copies): a rename refused half way, on Windows by
+    // a file another program holds, left part of the new title in the folder and the old files gone. As for a disc
+    // (moveDiscIn), the files it replaces are renamed aside into the temporary folder first, the new ones renamed in,
+    // and the old ones removed last; a rename that is refused puts back what had moved.
+    void moveTitleIn() const
+    {
+        const std::filesystem::path aside = m_tmp / "old";
+        std::vector<std::filesystem::path> files;  // relative to m_tmp
+        std::error_code ec;
+        std::vector<std::filesystem::path> folders;  // the empty folders of a disc are written too
+        for (auto it = std::filesystem::recursive_directory_iterator(m_tmp, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            if (it->is_directory(ec))
+                folders.push_back(it->path().lexically_relative(m_tmp));
+            else if (it->is_regular_file(ec))
+                files.push_back(it->path().lexically_relative(m_tmp));
+        if (ec)
+            throw OutputError("The new title is complete in " + pathStr(m_tmp) + ", but it could not be read: " +
+                              reason(ec) + ". The disc folder " + pathStr(m_dir) + " is as it was.");
+        std::vector<std::filesystem::path> movedAside, movedIn, madeFolders;
+        const auto putBack = [&]
+        {
+            std::error_code back;
+            for (auto it = movedIn.rbegin(); it != movedIn.rend() && !back; ++it)
+                std::filesystem::rename(m_dir / *it, m_tmp / *it, back);
+            for (auto it = movedAside.rbegin(); it != movedAside.rend() && !back; ++it)
+                std::filesystem::rename(aside / *it, m_dir / *it, back);
+            for (auto it = madeFolders.rbegin(); it != madeFolders.rend() && !back; ++it)
+                std::filesystem::remove(*it, back);
+            if (!back)
+                std::filesystem::remove_all(aside, back);
+            return !back;
+        };
+        const auto fail = [&](const std::filesystem::path& to, const std::string& why)
+        {
+            if (putBack())
+                throw OutputError("The new title is complete in " + pathStr(m_tmp) + ", but " + pathStr(to) +
+                                  " could not be written: " + why + ". The disc folder " + pathStr(m_dir) +
+                                  " is as it was.");
+            throw OutputError("The new title could not be added to " + pathStr(m_dir) + ": " + pathStr(to) +
+                              " could not be written: " + why + ". What had moved could not be put back either: of " +
+                              "the files it replaces, what is not in " + pathStr(m_dir) + " is in " + pathStr(aside) +
+                              ", and of the new title in " + pathStr(m_tmp) + ".");
+        };
+        for (const auto& rel : files)
+            if (std::error_code there; std::filesystem::exists(m_dir / rel, there))
+            {
+                std::filesystem::create_directories((aside / rel).parent_path(), ec);
+                if (!ec)
+                    std::filesystem::rename(m_dir / rel, aside / rel, ec);
+                if (ec)
+                    fail(m_dir / rel, reason(ec));
+                movedAside.push_back(rel);
+            }
+        for (const auto& rel : folders)
+        {
+            const std::vector<std::filesystem::path> missing = missingFolders(m_dir / rel);  // deepest first
+            for (auto dir = missing.rbegin(); dir != missing.rend(); ++dir)
+            {
+                std::filesystem::create_directory(*dir, ec);
+                if (ec)
+                    fail(*dir, reason(ec));
+                madeFolders.push_back(*dir);
+            }
+        }
+        for (const auto& rel : files)
+        {
+            const std::filesystem::path to = m_dir / rel;
+            const std::vector<std::filesystem::path> missing = missingFolders(to.parent_path());  // deepest first
+            for (auto dir = missing.rbegin(); dir != missing.rend(); ++dir)
+            {
+                std::filesystem::create_directory(*dir, ec);
+                if (ec)
+                    fail(to, reason(ec));
+                madeFolders.push_back(*dir);
+            }
+            std::filesystem::rename(m_tmp / rel, to, ec);
+            if (ec)
+                fail(to, reason(ec));
+            movedIn.push_back(rel);
+        }
+        std::filesystem::remove_all(m_tmp, ec);
+        if (std::error_code there; std::filesystem::exists(m_tmp, there))
+            LTRACE(LT_WARN, 2,
+                   "Warning: the new title is in place, but the files it replaced could not be removed from "
+                       << pathStr(aside) << (ec ? ": " + reason(ec) : std::string()) << ".");
+    }
+
     // A file of this number in BDMV/<sub>, of whatever extension: Blu-ray and AVCHD name them differently
     static bool hasNumber(const std::filesystem::path& disc, const char* sub, const int number)
     {
@@ -4533,10 +5803,25 @@ class KeepOldOutput
             }
     }
     static std::filesystem::path u8path(const std::string& s) { return {std::u8string(s.begin(), s.end())}; }
+    // ** ONE FORM OF SEPARATOR IN A NAME. ** On Windows a name given with "/" got the folder separator "\" where the
+    // names of the files in it were added: messages said "films/disc\film.iso". The names this class
+    // makes and says have the system's own separator.
     static std::string pathStr(const std::filesystem::path& p)
     {
+#ifdef _WIN32
+        const std::u8string u = std::filesystem::path(p).make_preferred().u8string();
+#else
         const std::u8string u = p.u8string();
+#endif
         return {u.begin(), u.end()};
+    }
+    // a name as given, in a message beside the names this class makes (see pathStr)
+    static std::string shown(std::string name)
+    {
+#ifdef _WIN32
+        std::replace(name.begin(), name.end(), '/', '\\');
+#endif
+        return name;
     }
     static bool startsWithName(const std::string& name, const std::string& prefix)
     {
@@ -4545,6 +5830,37 @@ class KeepOldOutput
 #else
         return strStartWith(name, prefix);
 #endif
+    }
+    // The lock of a folder output (OutputLock): beside it, or inside it at the top of a drive (a network share too),
+    // where it is a mount point (a container's volume), whose parent is another file system that other containers do
+    // not share, and where no file can be made beside it. The folder is taken as the system finds it, links followed
+    // and "." and ".." resolved, so that a folder named with them or by a link has the lock of its own name.
+    void lockFolder(const std::filesystem::path& given, const std::string& shownName)
+    {
+        std::error_code ec;
+        std::filesystem::path base = std::filesystem::weakly_canonical(given, ec);
+        if (ec || base.empty())
+            base = given;
+        if (!base.has_filename() && base.has_relative_path())
+            base = base.parent_path();
+        const std::filesystem::path parent = base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
+        bool inside = !base.has_filename() || base.filename() == "." || base.filename() == "..";
+#ifdef _WIN32
+        const std::wstring root = base.root_name().native();
+        const std::filesystem::path rest = base.relative_path();
+        const auto separator = [](const wchar_t c) { return c == L'\\' || c == L'/'; };
+        if (root.size() > 2 && separator(root[0]) && separator(root[1]) && std::distance(rest.begin(), rest.end()) == 1)
+            inside = true;  // \\server\share, which a network drive is
+#else
+        struct stat a = {};
+        struct stat b = {};
+        if (!inside && stat(base.c_str(), &a) == 0 && stat(parent.c_str(), &b) == 0 && a.st_dev != b.st_dev)
+            inside = true;
+#endif
+        if (!inside)
+            m_lock.take(OutputLock::besideName(parent, base.filename().u8string()), shownName);
+        if (!m_lock.held())
+            m_lock.take(base / u8".tsmuxer-lock", shownName);
     }
     static unsigned long processId()
     {
@@ -4555,13 +5871,14 @@ class KeepOldOutput
 #endif
     }
     // name.split.<number>.ext, with the name and extension of this output
-    bool isSplitPart(const std::string& name) const
+    bool isSplitPart(const std::string& name) const { return isPartOf(name, m_oldPrefix + "split.", m_ext); }
+    // <prefix><number><ext>: prefix is name.split., ext the output's extension with its dot
+    static bool isPartOf(const std::string& name, const std::string& prefix, const std::string& ext)
     {
-        const std::string prefix = m_oldPrefix + "split.";
-        if (!startsWithName(name, prefix) || name.size() <= prefix.size() + m_ext.size() ||
-            !startsWithName(name.substr(name.size() - m_ext.size()), m_ext))
+        if (!startsWithName(name, prefix) || name.size() <= prefix.size() + ext.size() ||
+            !startsWithName(name.substr(name.size() - ext.size()), ext))
             return false;
-        const std::string number = name.substr(prefix.size(), name.size() - prefix.size() - m_ext.size());
+        const std::string number = name.substr(prefix.size(), name.size() - prefix.size() - ext.size());
         return std::all_of(number.begin(), number.end(), [](const char c) { return c >= '0' && c <= '9'; });
     }
     void removeStaleParts(const std::vector<std::string>& written) const
@@ -4595,7 +5912,7 @@ class KeepOldOutput
         std::vector<std::filesystem::path> files;
         std::error_code ec;
         for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
-            if (startsWithName(pathStr(e.path().filename()), m_newPrefix))
+            if (isOwnName(pathStr(e.path().filename())))
                 files.push_back(e.path());
         return files;
     }
@@ -4617,12 +5934,19 @@ class KeepOldOutput
 
     // Removes the file p, and says whether it had a byte in it. An empty file or folder that goes is not reported:
     // that was the rule for an empty disc skeleton and an empty demux folder before.
-    static bool removeFile(const std::filesystem::path& p)
+    // A file known to be another one stays, and keptOther is set (keepAnotherFile).
+    static bool removeFile(const std::filesystem::path& p, bool* keptOther = nullptr)
     {
         std::error_code ec;
+        if (keepAnotherFile(p))
+        {
+            if (keptOther != nullptr)
+                *keptOther = true;
+            return false;
+        }
         const auto size = std::filesystem::file_size(p, ec);
         const bool hadData = !ec && size > 0;
-        return std::filesystem::remove(p, ec) && hadData;
+        return removeOwnFile(p, ec) && hadData;
     }
 
     // A failed job: the output it made in place goes (see above the class). Nothing that was there when the job began
@@ -4631,18 +5955,30 @@ class KeepOldOutput
     {
         std::error_code ec;
         bool removedData = false;
+        bool keptAny = false;  // a file known to be another one stayed
         if (!m_freshFile.empty())
         {
             if (m_keepNew && !m_freshIsImage)
                 return;
-            // the file and its split parts: none of them was there (forFile)
+            // the file and its split parts: none of them was there (forFile). Only names of the form of a part,
+            // name.split.<number>.ext: every name that began with name.split. went, also o.split.notes.txt and
+            // o.split.1.mkv beside a split to o.ts, written there while the job ran.
+            // ** A LINK TO NOTHING STAYS. ** An output named by a symbolic link whose file was not there was written
+            // where the link points, through it. A job that failed removed the link, and the file it had written there
+            // stayed. That file goes now, and the link stays as it was. It is the file the link named when the job
+            // began (forFile), not the one it names now: a link that was pointed to another file while the job ran
+            // names a file this job did not write. A split writes nothing through the link, and removes nothing
+            // through it. A name that was no link then and is one now is not this job's file either.
             std::vector<std::filesystem::path> files;
-            if (std::filesystem::is_regular_file(m_freshFile, ec))
-                files.push_back(m_freshFile);
-            for (const auto& e : std::filesystem::directory_iterator(m_freshDir, ec))
-                if (startsWithName(pathStr(e.path().filename()), m_freshSplitPrefix) && e.is_regular_file(ec))
-                    files.push_back(e.path());
-            for (const auto& p : files) removedData = removeFile(p) || removedData;
+            if (const std::filesystem::path& written = m_freshWasLink ? m_freshLinkFile : m_freshFile;
+                !written.empty() && !std::filesystem::is_symlink(written, ec) &&
+                std::filesystem::is_regular_file(written, ec))
+                files.push_back(written);
+            if (!m_freshPartsWereThere)
+                for (const auto& e : std::filesystem::directory_iterator(m_freshDir, ec))
+                    if (isPartOf(pathStr(e.path().filename()), m_freshSplitPrefix, m_freshExt) && e.is_regular_file(ec))
+                        files.push_back(e.path());
+            for (const auto& p : files) removedData = removeFile(p, &keptAny) || removedData;
         }
         else if (!m_fresh.empty())
         {
@@ -4655,12 +5991,26 @@ class KeepOldOutput
             for (const char* sub : {"BDMV", "CERTIFICATE"})
             {
                 std::vector<std::filesystem::path> files;
+                std::vector<std::filesystem::path> dirs;
                 for (auto it = std::filesystem::recursive_directory_iterator(m_fresh / sub, ec);
                      !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
                     if (it->is_regular_file(ec))
                         files.push_back(it->path());
-                for (const auto& p : files) removedData = removeFile(p) || removedData;
-                std::filesystem::remove_all(m_fresh / sub, ec);  // the folders the job made in them
+                    else if (it->is_directory(ec))
+                        dirs.push_back(it->path());
+                bool keptOther = false;
+                for (const auto& p : files) removedData = removeFile(p, &keptOther) || removedData;
+                keptAny = keptAny || keptOther;
+                if (!keptOther)
+                    std::filesystem::remove_all(m_fresh / sub, ec);  // the folders the job made in them
+                else  // a file that is not this job's stays, and so do the folders it is in
+                {
+                    for (auto d = dirs.rbegin(); d != dirs.rend(); ++d)
+                        if (std::filesystem::is_empty(*d, ec) && !ec)
+                            std::filesystem::remove(*d, ec);
+                    if (std::filesystem::is_empty(m_fresh / sub, ec) && !ec)
+                        std::filesystem::remove(m_fresh / sub, ec);
+                }
             }
         }
         else if (!m_freshDemux.empty())
@@ -4670,15 +6020,24 @@ class KeepOldOutput
             for (const auto& e : std::filesystem::directory_iterator(m_freshDemux, ec))
                 if (e.is_regular_file(ec))
                     files.push_back(e.path());
-            for (const auto& p : files) removedData = removeFile(p) || removedData;
+            for (const auto& p : files) removedData = removeFile(p, &keptAny) || removedData;
         }
         else
             return;
         for (const auto& d : m_createdDirs)
             if (std::filesystem::is_directory(d, ec) && std::filesystem::is_empty(d, ec) && !ec)
                 std::filesystem::remove(d, ec);
-        if (removedData)
+        if (removedData && keptAny)
+            noteAfterError("The unfinished output " + m_freshName + " was removed, but for the file named above.");
+        else if (removedData)
             noteRemovedOutput(m_freshName);
+        // ** AN UNFINISHED OUTPUT THAT CANNOT BE REMOVED IS SAID. ** Written through a symbolic link whose file's
+        // name could not be worked out, the unfinished output is not removed (only a file known to be this job's
+        // is). It stayed without a word. One line says that it is there.
+        else if (m_freshWasLink && m_freshLinkFile.empty() && !m_freshFile.empty() && !m_freshSplit &&
+                 std::filesystem::is_regular_file(m_freshFile, ec))
+            noteAfterError("The unfinished output behind the symbolic link " + shown(m_freshName) +
+                           " was not removed: the name of the file it leads to could not be worked out.");
     }
 
     // A disc folder written in place whose job failed before any of its files had a byte in it: the BDMV and
@@ -4698,18 +6057,10 @@ class KeepOldOutput
             std::filesystem::remove(m_fresh, ec);
     }
 
-    static void warnRoom(const std::filesystem::path& dir, const int64_t estimate)
-    {
-        std::error_code ec;
-        const auto space = std::filesystem::space(dir, ec);
-        if (!ec && estimate > 0 && static_cast<int64_t>(space.available) < estimate)
-            LTRACE(LT_WARN, 2,
-                   "Warning: the output exists already. It is kept until the new one is complete, so the drive needs "
-                   "room for both: about "
-                       << space.available / 1000000 << " MB are free, and the new output may need about "
-                       << estimate / 1000000 << " MB. If the drive fills up, the job stops and the old output stays.");
-    }
+    static void warnRoom(const std::filesystem::path& dir, const int64_t estimate) { warnRoomForBoth(dir, estimate); }
 
+    OutputLock m_lock;  // first: ended last
+    std::vector<std::unique_ptr<OutputLock>> m_srtLocks;
     bool m_armed = false;
     bool m_committed = false;
     bool m_swapBegun = false;  // the swap has begun: what the job wrote is not removed any more
@@ -4721,13 +6072,19 @@ class KeepOldOutput
     std::filesystem::path m_freshDemux;
     // a file this job makes (forFile): an ISO image, a transport stream or a Matroska file, and its split parts
     std::filesystem::path m_freshFile;
+    bool m_freshWasLink = false;            // that name was a symbolic link when the job began
+    std::filesystem::path m_freshLinkFile;  // the file the link named then, where the job writes through it
+    bool m_freshPartsWereThere = false;     // names like split parts lay beside such a link: not this job's
+    bool m_freshSplit = false;              // a split: nothing is written through a link
     std::filesystem::path m_freshDir;
     std::string m_freshSplitPrefix;
+    std::string m_freshExt;  // with its dot
     bool m_freshIsImage = false;
     std::string m_freshName;  // the output as the job names it, for the line that says it was removed
     std::vector<std::filesystem::path>
-        m_createdDirs;       // the folders the output needs that were not there, deepest first
-    bool m_keepNew = false;  // keepNewOutput
+        m_createdDirs;           // the folders the output needs that were not there, deepest first
+    bool m_keepNew = false;      // keepNewOutput
+    bool m_keepWritten = false;  // keepWritten
     bool m_freshFolderExisted = false;
     bool m_demux = false;
     std::filesystem::path m_dir;
@@ -4736,14 +6093,47 @@ class KeepOldOutput
     std::string m_ext;  // the output's extension with its dot, as the user gave it
     std::string m_newPrefix;
     std::string m_imageSideFile;  // "iso.layerbreak.txt" when the file is an ISO image, after either prefix
+    std::string m_givenName;      // the output as given, when it is there and kept until the new one is complete
 };
+
+// ** --bdmv-to-iso KEEPS AN IMAGE THAT IS THERE UNTIL THE NEW ONE IS COMPLETE. ** The image was written in place: the
+// old one was gone the moment the new one was begun, and a stop or a full drive left a cut-off image under its name,
+// which holds no disc. It is written under a temporary name now and takes the old one's place when it is finished,
+// as a mux to an image does (KeepOldOutput). The drive needs room for both while it runs, which is warned about by
+// the size of the image. An image refused as too big for the disc is kept, as it was before: under its temporary
+// name, which the refusal names, when an image was there, as that one stays.
+// ** A STOP WHILE THE IMAGE IS FINISHED REMOVES IT. ** As for a mux (FinishWatch): a request after the copy, while the
+// file system was written and the image checked, ended the program at once, and left the image.
+static int buildIsoKeepingOld(GuardedIsoOptions& opt)
+{
+    // ended here, before the caller ends a stopped run by its signal (endBySignal), which does not come back
+    KeepOldOutput keepOld;
+    opt.outIso = keepOld.forFile(opt.outIso, 0, false);  // the room is said when the image's size is known
+    opt.tempName = keepOld.armed();
+    opt.beforeSuccess = [&keepOld]
+    {
+        keepOld.commit();
+        markOutputInPlace();
+    };
+    const FinishWatch finishWatch;
+    bool sizeRefused = false;
+    const int result = buildGuardedIso(opt, &sizeRefused);
+    if (result != 0 && sizeRefused && opt.keepTooBigImage)
+    {
+        if (keepOld.armed())
+            keepOld.keepWritten();
+        else
+            keepOld.commit();  // no image was there: the one written stays under its name, as it did
+    }
+    return result;
+}
 
 // --inner-only on a direct mux to an ISO image. The image cannot be laid out while the disc is muxed into it: the
 // zeros start at the end of the first layer's share of the data, and the size of the data is known only when the mux
 // is over (the estimate before it is off both ways). So the disc is muxed into a folder beside the image, and the
 // image is then laid out from that folder by the code of the BDMV folder to ISO route, which gives the same image as
 // those two steps by hand. The folder goes when the job ends, unless the image was refused for its size: the folder is
-// a whole disc then and is kept, so an image can be made from it without muxing again.
+// a whole disc then and is kept (keepInnerDisc), so an image can be made from it without muxing again.
 struct InnerOnlyFolder
 {
     std::filesystem::path path;
@@ -4771,6 +6161,80 @@ static unsigned long currentProcessId()
 #else
     return static_cast<unsigned long>(getpid());
 #endif
+}
+
+// ** ONE KEPT DISC FOR EACH OUTPUT. ** The disc of a run whose image did not fit the disc was kept under the name of
+// its folder, which carries the number of the process: every such run kept one more whole disc beside the image, and a
+// later run of the same number (every run in a container) removed it. It is kept as <name>.tsmuxer-inner now. A later
+// run of the output whose image does not fit either puts its own disc there: the disc there is renamed aside, the new
+// one moved in, and the old one removed last, which is said. Where the new one cannot be moved in (on Windows a file
+// of the old disc open in another program), the old one is put back, and the new one is kept in a folder of its own,
+// <name>.tsmuxer-inner-<count>, which the refusal names.
+static void keepInnerDisc(InnerOnlyFolder& folder, const std::filesystem::path& kept)
+{
+    const auto str = [](const std::filesystem::path& p)
+    {
+        const std::u8string u = p.u8string();
+        return std::string(u.begin(), u.end());
+    };
+    // Where the disc cannot take that place, it is kept under a name of its own that no later run takes for a
+    // leftover of its own number (clearLeftoverFolder), which the refusal names
+    const auto ownName = [&]
+    {
+        std::filesystem::path own = kept;
+        own += "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        std::error_code moved;
+        std::filesystem::rename(folder.path, own, moved);
+        if (!moved)
+            folder.path = own;
+    };
+    std::error_code ec;
+    const std::filesystem::file_status there = std::filesystem::symlink_status(kept, ec);
+    if (!std::filesystem::exists(there))
+    {
+        std::filesystem::rename(folder.path, kept, ec);
+        if (ec)
+            ownName();
+        else
+            folder.path = kept;
+        return;
+    }
+    if (!std::filesystem::is_directory(there))
+    {
+        ownName();
+        return;
+    }
+    std::filesystem::path aside = kept;
+    aside += "-old-" + std::to_string(currentProcessId());
+    std::filesystem::remove_all(aside, ec);  // left by a run that ended while it put its disc in place
+    std::filesystem::rename(kept, aside, ec);
+    if (ec)
+    {
+        ownName();
+        return;
+    }
+    std::filesystem::rename(folder.path, kept, ec);
+    if (ec)
+    {
+        std::error_code back;
+        std::filesystem::rename(aside, kept, back);
+        if (back)
+            LTRACE(LT_WARN, 2,
+                   "Warning: the disc an earlier run of this output kept is in "
+                       << str(aside) << ", and could not be put back in " << str(kept) << ": " << back.message());
+        ownName();
+        return;
+    }
+    folder.path = kept;
+    std::filesystem::remove_all(aside, ec);
+    if (std::error_code left; ec || std::filesystem::exists(std::filesystem::symlink_status(aside, left)))
+        LTRACE(LT_WARN, 2,
+               "Warning: the disc an earlier run of this output kept is in "
+                   << str(aside) << ", and could not be removed" << (ec ? ": " + ec.message() : std::string()) << ".");
+    else
+        LTRACE(LT_INFO, 2,
+               "The disc an earlier run of this output kept in "
+                   << str(kept) << " was removed: the disc of this run takes its place.");
 }
 
 // Whether this job takes the --inner-only route of a direct mux to an ISO image. Refuses, before anything is made, what
@@ -4837,7 +6301,7 @@ static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::st
         for (const auto& si : muxerManager.getStreamInfo())
             for (const std::string& name : si.m_sourceFiles)
             {
-                const std::filesystem::path src(std::u8string(name.begin(), name.end()));
+                const std::filesystem::path src = fsPath(name);  // a source named in a code page (fsPath)
                 const std::u8string fn = src.filename().u8string();
                 const std::u8string se = src.extension().u8string();
                 const std::filesystem::path srcDir =
@@ -4861,13 +6325,12 @@ static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::st
         names.insert(names.end(), si.m_sourceFiles.begin(), si.m_sourceFiles.end());
         for (const std::string& name : names)
         {
-            const std::filesystem::path src(std::u8string(name.begin(), name.end()));
+            const std::filesystem::path src = fsPath(name);  // a source named in a code page (fsPath)
             if (std::filesystem::equivalent(src, out, ec) && !ec)
                 throw UsageError("The output " + dstFile + " is one of the source files (" + name +
                                  "), and writing it would destroy that source. Choose another output name.");
-            if (std::string image; discImage::split(name, &image, nullptr) &&
-                                   std::filesystem::equivalent(std::u8string(image.begin(), image.end()), out, ec) &&
-                                   !ec)
+            if (std::string image;
+                discImage::split(name, &image, nullptr) && std::filesystem::equivalent(fsPath(image), out, ec) && !ec)
                 throw UsageError("The output " + dstFile + " is the disc image the source " + name +
                                  " is read from, and writing it would destroy that source. Choose another output "
                                  "name.");
@@ -4886,15 +6349,15 @@ static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::st
 // in the middle of the mux: two tracks naming one .srt failed there, with an empty output and part of the .srt left
 // behind, and a .srt named as the output itself did the same. A .srt named as a source of another track would empty
 // that source while it is read. The names are compared as the system does, also for files that do not exist yet.
-static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::string& dstFile)
+static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::string& dstFile, KeepOldOutput& keepOld)
 {
     const auto sameName = [](const std::string& a, const std::string& b)
     {
         std::error_code ec;
-        const std::filesystem::path pa = std::filesystem::absolute(std::u8string(a.begin(), a.end()), ec);
+        const std::filesystem::path pa = std::filesystem::absolute(fsPath(a), ec);
         if (ec)
             return false;
-        const std::filesystem::path pb = std::filesystem::absolute(std::u8string(b.begin(), b.end()), ec);
+        const std::filesystem::path pb = std::filesystem::absolute(fsPath(b), ec);
         if (ec)
             return false;
         if (std::filesystem::equivalent(pa, pb, ec) && !ec)
@@ -4932,6 +6395,11 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
         }
         saved.push_back(name);
     }
+    // each file save-srt writes is held as the output is (KeepOldOutput::lockSaveSrt); --scan writes none
+    if (!dryRun::enabled())
+        for (const std::string& name : saved) keepOld.lockSaveSrt(name);
+    else
+        for (const std::string& name : saved) KeepOldOutput::refuseSaveSrtLink(name);
 }
 
 // ** THE DISC'S TITLE AND PICTURES, BDMV/META/DL (#30). ** A Blu-ray disc muxed from a disc keeps the title and the
@@ -5087,6 +6555,19 @@ static bool isEmptyTrack(const StreamInfo& si)
     return reader != nullptr && reader->getDeliveredFrames() == 0;  // -1 means this reader does not count
 }
 
+// ** NO DATA IS NOT A WRONG CODEC. ** Why a track gave no frame, where its reader cannot tell: a track of which
+// the source handed on no data at all (a sample of the first seconds of a film, before its first subtitle) was told
+// that the usual reason is a codec on the meta line that is not the file's, which no codec could change. That stays
+// the reason where data came and nothing in it was recognised, the case it was written for.
+static std::string noFrameReason(const StreamInfo& si)
+{
+    if (si.m_readCnt == 0)
+        return "The source holds no data of this track in the part that was read, so nothing was there to recognise.";
+    return "It was read as " + si.m_codec +
+           ", and nothing in it was recognised as that. The usual reason is that the codec on the meta line is not "
+           "the codec the file holds. List the file on its own to see what tsMuxeR makes of it.";
+}
+
 static std::string emptyTrackText(const StreamInfo& si)
 {
     const auto trackParam = si.m_addParams.find("track");
@@ -5095,12 +6576,7 @@ static std::string emptyTrackText(const StreamInfo& si)
         who << "track " << trackParam->second << " of ";
     who << (si.m_fullStreamName.empty() ? ("\"" + si.m_streamName + "\"") : si.m_fullStreamName);
     const std::string reason = si.m_streamReader ? si.m_streamReader->emptyTrackReason() : std::string();
-    if (!reason.empty())
-        who << " produced no frames at all. " << reason;
-    else
-        who << " produced no frames at all. It was read as " << si.m_codec
-            << ", and nothing in it was recognised as that. The usual reason is that the codec on the meta line is "
-               "not the codec the file holds. List the file on its own to see what tsMuxeR makes of it.";
+    who << " produced no frames at all. " << (!reason.empty() ? reason : noFrameReason(si));
     return who.str();
 }
 
@@ -5252,11 +6728,7 @@ static void reportEmptyTracks(const MuxerManager& muxerManager)
             LTRACE(LT_WARN, 2, "Warning: " << who.str() << " produced no frames at all. " << reason);
             continue;
         }
-        LTRACE(LT_WARN, 2,
-               "Warning: " << who.str() << " produced no frames at all. It was read as " << si.m_codec
-                           << ", and nothing in it was recognised as that. The usual reason is that the "
-                              "codec on the meta line is not the codec the file holds. List the file on its "
-                              "own to see what tsMuxeR makes of it.");
+        LTRACE(LT_WARN, 2, "Warning: " << who.str() << " produced no frames at all. " << noFrameReason(si));
     }
 }
 
@@ -5368,7 +6840,10 @@ static void writeReportListings()
 {
     if (!diagReport::active || !diagReport::muxRun())
         return;
-    for (const std::string& source : diagReport::metaSources()) writeReportListing(source, "Listing of " + source);
+    // (not a pipe or a device: the mux refused it unread, and to list it would wait for a writer, or take its data)
+    for (const std::string& source : diagReport::metaSources())
+        if (!TSDemuxer::isStreamFile(source))
+            writeReportListing(source, "Listing of " + source);
 }
 
 static std::string utf8Path(const std::filesystem::path& p)
@@ -5423,8 +6898,8 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
             addReport = unquoteStr(arg.substr(13));
         else if (strStartWith(arg, "--title="))
             sampleTitle = arg.substr(8);
-        else if (arg[0] == '-')
-            error = "Unknown option " + arg + " for --make-sample.";
+        else if (std::string unknown = unknownOptionError(arg, " for --make-sample."); !unknown.empty())
+            error = std::move(unknown);
         else
             positional.push_back(unquoteStr(arg));
     }
@@ -5447,10 +6922,14 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
                         "name.";
     File added;
     int64_t addedSize = 0;
+    bool aboutSource = false;  // the refusal is about a file given, not about the command line (see below)
     if (error.empty() && !addReport.empty())
     {
         if (!added.open(addReport.c_str(), File::ofRead))
+        {
             error = "The report " + addReport + " for --add-report cannot be opened.";
+            aboutSource = true;
+        }
         else
         {
             addedSize = added.size();
@@ -5472,22 +6951,31 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         error = positional[0] +
                 " is a folder. A sample is made of a file, or of a title of a Blu-ray disc folder or "
                 "image with --title=main or --title=<number>; of a DVD, give one of its VOB files.";
+    // ** WHAT IS WRONG ON THE COMMAND LINE ENDS WITH 1. ** Every refusal here ended with 2, the code of a source that
+    // cannot be read, also an output not named .zip, an unknown option and the usage line (#74's kind of case)
     if (!error.empty())
     {
+        const int code = aboutSource ? ExitCode::Source : ExitCode::Usage;
         LTRACE(LT_ERROR, 2, error);
-        diagReport::close(ExitCode::Source);
+        diagReport::close(code);
         if (ownReport)
             deleteFile(reportFile);
-        return ExitCode::Source;
+        return code;
     }
     request.source = positional[0];
     zipName = positional[1];
     request.keepNames = diagReport::keepingNames();
     diagReport::setOutput(std::string());  // the zip is written after the report is closed
 
-    std::error_code ec;
-    const std::string stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::string sampleFile = utf8Path(std::filesystem::temp_directory_path(ec) / ("tsMuxeR_sample_" + stamp));
+    // ** THE COPY OF THE PART CARRIES THE NUMBER OF THE PROCESS. ** It was named by the time it was begun alone, which
+    // nothing else knew: a run ended hard (Close in the window's sample dialog) left it in the temp folder, and the
+    // window could not tell which file was the run's. It is tsMuxeR_sample_<process number>_<count> and the extension
+    // of the source (the count of a clock): the window removes what begins with the number of the run it ended, and
+    // the count keeps the name apart from what another user, or an earlier run of the same number, left in a temp
+    // folder they share.
+    std::string sampleFile =
+        utf8Path(tempFolder() / ("tsMuxeR_sample_" + std::to_string(currentProcessId()) + "_" +
+                                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())));
     int exitCode = 0;
     sample::Result result;
     // ** A SAMPLE OF A DISC TITLE. ** A sample was taken of a file only, and the fault of a disc title is in one of
@@ -5497,8 +6985,37 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
     // information file of that clip, a few kilobytes without picture or sound, go into the zip beside the sample.
     std::vector<std::string> titleLines;
     std::vector<std::string> titleFiles;
+    // ** ONE RUN OF A ZIP AT A TIME. ** The zip is written under a temporary name that carries the number of the
+    // process, and two runs at the same time that wrote one zip in two containers (each process 1 there) wrote the
+    // same temporary file. The zip has the lock of an output beside it now (OutputLock), where it is written, taken
+    // before anything is: a second run that writes that zip is refused as a second run of an output is. The temporary
+    // name is as it was.
+    OutputLock zipLock;
     try
     {
+        {
+            std::string shownZip = zipName;  // with one form of separator, as an output is named in that line
+#ifdef _WIN32
+            std::replace(shownZip.begin(), shownZip.end(), '/', '\\');
+#endif
+            // a link the system does not follow to its file is not written through: no sample is made. One look
+            // at the link gives that answer and the place, which is kept for the run.
+            bool refused = false;
+            std::string why;
+            const std::string zipPlace = saveSrtFixPlace(zipName, refused, why);
+            if (refused)
+                throw OutputError(saveSrtLinkRefusedLine("The zip", shownZip, why));
+            // ** A ZIP NAMED AS SOMETHING THAT IS NO FILE IS NOT PUT IN ITS PLACE. ** The zip is written beside its
+            // name and then takes that name: a device, a pipe or a socket named as the zip was replaced by a plain
+            // file, and a folder made the sample fail after the whole cut. Such a name is refused before anything is
+            // written. On Windows the system tells only a folder from a file: the refusal is that of a folder there.
+            if (const std::string kind = saveSrtNotAFile(zipName); !kind.empty())
+                throw OutputError("The zip " + shownZip + " is " + kind + ", not a file, so nothing was written.");
+            const std::filesystem::path zip = fsPath(zipPlace);
+            zipLock.take(OutputLock::besideName(zip.has_parent_path() ? zip.parent_path() : std::filesystem::path("."),
+                                                zip.filename().u8string()),
+                         shownZip);
+        }
         std::string playlist;
         if (!sampleTitle.empty())
             playlist = discTitlePlaylist(request.source, sampleTitle);
@@ -5526,9 +7043,11 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
             {
                 while (item + 1 < mpls.m_playItems.size() && request.atSeconds >= before + length(item))
                     before += length(item++);
+                // a time the title does not reach is a fault of the command line, as --title=9 of a disc of one
+                // title is (exit code 1); it ended with 2, the code of a source that cannot be read
                 if (request.atSeconds > before + length(item))
-                    throw std::runtime_error("the title is " + floatToTime(before + length(item)) +
-                                             " long, and --at is after its end");
+                    throw UsageError("the title is " + floatToTime(before + length(item)) +
+                                     " long, and --at is after its end");
                 request.atSeconds -= before;
             }
             else
@@ -5561,7 +7080,7 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
     catch (std::exception& e)
     {
         LTRACE(LT_ERROR, 2, "No sample was made: " << e.what());
-        exitCode = dynamic_cast<OutputError*>(&e)  ? ExitCode::Output
+        exitCode = aboutOutput(e)                  ? ExitCode::Output
                    : dynamic_cast<UsageError*>(&e) ? ExitCode::Usage
                                                    : ExitCode::Source;
     }
@@ -5599,7 +7118,7 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         catch (std::exception& e)
         {
             LTRACE(LT_ERROR, 2, "No sample was made: " << e.what());
-            exitCode = dynamic_cast<OutputError*>(&e)  ? ExitCode::Output
+            exitCode = aboutOutput(e)                  ? ExitCode::Output
                        : dynamic_cast<UsageError*>(&e) ? ExitCode::Usage
                                                        : ExitCode::Source;
         }
@@ -5626,13 +7145,18 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         }
         diagReport::section("The zip");
         for (const auto& [name, file] : entries) diagReport::text(name);
-        LTRACE(LT_INFO, 2,
-               "The sample is written to " << zipName << ". Attach that file to the problem report: it holds " << inZip
-                                           << " and this run's report.");
+        // ** "WRITTEN" WHEN IT IS. ** The line came before the zip was written: a zip that could not be written was
+        // said to be written, and then refused. The report goes into the zip and is closed first, so it gets the line
+        // as before; the screen gets it when the zip is complete.
+        const std::string written = "The sample is written to " + zipName +
+                                    ". Attach that file to the problem report: it holds " + inZip +
+                                    " and this run's report.";
+        diagReport::traceShownLater(LT_INFO, written);
         diagReport::close(exitCode);
         try
         {
             sample::writeZip(zipName, entries);
+            LTRACE(LT_INFO, 2, written);
         }
         catch (std::exception& e)
         {
@@ -5767,6 +7291,7 @@ static void onStopSignal(const int sig)
             return;
     }
     diagReport::signalNote(sig);
+    OutputLock::removeHeld();
     if (stopOnRequest(sig))
         std::_Exit(ExitCode::Stopped);
     std::signal(sig, SIG_DFL);
@@ -5793,12 +7318,74 @@ static BOOL WINAPI onConsoleEvent(const DWORD event)
     if (!taken)
     {
         diagReport::signalNote(sig);
+        OutputLock::removeHeld();
         std::_Exit(ExitCode::Stopped);
     }
     if (event == CTRL_BREAK_EVENT)
         return TRUE;
     Sleep(INFINITE);
     return TRUE;
+}
+
+// ** A JOB OF A BATCH STOPS WHEN THE BATCH ENDS. ** The batch names itself to each job (batch::BATCH_PARENT). A hard
+// end of the batch (taskkill /F, the window's Abort) left the job running unseen to its end, and it replaced its
+// target (#70). The job now stops as on Ctrl+Break when that process ends: it removes its unfinished output and ends
+// with 4, and the target stays as it was. The variable is taken away, so the programs this one starts do not see it.
+static void watchBatchParent()
+{
+    wchar_t value[32];
+    const DWORD n = GetEnvironmentVariableW(batch::BATCH_PARENT, value, 32);
+    if (n == 0 || n >= 32)
+        return;
+    SetEnvironmentVariableW(batch::BATCH_PARENT, nullptr);
+    const DWORD pid = wcstoul(value, nullptr, 10);
+    const HANDLE parent = pid != 0 ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    if (parent == nullptr)
+    {
+        // no such process: the batch was ended before this job looked for it, and the job stops at once
+        if (pid != 0 && GetLastError() == ERROR_INVALID_PARAMETER)
+            onConsoleEvent(CTRL_BREAK_EVENT);
+        return;
+    }
+    std::thread(
+        [parent]
+        {
+            WaitForSingleObject(parent, INFINITE);
+            CloseHandle(parent);
+            onConsoleEvent(CTRL_BREAK_EVENT);
+        })
+        .detach();
+}
+#else
+// The same on Linux and macOS: the batch is the parent of the job, and when it ends, the job gets another parent. The
+// job then asks itself to stop, as SIGTERM does; a stop under way already, as after Ctrl+C, which reaches the batch
+// and its job alike, is left alone.
+static void watchBatchParent()
+{
+    const char* value = std::getenv(batch::BATCH_PARENT_NAME);
+    if (value == nullptr)
+        return;
+    const long pid = std::strtol(value, nullptr, 10);
+    unsetenv(batch::BATCH_PARENT_NAME);
+    if (pid <= 1)
+        return;
+    const auto stopNow = []
+    {
+        if (stopSignal() == 0)
+            kill(getpid(), SIGTERM);
+    };
+    if (getppid() != static_cast<pid_t>(pid))
+    {
+        stopNow();  // the batch was ended before this job looked
+        return;
+    }
+    std::thread(
+        [pid, stopNow]
+        {
+            while (getppid() == static_cast<pid_t>(pid)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            stopNow();
+        })
+        .detach();
 }
 #endif
 
@@ -5827,6 +7414,7 @@ static bool endBySignal()
 }
 
 static int runTsMuxer(int argc, char** argv);
+static void installStopHandlers();
 
 // ** --scan: THE SIZE OF THE OUTPUT, BEFORE ANYTHING IS WRITTEN. ** Whether a mux fits its disc, or the room left on a
 // drive, was known when the output was written: hours for a film, and by then the room was taken. --scan runs the mux
@@ -5950,6 +7538,48 @@ static void printScanSummary()
     }
 }
 
+// ** A STOP ASKED FOR WHEN THE OUTPUT IS IN PLACE STOPS NOTHING. ** A request that came while the new output took the
+// place of the old one was dropped without a word, and the run ended with 0; one that came later, while the last lines
+// or the listings of the report were written, ended the program at once with 4, the report saying "Stopped", beside
+// the complete output. 4 tells a script that the target is as it was, and it had been replaced. From the moment the
+// output is in place, a request is said at the end of the run, which ends as done (0); after Ctrl+C the program then
+// ends by the signal, as the shell expects, once the line and the report are written. A second Ctrl+C still ends it
+// at once. A scan writes nothing, and is left as it was.
+static bool g_outputInPlace = false;
+
+static void markOutputInPlace()
+{
+    if (g_scan || g_outputInPlace)
+        return;
+    g_outputInPlace = true;
+    setStopWatched(true);  // to the end of the run, so that a request is kept for sayStopTooLate
+}
+
+// The line of a request that came when the output was in place; true when it was Ctrl+C (endByCtrlC)
+static bool sayStopTooLate()
+{
+    const int sig = stopSignal();
+    if (!g_outputInPlace || sig == 0)
+        return false;
+    LTRACE(LT_INFO, 2,
+           "The output was already in its place when the stop was asked for by " << stopSignalName(sig)
+                                                                                 << ": it is complete and kept.");
+    return !stopOnRequest(sig);
+}
+
+static void endByCtrlC()
+{
+    audioConvert::removeMade();  // as endBySignal: the program ends without its static objects
+    std::cout.flush();
+    std::cerr.flush();
+#ifdef _WIN32
+    std::_Exit(static_cast<int>(0xC000013AU));
+#else
+    std::signal(SIGINT, SIG_DFL);
+    std::raise(SIGINT);
+#endif
+}
+
 static int runProgram(int argc, char** argv);
 
 int main(int argc, char** argv)
@@ -6058,11 +7688,9 @@ static int runProgram(int argc, char** argv)
                 sampleReport = unquoteStr(std::string(argv[i]).substr(9));
         if (sampleReport.empty())
         {
-            std::error_code ec;
-            sampleReport =
-                utf8Path(std::filesystem::temp_directory_path(ec) /
-                         ("tsMuxeR_sample_report_" +
-                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt"));
+            sampleReport = utf8Path(
+                tempFolder() / ("tsMuxeR_sample_report_" +
+                                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt"));
             ownReport = true;
             reportArg = "--report=" + sampleReport;
             sampleArgs.assign(argv, argv + argc);
@@ -6074,12 +7702,41 @@ static int runProgram(int argc, char** argv)
     }
     if (!diagReport::takeOptions(argc, argv))
         return ExitCode::Usage;
-    if (!diagReport::writeStart(argc, argv))
-        return ExitCode::Output;
+    // ** A PIPE IS NO SOURCE. ** A pipe or a device given as the source, in place of the meta file, was read to tell a
+    // source from a meta file (isSourceNotMeta), and then by the listing and every look before the mux: it hung once
+    // they had taken it all (4.0.0 too). It is refused before anything reads it, as one named on a meta line is
+    // (METADemuxer::openFile). So is one given alone to be listed (tsMuxeR <name>), which the listing opened three or
+    // four times, and a meta file that is a pipe (bash <(...)), which is read more than once as well.
+    if (argc >= 2 && argv[1][0] != '-' && TSDemuxer::isStreamFile(unquoteStr(argv[1])))
+    {
+        LTRACE(LT_ERROR, 2,
+               unquoteStr(argv[1]) << " is a pipe or a device: tsMuxeR reads a meta file or a source more than once. "
+                                      "Save it to a file first.");
+        return ExitCode::Usage;
+    }
+    if (const int code = diagReport::writeStart(argc, argv, isSourceNotMeta); code != ExitCode::Done)
+        return code;
     if (sampleRun)
     {
+        installStopHandlers();  // also the end of a batch that runs it (watchBatchParent)
         LTRACE(LT_INFO, 2, "tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
-        return runMakeSample(argc, argv, sampleReport, ownReport);
+        // a stop is looked at while the sample is cut and its zip written (sampleCutter.cpp, Target), and the run then
+        // ends as a stopped mux does (endBySignal): what it made is removed (its copy of the source, the zip), and the
+        // code is 4, or that of the system for Ctrl+C, as for a mux
+        int code;
+        {
+            FinishWatch sampleWatch;
+            code = runMakeSample(argc, argv, sampleReport, ownReport);
+            if (code == 0)
+                markOutputInPlace();  // the zip is complete (see markOutputInPlace)
+        }
+        if (g_outputInPlace)
+        {
+            if (sayStopTooLate())
+                endByCtrlC();
+            return code;
+        }
+        return endBySignal() ? ExitCode::Stopped : code;
     }
     int exitCode = runTsMuxer(argc, argv);
     if (exitCode == 0)
@@ -6091,13 +7748,17 @@ static int runProgram(int argc, char** argv)
     }
     // after the run, so that reading the sources again changes nothing the run says or writes
     writeReportListings();
+    const bool ctrlC = exitCode == 0 && sayStopTooLate();  // (see markOutputInPlace)
     diagReport::close(exitCode);
+    if (ctrlC)
+        endByCtrlC();
     return exitCode;
 }
 
-static int runTsMuxer(int argc, char** argv)
+// The ways a stop request reaches the program: Ctrl+C, SIGTERM, SIGHUP, Ctrl+Break and the end of the batch that runs
+// it. The sample mode had none of them: a stop ended it where it stood, its zip and its copy of the source left behind.
+static void installStopHandlers()
 {
-    LISTLINE("tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
     // A signal the program was started with ignored, as a job in the background of a script is for Ctrl+C, stays so
 #ifdef _WIN32
     for (const int sig : {SIGINT, SIGTERM})
@@ -6110,6 +7771,30 @@ static int runTsMuxer(int argc, char** argv)
     // after the lines above, so that it is asked before the handler of the C runtime
     SetConsoleCtrlHandler(onConsoleEvent, TRUE);
 #endif
+    watchBatchParent();
+}
+
+static int runTsMuxer(int argc, char** argv)
+{
+    LISTLINE("tsMuxeR version " TSMUXER_VERSION << ". github.com/teaching-droid/tsMuxer");
+    installStopHandlers();
+
+    // ** --help SHOWS THE HELP WHEREVER IT STANDS. ** Alone it did; with a file before or after it, as in "tsMuxeR
+    // --help film.mkv" or "tsMuxeR film.mkv --help", it was refused with "Unknown option --help. tsMuxeR --help lists
+    // the options of the command line", a line that names the option it calls unknown as the one to use. A file of
+    // that name is still a file.
+    if (argc > 2)
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string arg = strToLowerCase(argv[i]);
+            std::error_code ec;
+            if ((arg == "--help" || arg == "-h" || arg == "-?" || arg == "/?") &&
+                !std::filesystem::exists(fsPath(argv[i]), ec))
+            {
+                showHelp();
+                return 0;
+            }
+        }
 
     // Which form a language read out of a source is reported in. It has to work when LISTING a
     // file as well as when muxing one, and listing is invoked as "tsMuxeR <file>" with no meta
@@ -6184,7 +7869,7 @@ static int runTsMuxer(int argc, char** argv)
     }
     // The same for --playlist-clips: a listing of a playlist gives the lengths and marks of the parts the mux takes,
     // and the window takes the chapters from it, so the listing has to know the choice too. A mux takes it from the
-    // MUXOPT line of its meta file.
+    // MUXOPT line of its meta file; a playlist in place of the meta file gets it on the line made for it.
     bool listPlaylistPlayed = PLAYLIST_CLIPS_PLAYED_BY_DEFAULT;
     for (int i = 1; i < argc;)
     {
@@ -6215,9 +7900,8 @@ static int runTsMuxer(int argc, char** argv)
             return ExitCode::Usage;
         }
         g_scanOutput = unquoteStr(argv[2]);
-        std::error_code ec;
-        std::filesystem::path temp = std::filesystem::temp_directory_path(ec);
-        if (ec)
+        std::filesystem::path temp = tempFolder();
+        if (temp.empty())
             temp = ".";
         const std::filesystem::path given = fsPath(g_scanOutput);
         const std::u8string scratch = (temp / ("tsMuxeR_scan_" + std::to_string(currentProcessId())) /
@@ -6574,7 +8258,11 @@ static int runTsMuxer(int argc, char** argv)
                         PlayListMark& curMark = mplsParser.m_marks[markIndex];
                         if (static_cast<unsigned>(curMark.m_playItemID) > i)
                             break;
-                        uint64_t time = curMark.m_markTime - mplsParser.m_playItems[i].IN_time + prevFileOffset;
+                        // a mark before what the playlist plays is left out, as the mux leaves it out (getChapters)
+                        const int64_t time = static_cast<int64_t>(curMark.m_markTime) -
+                                             mplsParser.m_playItems[i].IN_time + prevFileOffset;
+                        if (time < 0)
+                            continue;
                         if (jsonListing::active)
                         {
                             clipMarks.push_back(static_cast<double>(time) / 45000.0);
@@ -6651,6 +8339,7 @@ static int runTsMuxer(int argc, char** argv)
                 if (std::filesystem::is_directory(fsPath(str), ec) || !file.open(argv[1], File::ofRead))
                     THROW(ERR_FILE_NOT_FOUND, "Can't open file: " << str << openFailureReason(str))
                 file.close();
+                refuseMetaListed(argv[1]);
                 detectStreamReader(argv[1], nullptr, false);
             }
             cout << endl;
@@ -6670,11 +8359,20 @@ static int runTsMuxer(int argc, char** argv)
         }
         // Check the destination before anything reads it. It used to be checked further down,
         // after several things had already taken it apart.
-        if (trimStr(unquoteStr(argv[2])).empty())
+        // ** A SCAN REFUSES WHAT THE MUX REFUSES BY THE OUTPUT'S PLACE. ** A scan writes under a name of its own
+        // (g_scanScratch), and the output was checked by that name: a job whose output is one of its sources, whose
+        // save-srt names the output, or whose demux would write over its source, was refused by the mux and said
+        // "Scan: no warnings." by the scan. These checks take the output as given.
+        const std::string outputGiven = g_scan ? g_scanOutput : unquoteStr(argv[2]);
+        if (trimStr(outputGiven).empty())
         {
             LTRACE(LT_ERROR, 2, "No output file or folder was given. It is the second argument.");
             return ExitCode::Usage;
         }
+        // ** AN OPTION IN THE OUTPUT'S PLACE IS SAID TO BE ONE. ** "tsMuxeR film.meta --blu-ray" made a demux folder
+        // named --blu-ray and said "Demux complete.", at exit code 0. It is refused as an option in the place of the
+        // meta file is; a file or folder of that name that is there is still the output.
+        refuseUnknownOption(outputGiven);
         string fileExt = extractFileExt(argv[2]);
         fileExt = strToUpperCase(fileExt);
         auto startTime = std::chrono::steady_clock::now();
@@ -6698,12 +8396,10 @@ static int runTsMuxer(int argc, char** argv)
         static MadeMeta madeMeta;
         if (isSourceNotMeta(argv[1]))
         {
-            const std::string text = metaFromSource(argv[1], unquoteStr(argv[2]));
-            std::error_code tempError;
-            madeMeta.name =
-                utf8Path(std::filesystem::temp_directory_path(tempError) /
-                         ("tsMuxeR_meta_" +
-                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".meta"));
+            const std::string text = metaFromSource(argv[1], unquoteStr(argv[2]), listPlaylistPlayed);
+            madeMeta.name = utf8Path(
+                tempFolder() / ("tsMuxeR_meta_" +
+                                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".meta"));
             File out;
             if (!out.open(madeMeta.name.c_str(), File::ofWrite | File::ofForReal) ||
                 out.write(text.data(), static_cast<uint32_t>(text.size())) != static_cast<int>(text.size()))
@@ -6772,8 +8468,8 @@ static int runTsMuxer(int argc, char** argv)
                 throw UsageError(string("The output file name is empty or contains characters that "
                                         "cannot be used: \"") +
                                  dstFile + "\"");
-            refuseSourceAsOutput(muxerManager, dstFile);
-            refuseSaveSrtClash(muxerManager, dstFile);
+            refuseSourceAsOutput(muxerManager, outputGiven);
+            refuseSaveSrtClash(muxerManager, outputGiven, keepOld);
 
             if (muxerManager.getTrackCnt() == 0)
                 THROW(ERR_USAGE, "No tracks selected")
@@ -6787,7 +8483,11 @@ static int runTsMuxer(int argc, char** argv)
                 muxerManager.setChapterInfo(chapterInfo);
             muxerManager.setFinishingNote(
                 "Finishing the output: writing the index, closing the file and checking the tracks...");
-            muxerManager.doMux(keepOld.forFile(dstFile, muxerManager.sourceSize()), nullptr);
+            if (g_scan)
+                refuseUnwritablePlace(outputGiven, true, muxerManager.splitWritesParts(true));
+            FinishWatch finishWatch;  // (see FinishWatch)
+            muxerManager.doMux(keepOld.forFile(dstFile, muxerManager.sourceSize(), muxerManager.splitWritesParts(true)),
+                               nullptr);
 
             checkSourceConsumed(muxerManager);
             try
@@ -6800,7 +8500,9 @@ static int runTsMuxer(int argc, char** argv)
                 throw;
             }
             checkEmptyTracks(muxerManager);
+            stopBeforeCommit();
             keepOld.commit();
+            markOutputInPlace();
             setSaveSrtJobSucceeded();
             reportJobComplete();
             LTRACE(LT_INFO, 2, "Mux successful complete");
@@ -6875,9 +8577,10 @@ static int runTsMuxer(int argc, char** argv)
                                         "cannot be used: \"") +
                                  dstFile + "\"");
 
-            refuseSourceAsOutput(muxerManager, dstFile);
-            refuseSaveSrtClash(muxerManager, dstFile);
+            refuseSourceAsOutput(muxerManager, outputGiven);
+            refuseSaveSrtClash(muxerManager, outputGiven, keepOld);
             const string outputRoot = dstFile;  // the image or the disc folder, before dstFile names its first clip
+            string innerImage;                  // --inner-only: the name step 2 writes the image to (KeepOldOutput)
 
             // ** BEFORE THE DESTINATION IS CREATED, NOT AFTER. ** This stood below the block that
             // creates the output image, so a meta that selects no tracks replaced an existing .iso
@@ -6945,18 +8648,29 @@ static int runTsMuxer(int argc, char** argv)
                           "--no-navigation is for a disc folder, which another step can still add "
                           "index.bdmv and MovieObject.bdmv to. An image is written whole: mux to a "
                           "folder, and make the image from it with --bdmv-to-iso.")
+                if (insertBlankPL && !stereoMode)
+                    tryBlankStreamFolder();
                 if (innerIso)
                 {
-                    // Beside the image, named like the temporary outputs of KeepOldOutput. A folder of that name left
-                    // by an earlier job of a process with the same number is not anybody's disc.
+                    // ** THE IMAGE IS TAKEN ON BEFORE STEP 1. ** The image was named for KeepOldOutput only at step 2,
+                    // so an image held open by another program, and what an earlier run of the same number had left,
+                    // refused the job only after the whole mux of step 1. They are refused now before it, as for an
+                    // image muxed directly.
+                    innerImage = keepOld.forFile(outputRoot, muxerManager.sourceSize(), false);
+                    // Beside the image, named like the temporary outputs of KeepOldOutput. A folder of that name was
+                    // left by an earlier job of a process with the same number: it went without a word, and one that
+                    // could not be removed was written into. It goes first now, and is said; one that cannot be
+                    // removed refuses the job (clearLeftoverFolder).
                     const std::filesystem::path out = fsPath(dstFile);
                     const std::u8string stem = out.stem().u8string();
                     const std::string name =
                         std::string(stem.begin(), stem.end()) + ".tsmuxer-inner-" + std::to_string(currentProcessId());
-                    innerFolder.path = (out.has_parent_path() ? out.parent_path() : std::filesystem::path(".")) /
-                                       std::filesystem::path(std::u8string(name.begin(), name.end()));
+                    const std::filesystem::path folder =
+                        (out.has_parent_path() ? out.parent_path() : std::filesystem::path(".")) /
+                        std::filesystem::path(std::u8string(name.begin(), name.end()));
+                    KeepOldOutput::clearLeftoverFolder(folder);  // before it is the job's, which a failed job removes
+                    innerFolder.path = folder;
                     std::error_code ec;
-                    std::filesystem::remove_all(innerFolder.path, ec);
                     const auto space = std::filesystem::space(
                         out.has_parent_path() ? out.parent_path() : std::filesystem::path("."), ec);
                     if (!ec && static_cast<int64_t>(space.available) < 2 * muxerManager.sourceSize())
@@ -6972,11 +8686,17 @@ static int runTsMuxer(int argc, char** argv)
                     dstFile = innerFolder.str();
                 }
                 else
+                {
+                    const KeepOldOutput::DiscNumbers numbers{discNumbersGiven, firstMplsOffset, firstM2tsOffset,
+                                                             insertBlankPL ? blankNum : -1};
+                    if (g_scan && strToUpperCase(extractFileExt(dstFile)) != "ISO")
+                        KeepOldOutput::refuseTakenNumbers(outputGiven, numbers);
+                    if (g_scan)
+                        refuseUnwritablePlace(outputGiven, strToUpperCase(extractFileExt(dstFile)) == "ISO");
                     dstFile = strToUpperCase(extractFileExt(dstFile)) == "ISO"
-                                  ? keepOld.forFile(dstFile, muxerManager.sourceSize())
-                                  : keepOld.forDiscFolder(dstFile, muxerManager.sourceSize(),
-                                                          {discNumbersGiven, firstMplsOffset, firstM2tsOffset,
-                                                           insertBlankPL ? blankNum : -1});
+                                  ? keepOld.forFile(dstFile, muxerManager.sourceSize(), false)
+                                  : keepOld.forDiscFolder(dstFile, muxerManager.sourceSize(), numbers);
+                }
                 // The guard of an --inner-only image is laid out in step 2, and the folder has no sectors for it.
                 // A Blu-ray image gets a guard of 288 MB after each break and 18 MB before it when none is given: a
                 // burnt dual-layer disc often reads badly at the layer change, and a player then stalls there. It
@@ -7031,13 +8751,17 @@ static int runTsMuxer(int argc, char** argv)
                                        innerIso ? std::vector<int>() : muxerManager.getLayerBreakLbns(),
                                        innerIso || defaultGuard ? -1 : muxerManager.getLayerBreakGuardBeforeMB(),
                                        muxerManager.getDiscSizeLimit(), defaultGuard))
-                    throw runtime_error(string("Can't create output file ") + dstFile);
+                    throw OutputError(string("Can't create output file ") + dstFile);  // #74, as the other outputs
                 blurayHelper.setVolumeLabel(isoDiskLabel);
                 blurayHelper.createBluRayDirs();
                 dstFile = blurayHelper.m2tsFileName(firstM2tsOffset);
             }
             else
-                dstFile = keepOld.forFile(dstFile, muxerManager.sourceSize());
+            {
+                if (g_scan)
+                    refuseUnwritablePlace(outputGiven, true, muxerManager.splitWritesParts(false));
+                dstFile = keepOld.forFile(dstFile, muxerManager.sourceSize(), muxerManager.splitWritesParts(false));
+            }
             if (dt != DiskType::NONE)
                 muxerManager.setFinishingNote(
                     std::string("Finishing the output: closing the clips, writing the clip information and the "
@@ -7048,6 +8772,7 @@ static int runTsMuxer(int argc, char** argv)
                 muxerManager.setFinishingNote(std::string("Finishing the output: closing the ") +
                                               (muxerManager.splitAsked() ? "files" : "file") +
                                               " and checking the tracks...");
+            FinishWatch finishWatch;  // the clip files, the playlists and the image after the mux (see FinishWatch)
             muxerManager.doMux(dstFile, dt != DiskType::NONE ? &blurayHelper : nullptr);
             if (dt != DiskType::NONE)
             {
@@ -7056,7 +8781,8 @@ static int runTsMuxer(int argc, char** argv)
                            "index.bdmv and MovieObject.bdmv are not written, as --no-navigation says. A player takes "
                            "the folder for a disc only when it has them.");
                 else
-                    blurayHelper.writeBluRayFiles(muxerManager, insertBlankPL, firstMplsOffset, blankNum, stereoMode);
+                    blurayHelper.writeBluRayFiles(muxerManager, insertBlankPL, firstMplsOffset, blankNum, stereoMode,
+                                                  keepOld.addsTitleTo());
                 blurayHelper.writeDiscMeta(discMeta);
                 auto mainMuxer = dynamic_cast<TSMuxer*>(muxerManager.getMainMuxer());
                 auto subMuxer = dynamic_cast<TSMuxer*>(muxerManager.getSubMuxer());
@@ -7082,9 +8808,9 @@ static int runTsMuxer(int argc, char** argv)
                             // zero-length .ssif in the image, which is a 3D disc that cannot play.
                             if (!file1.empty() && !file2.empty() &&
                                 !IsoWriter->createInterleavedFile(file1, file2, blurayHelper.ssifFileName(ssifNum)))
-                                throw runtime_error(string("Can't build the interleaved 3D file ") +
-                                                    blurayHelper.ssifFileName(ssifNum) +
-                                                    ". The reason is above; the disc would not play in 3D.");
+                                throw OutputError(string("Can't build the interleaved 3D file ") +
+                                                  blurayHelper.ssifFileName(ssifNum) +
+                                                  ". The reason is above; the disc would not play in 3D.");
                         }
                     }
                 }
@@ -7121,11 +8847,11 @@ static int runTsMuxer(int argc, char** argv)
             {
                 // Step 2, with what the MUXOPT line gave: the disc's sectors and breaks, the label, the header, the
                 // extra room. The video of a 3D disc is stored once, as a direct mux to an ISO has always stored it,
-                // and the files are written in their disc order, as a direct mux writes them: the navigation files
-                // first, at the start of layer 0, then the clips in the order they play.
+                // and the files are written in their disc order: the navigation files first, at the start of layer 0,
+                // then the clips in the order of their numbers (the order they play on a disc muxed in one job).
                 GuardedIsoOptions iso;
                 iso.srcRoot = innerFolder.str();
-                iso.outIso = keepOld.forFile(outputRoot, muxerManager.sourceSize());
+                iso.outIso = innerImage;
                 iso.layerBreakLbns = muxerManager.getLayerBreakLbns();
                 iso.originalOrder = true;
                 iso.discCapacitySectors = muxerManager.getDiscSizeLimit() / 2048;
@@ -7145,18 +8871,27 @@ static int runTsMuxer(int argc, char** argv)
                     if (sizeRefused)
                     {
                         innerFolder.keep = true;
+                        keepInnerDisc(innerFolder, keptInnerDisc(outputRoot));
                         THROW(ERR_OUTPUT,
                               "The image is not kept, as it does not fit the disc. The disc it was made from "
                               "is kept as an ordinary Blu-ray folder in "
                                   << innerFolder.str()
                                   << ": an image can be made from it with BDMV folder to ISO "
-                                     "(--bdmv-to-iso), for a larger disc say, without muxing again.")
+                                     "(--bdmv-to-iso), for a larger disc say, without muxing again. For the same "
+                                     "image as a mux gives, add "
+                                  << sameImageOptions(muxerManager.getSubMuxer() != nullptr, !isoDiskLabel.empty(),
+                                                      muxerManager.getExtraIsoSpaceGiven() != 0,
+                                                      muxerManager.useReproducibleIsoHeader(),
+                                                      !muxerManager.getLayerBreakLbns().empty())
+                                  << ".")
                     }
                     // the folder goes with the job, so it is not named
                     THROW(ERR_OUTPUT, "The image could not be laid out from the muxed disc; the reason is above.")
                 }
             }
+            stopBeforeCommit();
             keepOld.commit();
+            markOutputInPlace();
             setSaveSrtJobSucceeded();
             if (dt != DiskType::NONE)
             {
@@ -7175,6 +8910,8 @@ static int runTsMuxer(int argc, char** argv)
                 reportSingleLayerDvOnDisc(muxerManager);
             if (dt != DiskType::NONE)
                 reportHlgOnDisc(muxerManager);
+            if (dt != DiskType::NONE && strToUpperCase(extractFileExt(outputRoot)) == "ISO")
+                noteKeptInnerDisc(outputRoot);
         }
         else
         {
@@ -7193,25 +8930,31 @@ static int runTsMuxer(int argc, char** argv)
             string dstFile = unquoteStr(argv[2]);
 
             if (!isValidFileName(dstFile))
-                throw runtime_error(string("The output file name is empty or contains characters that "
-                                           "cannot be used: \"") +
-                                    dstFile + "\"");
+                throw UsageError(string("The output file name is empty or contains characters that "
+                                        "cannot be used: \"") +
+                                 dstFile + "\"");
 
             sMuxer.checkTracksBeforeOutput();  // before the folder is made, so a refusal leaves nothing behind
-            refuseSaveSrtClash(sMuxer, dstFile);
+            refuseSaveSrtClash(sMuxer, outputGiven, keepOld);
             // Refused when the muxer was set up, after the demux folder had been made, which was left empty
             if (sMuxer.keepEditions())
                 THROW(ERR_USAGE, "--keep-editions applies to a Matroska output (.mkv) only.")
-            sMuxer.setDemuxFolder(dstFile);
+            sMuxer.setDemuxFolder(outputGiven);
+            if (g_scan)
+                refuseUnwritablePlace(outputGiven, false);
             const std::string demuxDir = keepOld.forDemuxFolder(dstFile, sMuxer.sourceSize());
             createDir(demuxDir, true);
             sMuxer.setFinishingNote("Finishing the demux: closing the track files and checking the tracks...");
+            FinishWatch finishWatch;  // (see FinishWatch)
             sMuxer.doMux(demuxDir, nullptr);
             checkEmptyTracks(sMuxer);
+            stopBeforeCommit();
             keepOld.commit();
+            markOutputInPlace();
             setSaveSrtJobSucceeded();
             reportJobComplete();
             LTRACE(LT_INFO, 2, "Demux complete.");
+            reportSplitWithoutParameterSets(sMuxer);
             reportLostData(sMuxer);
             reportEmptyTracks(sMuxer);
         }
@@ -7247,7 +8990,7 @@ static int runTsMuxer(int argc, char** argv)
         // a stop that was taken (by a conversion, which watches for it) and an error that came after it
         if (endBySignal())
             return ExitCode::Stopped;
-        if (dynamic_cast<OutputError*>(&e))
+        if (aboutOutput(e))
             return ExitCode::Output;
         return dynamic_cast<UsageError*>(&e) ? ExitCode::Usage : ExitCode::Source;
     }

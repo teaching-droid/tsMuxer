@@ -21,6 +21,9 @@ static void copySettingsFromOldName()
     QSettings current;
     if (!current.allKeys().isEmpty())
         return;  // already in use under the new name
+    // ** THE OLD KEY IS NOT MADE. ** Settings opened on the old name made its registry key, empty, at a first start.
+    if (!settingsKeyExists(QStringLiteral("Network Optix")))
+        return;
     QSettings old(QStringLiteral("Network Optix"), QStringLiteral("tsMuxeR"));
     const QStringList keys = old.allKeys();
     for (const QString& key : keys) current.setValue(key, old.value(key));

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <vector>
 
 #include "abstractDemuxer.h"  // PES_MARK
 #include "avCodecs.h"
@@ -682,8 +683,8 @@ void SimplePacketizerReader::setBuffer(uint8_t* data, const uint32_t dataLen, bo
     // The loss report says "N bytes ... read for this track", and N used to be m_processedBytes,
     // which counts what the reader got THROUGH rather than what it was GIVEN. A tag at the end of
     // a file is stepped over on purpose and never added, so N came up short by exactly its length:
-    //     X3, a 27,435,292 byte file whose last 1,900,000 bytes are a tag -> "of the 25535292"
-    //     X4, the same file with junk instead of a tag                    -> "of the 27435292"
+    //     a 27,435,292 byte file whose last 1,900,000 bytes are a tag -> "of the 25535292"
+    //     the same file with junk instead of a tag                    -> "of the 27435292"
     // Two files of identical size, the same real loss, and two different denominators.
     //
     // Trying to add the missing bytes back at the point they are skipped means finding every such
@@ -1126,6 +1127,8 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
     }
     LTRACE(LT_DEBUG, 0, "Processed " << m_frameNum << " " << getCodecInfo().displayName << " frames");
     m_processedBytes += avPacket.size + skipBytes + skipBeforeBytes;
+    if (m_tmpBufferLen > 0)
+        adjustFrame(avPacket);
     return static_cast<int>(m_tmpBufferLen);
 }
 
@@ -1148,6 +1151,8 @@ void SimplePacketizerReader::addTimeGap(const int64_t atNs, const int64_t gapNs)
 void SimplePacketizerReader::addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs,
                                          const int64_t gapNs)
 {
+    if (gapNs == AbstractDemuxer::HOLE_MARK)
+        return;  // no time: for coded sound in samples only (AbstractDemuxer::HOLE_MARK)
     m_timeJumps.push_back(Jump{atByte, toNs, atNs, gapNs});
 }
 
@@ -1167,6 +1172,7 @@ void SimplePacketizerReader::applyTimeJumps()
     int64_t kind = 0;
     bool hole = false;
     bool video = false;
+    bool pictureLoss = false;
     double markTo = 0.0;
     int64_t markAt = 0;
     while (!m_timeJumps.empty() && at >= m_timeJumps.front().atByte)
@@ -1183,6 +1189,28 @@ void SimplePacketizerReader::applyTimeJumps()
                 kind = AbstractDemuxer::PES_MARK_NEW_CLOCK;
             hole = hole || (jump.atNs & 3) == AbstractDemuxer::PES_MARK_HOLE;
             video = video || (jump.atNs & AbstractDemuxer::PES_MARK_VIDEO) != 0;
+            // the picture's PID and count of packets missing so far (on every mark of a track with a picture): a
+            // sign stands for the losses from the count at the mark before (of the same picture) to its own
+            const int picturePid = static_cast<int>(jump.atNs % AbstractDemuxer::PES_MARK_PICTURE_COUNT /
+                                                    AbstractDemuxer::PES_MARK_PICTURE_PID);
+            const int64_t pictureCount = jump.atNs / AbstractDemuxer::PES_MARK_PICTURE_COUNT;
+            if ((jump.atNs & AbstractDemuxer::PES_MARK_PICTURE_LOSS) != 0)
+            {
+                pictureLoss = true;
+                if (m_signCount == 0 || m_signPid != picturePid)
+                {
+                    m_signFrom = m_markPicturePid == picturePid ? (std::min)(m_markPictureCount, pictureCount - 1)
+                                                                : pictureCount - 1;
+                    m_signCount = 0;
+                }
+                m_signPid = picturePid;
+                m_signCount = (std::max)(m_signCount, pictureCount);
+            }
+            if (picturePid > 0)
+            {
+                m_markPicturePid = picturePid;
+                m_markPictureCount = pictureCount;
+            }
             markTo = to;
             markAt = jump.atByte;
         }
@@ -1191,9 +1219,10 @@ void SimplePacketizerReader::applyTimeJumps()
             const double byGap = m_curPts + static_cast<double>(jump.gapNs) * INTERNAL_PTS_FREQ / 1e9;
             m_curPts = std::abs(to - byGap) <= INTERNAL_PTS_FREQ ? to : byGap;
             m_markBaseSet = false;  // the clock was placed anew: the next mark measures the difference again
-            mark = hole = video = false;
+            mark = hole = video = pictureLoss = false;
             kind = 0;
-            m_movePending = false;
+            m_movePending = m_pictureLossPending = false;
+            m_signCount = 0;
         }
         m_timeJumps.pop_front();
     }
@@ -1201,7 +1230,7 @@ void SimplePacketizerReader::applyTimeJumps()
     // first byte or right behind the frame before it. Where bytes were stepped over in front of it, frames of that PES
     // were left out before it, and its time is not this frame's: the mark is not taken (applyPesMark).
     if (mark)
-        applyPesMark(markTo, kind == AbstractDemuxer::PES_MARK_NEW_CLOCK, hole, video,
+        applyPesMark(markTo, kind == AbstractDemuxer::PES_MARK_NEW_CLOCK, hole, video, pictureLoss,
                      at == markAt || m_lastFrameEnd == at);
 }
 
@@ -1216,11 +1245,221 @@ void SimplePacketizerReader::applyTimeJumps()
 // frame and up to 10 s, and the gap comes a PES or two late (the sound of the PES after the loss stays early, one
 // frame on a disc). Where they do not agree, the later PES is the one to confirm. Never back. Every decision is made
 // at the first frame of a PES (firstOfPes); elsewhere it waits for the next PES that begins with one.
+// ** AND WHERE THE PICTURE LOST PACKETS, THE SOUND THAT LOST WHOLE PES WITH IT. ** Where every packet of a stretch of
+// a file is gone, a track can lose whole PES in a number of packets its continuity counter does not show, with no
+// frame cut: the reader sees no loss of the track. The picture goes on at its own time after its loss
+// (MPEGStreamReader::addTimeJump), and the sound has to as well, or it comes early against the picture by what it lost,
+// to the end. A mark of a PES that follows packets of the picture missing by the picture's counter (pictureLoss: the
+// demuxer says so, and nothing in the times of the sound can) is taken as a loss too, where the PES time stands more
+// than half a frame ahead of the count: not against the last measure, but against the highest the PES times stood over
+// the count at the recent measures of this clock (MARK_RECENT), so that PES times that do not go with the frames (a
+// coarse grid, one odd time) are not taken for a loss, and one odd time does not count for the rest of the clock. The
+// last measure is left out of that, since a PES of the sound can lie between the lost stretch and the first packet of
+// the picture after it. Where the job reads that picture, such a loss moves the clock only once the picture's own
+// loss ended with the picture at its own time (notePictureLossEnd), and only where the sound's step is about as long
+// as what the picture lost: a picture that keeps its count (no key picture within its reach after the loss, or the
+// next one in a later file of a join) keeps the sound with it, and a step of the sound's own times where the picture
+// lost packets is not taken for the loss. Where the sound lost nothing there, its PES times stand no higher than
+// before, and the mark is a measure as before.
+// ** ONE ODD PES TIME, AND THE OUTCOME OF ANOTHER LOSS, MOVE NOTHING. ** While the sound waited for the picture, the
+// step was taken from the PES after the loss alone: one PES time too high there moved the sound by as much to the
+// end. The PES after it has to agree with it now, as for any other loss; where it does not, it is the one to confirm.
+// The outcome of an earlier loss of the picture, told less than a second before, decided a later one too: the marks
+// of both sides now say which loss of the picture they belong to (its PID and its count of packets missing), and the
+// sound takes only the outcome of its own. And the step was set against how far the picture moved, which is short of
+// what it lost where its order count bridged part of the loss: the sound's loss was dropped there, and the sound came
+// early by it to the end. It may lie anywhere from the picture's move to the time of the pictures lost now, where the
+// picture reader can tell that time.
+// ** THE SOUND TAKES THE OUTCOMES OF THE LOSSES OF THE PICTURE IN ITS OWN RANGE. ** Which loss a sign stood for was
+// told by the picture's count of packets missing so far, and the sound took the one outcome kept whose count reached
+// its own: where the picture lost packets again before the sound's next PES, the sound turned down the outcome of its
+// own loss and waited for one that did not move, and came early by its loss to the end; where it confirmed late, the
+// outcome of a later loss had taken the place of its own. The sign now stands for the losses between the count at the
+// sound's mark before and the count at the sign, each outcome for those between the count before its first loss and
+// the count after its last one; the sound keeps the recent outcomes, and takes, once one reaches the top of its range,
+// every one that meets its range, their moves and times lost summed.
+void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t move, const int64_t lostTime,
+                                                const int pid, const int64_t fromCount, const int64_t lostCount)
+{
+    // an outcome below every range still to come is of no use any more (the counts only grow)
+    int64_t floor = m_markPictureCount;
+    if (m_signCount != 0)
+        floor = (std::min)(floor, m_signFrom);
+    if (m_movePending && m_pendingPicture)
+        floor = (std::min)(floor, m_pendingPictureFrom);
+    while (!m_pictureOutcomes.empty() && m_pictureOutcomes.front().toCount <= floor) m_pictureOutcomes.pop_front();
+    PictureOutcome outcome{onTime, static_cast<double>(move), static_cast<double>(lostTime), pid, fromCount, lostCount};
+    // ** AND A WAITING SOUND KEEPS ITS OWN OUTCOME. ** The list held 16 and dropped the oldest beyond: a sound that
+    // waited without its PES agreeing while 16 more losses of the picture ended lost the outcome of its own loss, and
+    // came early by it to the end. At PICTURE_OUTCOMES the two newest are merged into one instead (of the same
+    // picture: their range joined, moves and times lost summed where it went on at its own time), so the first
+    // outcome of a range still open is never dropped; only a run that splits the two merged ones can no longer be
+    // taken (pictureStep).
+    if (m_pictureOutcomes.size() >= PICTURE_OUTCOMES && m_pictureOutcomes.back().pid == pid)
+    {
+        const PictureOutcome last = m_pictureOutcomes.back();
+        m_pictureOutcomes.pop_back();
+        const auto part = [](const PictureOutcome& o, double& sumMove, double& sumLost, bool& told)
+        {
+            if (!o.onTime)
+                return;
+            sumMove += o.move;
+            sumLost += (std::max)(o.lostTime, o.move);
+            told = told || o.lostTime >= 0.0 || o.move > 0.0;
+        };
+        double sumMove = 0.0;
+        double sumLost = 0.0;
+        bool told = false;
+        part(last, sumMove, sumLost, told);
+        part(outcome, sumMove, sumLost, told);
+        outcome = PictureOutcome{last.onTime || outcome.onTime,
+                                 sumMove,
+                                 told ? sumLost : -1.0,
+                                 pid,
+                                 (std::min)(last.fromCount, outcome.fromCount),
+                                 (std::max)(last.toCount, outcome.toCount)};
+    }
+    else if (m_pictureOutcomes.size() >= PICTURE_OUTCOMES)
+        m_pictureOutcomes.pop_front();  // (an outcome of another picture: none of this sound's)
+    m_pictureOutcomes.push_back(outcome);
+    // the sound waits for these outcomes, and the PES after the loss agreed already: the move comes now (the last PES
+    // of the sound may lie before the picture's key picture)
+    if (pictureOutcomeIn())
+    {
+        const double step = pictureStep();
+        if (step > 0.0)
+            moveClock(step);
+    }
+}
+
+bool SimplePacketizerReader::movableStep(const double step) const
+{
+    return m_halfFrameLen > 0.0 && step > m_halfFrameLen && step <= 10.0 * INTERNAL_PTS_FREQ;
+}
+
+bool SimplePacketizerReader::pictureOutcomeIn() const
+{
+    if (!m_movePending || !m_pendingPicture || !m_pictureFollowed || !m_pendingAgreed)
+        return false;
+    // the outcomes come in the order of the losses: one that reaches the top of the range says every loss in it ended
+    for (const PictureOutcome& outcome : m_pictureOutcomes)
+        if (outcome.pid == m_pendingPicturePid && outcome.toCount >= m_pendingPictureCount)
+            return true;
+    return false;
+}
+
+double SimplePacketizerReader::pictureStep()
+{
+    m_movePending = false;
+    // the outcomes of the losses in the sound's range, taken out with those before them
+    std::vector<PictureOutcome> in;
+    for (auto it = m_pictureOutcomes.begin(); it != m_pictureOutcomes.end();)
+    {
+        if (it->pid != m_pendingPicturePid || it->fromCount >= m_pendingPictureCount)
+        {
+            ++it;
+            continue;
+        }
+        if (it->toCount > m_pendingPictureFrom)
+            in.push_back(*it);
+        it = m_pictureOutcomes.erase(it);
+    }
+    // the step at the PES after the loss (the PES times may wander against the frames while it waits),
+    // against the highest recent stand, and the one of that and the two last measures that lies between the
+    // picture's move and the time of the pictures it lost, within PICTURE_MOVE_OFF (the order count can
+    // bridge part of the loss, and a stretch lost of every packet holds less or more of the sound's time than
+    // of the picture's; nearest the time lost where several do; where the picture reader cannot tell what it
+    // lost, the time lost is taken as its move, so that the step has to be about as long as the move; where it
+    // can tell neither, any step; an odd time among the recent ones can stand higher): else the step of the PES
+    // times is not the picture's loss. Where several losses of the picture lie in the range, the sound may have
+    // lost with any run of them in a row (a loss of the picture's packets alone takes nothing of the sound): the
+    // moves and times lost of a run are summed. A picture that keeps its count after its losses keeps the sound with
+    // it: an outcome so adds nothing, and a run of such outcomes alone moves nothing.
+    double best = -1.0;
+    double bestNear = 0.0;
+    for (size_t first = 0; first < in.size(); ++first)
+    {
+        bool onTime = false;
+        double lowRef = 0.0;
+        double highRef = 0.0;
+        bool byRef = false;
+        for (size_t last = first; last < in.size(); ++last)
+        {
+            const PictureOutcome& outcome = in[last];
+            if (outcome.onTime)
+            {
+                onTime = true;
+                lowRef += outcome.move;
+                highRef += (std::max)(outcome.lostTime, outcome.move);
+                byRef = byRef || outcome.lostTime >= 0.0 || outcome.move > 0.0;
+            }
+            if (!onTime)
+                continue;
+            for (const double base : {m_markBase, m_pendingAlt[0], m_pendingAlt[1]})
+            {
+                const double step = m_pendingTo - base - m_pendingCur;
+                const double scaled = step * m_stretch;
+                const double off = scaled < lowRef ? lowRef - scaled : scaled > highRef ? scaled - highRef : 0.0;
+                const double near = std::abs(scaled - highRef);
+                if (movableStep(step) &&
+                    (byRef ? off <= PICTURE_MOVE_OFF && (best < 0.0 || near <= bestNear) : best < 0.0))
+                {
+                    best = step;
+                    bestNear = near;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+void SimplePacketizerReader::moveClock(const double ahead)
+{
+    LTRACE(
+        LT_INFO, 2,
+        getCodecInfo().displayName << " stream (track " << m_streamIndex << "): "
+                                   << (m_pendingPicture   ? "packets of the picture are missing"
+                                       : m_pendingMissing ? "packets are missing"
+                                                          : "data was lost")
+                                   << " before "
+                                   << floatToTime(static_cast<double>(static_cast<int64_t>(m_pendingCur * m_stretch) +
+                                                                      m_timeOffset - PTS_CONST_OFFSET) /
+                                                      INTERNAL_PTS_FREQ,
+                                                  ',')
+                                   << "; from "
+                                   << floatToTime(static_cast<double>(static_cast<int64_t>(m_curPts * m_stretch) +
+                                                                      m_timeOffset - PTS_CONST_OFFSET) /
+                                                      INTERNAL_PTS_FREQ,
+                                                  ',')
+                                   << " the sound goes on at its own time, "
+                                   << std::llround(ahead * 1000.0 / INTERNAL_PTS_FREQ) << " ms later.");
+    m_curPts += ahead;
+    m_markGap += ahead;
+}
+
+void SimplePacketizerReader::noteMeasure()
+{
+    m_markRecent.push_back(m_markBase);
+    if (m_markRecent.size() > MARK_RECENT)
+        m_markRecent.pop_front();
+}
+
+double SimplePacketizerReader::markTop(const bool butLast) const
+{
+    if (m_markRecent.empty())
+        return m_markBase;
+    const size_t n = butLast && m_markRecent.size() > 1 ? m_markRecent.size() - 1 : m_markRecent.size();
+    double top = m_markRecent.front();
+    for (size_t i = 1; i < n; ++i) top = (std::max)(top, m_markRecent[i]);
+    return top;
+}
+
 void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, const bool hole, const bool video,
-                                          const bool firstOfPes)
+                                          const bool pictureLoss, const bool firstOfPes)
 {
     const int64_t lost = m_lostBytes - m_lostPadBytes + m_pendingLost - m_pendingPad;
     m_holePending = m_holePending || hole;
+    m_pictureLossPending = m_pictureLossPending || pictureLoss;
     if (m_movePending && video)
         m_pendingVideo = true;
     if (!m_markBaseSet || newClock || m_rebasePending)
@@ -1231,66 +1470,141 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
             return;
         }
         m_markBase = to - m_curPts;
+        m_markRecent.assign(1, m_markBase);
         m_markBaseSet = true;
-        m_rebasePending = m_holePending = m_movePending = false;
+        m_rebasePending = m_holePending = m_movePending = m_pictureLossPending = m_pendingPicture = false;
+        m_signCount = 0;
         m_lostAtMark = lost;
         return;
     }
     if (!firstOfPes)
         return;
-    const bool lossNow = lost > m_lostAtMark || m_holePending;
-    const double ahead = to - m_markBase - m_curPts;
-    const bool inRange = m_halfFrameLen > 0.0 && ahead > m_halfFrameLen && ahead <= 10.0 * INTERNAL_PTS_FREQ;
+    const auto movable = [this](const double step) { return movableStep(step); };
+    const bool ownLoss = lost > m_lostAtMark || m_holePending;
+    // the picture's loss counts only where no loss of the track itself is known or waiting, and the PES times stand
+    // higher than at the recent measures of the clock but the last (the step may be at the mark before, which
+    // measured it)
+    const double topBefore = markTop(true);
+    const bool signHere = m_pictureLossPending;
+    const bool withPicture = m_pictureLossPending && !ownLoss && !m_movePending && movable(to - topBefore - m_curPts);
+    if (withPicture)
+    {
+        // the two last measures, for a step against them (applyPesMark, the confirming PES)
+        m_pendingAlt[0] = m_markRecent.empty() ? m_markBase : m_markRecent.back();
+        m_pendingAlt[1] = m_markRecent.size() > 1 ? m_markRecent[m_markRecent.size() - 2] : m_pendingAlt[0];
+        m_markBase = topBefore;
+        if (m_markRecent.size() > 1)
+            m_markRecent.pop_back();
+    }
+    m_pictureLossPending = false;
+    const int signPid = m_signPid;
+    const int64_t signFrom = m_signFrom;
+    const int64_t signCount = m_signCount;
+    m_signCount = 0;
+    const bool lossNow = ownLoss || withPicture;
+    double ahead = to - m_markBase - m_curPts;
+    bool inRange = movable(ahead);
     if (m_movePending && !lossNow)
     {
-        const double between = (to - m_pendingTo) - (m_curPts - m_pendingCur);
-        if (std::abs(between) > m_halfFrameLen)
+        if (m_pendingPicture && m_pictureFollowed)
         {
-            // they do not agree: one of the two times is damaged; this PES is the one to confirm now
-            if (inRange)
+            // a later loss with the picture's sign while it waits: the step is taken at the PES after that one, and
+            // the sound waits for how the losses of the picture up to that one end (the step holds them all); the
+            // PES after it confirms it
+            if (signHere && (to - m_curPts) - (m_pendingTo - m_pendingCur) > m_halfFrameLen)
             {
                 m_pendingTo = to;
                 m_pendingCur = m_curPts;
+                if (signPid != m_pendingPicturePid)
+                    m_pendingPictureFrom = signFrom;
+                m_pendingPicturePid = signPid;
+                m_pendingPictureCount = signCount;
+                m_pendingAgreed = false;
+                return;
             }
-            else
+            // the PES after the one the step is taken at stands where the frames between put it, within half a frame
+            // (the PES times may wander against the frames while it waits: the next PES only); where it does not, one
+            // of the two times is damaged, and this PES is the one to confirm, as below
+            // (no time limit while they do not agree: a sound whose PES times stay odd for long after its loss still
+            // confirms it once they agree, and only then the 11 s below count; a limit here would drop its loss)
+            if (!m_pendingAgreed)
             {
-                m_movePending = false;
-                if (std::abs(ahead) <= m_halfFrameLen)
-                    m_markBase = to - m_curPts;
+                const double between = (to - m_pendingTo) - (m_curPts - m_pendingCur);
+                if (std::abs(between) > m_halfFrameLen)
+                {
+                    if (inRange)
+                    {
+                        m_pendingTo = to;
+                        m_pendingCur = m_curPts;
+                    }
+                    else
+                    {
+                        m_movePending = false;
+                        if (std::abs(ahead) <= m_halfFrameLen)
+                            m_markBase = to - m_curPts;
+                    }
+                    return;
+                }
+                m_pendingAgreed = true;
             }
+            // how that loss of the picture ended (told before or after this PES): it waits for it
+            if (!pictureOutcomeIn())
+            {
+                // it gives up 11 s after its loss; where outcomes of losses in its range came by then (later losses
+                // of the picture alone can raise the top of its range, signHere, faster than they end), it decides
+                // on those, as below
+                if (m_curPts - m_pendingLossCur > 11.0 * INTERNAL_PTS_FREQ)
+                {
+                    const double step = pictureStep();
+                    if (step > 0.0)
+                        moveClock(step);
+                }
+                return;
+            }
+            const double step = pictureStep();
+            if (step > 0.0)
+                moveClock(step);
             return;
         }
-        if (!m_pendingVideo)
-            return;  // the picture has not gone on yet since the loss: the next mark decides
+        else
+        {
+            const double between = (to - m_pendingTo) - (m_curPts - m_pendingCur);
+            if (std::abs(between) > m_halfFrameLen)
+            {
+                // they do not agree: one of the two times is damaged; this PES is the one to confirm now
+                if (inRange)
+                {
+                    m_pendingTo = to;
+                    m_pendingCur = m_curPts;
+                }
+                else
+                {
+                    m_movePending = false;
+                    if (std::abs(ahead) <= m_halfFrameLen)
+                        m_markBase = to - m_curPts;
+                }
+                return;
+            }
+            if (!m_pendingVideo)
+                return;  // the picture has not gone on yet since the loss: the next mark decides
+        }
         m_movePending = false;
         if (inRange)
-        {
-            LTRACE(LT_INFO, 2,
-                   getCodecInfo().displayName
-                       << " stream (track " << m_streamIndex
-                       << "): " << (m_pendingMissing ? "packets are missing" : "data was lost") << " before "
-                       << floatToTime(static_cast<double>(static_cast<int64_t>(m_pendingCur * m_stretch) +
-                                                          m_timeOffset - PTS_CONST_OFFSET) /
-                                          INTERNAL_PTS_FREQ,
-                                      ',')
-                       << "; from "
-                       << floatToTime(static_cast<double>(static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset -
-                                                          PTS_CONST_OFFSET) /
-                                          INTERNAL_PTS_FREQ,
-                                      ',')
-                       << " the sound goes on at its own time, " << std::llround(ahead * 1000.0 / INTERNAL_PTS_FREQ)
-                       << " ms later.");
-            m_curPts += ahead;
-            m_markGap += ahead;
-        }
+            moveClock(ahead);
         return;
     }
     if (!lossNow)
     {
         m_markBase = to - m_curPts;
+        noteMeasure();
         return;
     }
     m_pendingMissing = m_holePending && lost <= m_lostAtMark;
+    m_pendingPicture = withPicture;
+    m_pendingPicturePid = signPid;
+    m_pendingPictureFrom = signFrom;
+    m_pendingPictureCount = signCount;
+    m_pendingAgreed = false;
     m_lostAtMark = lost;
     m_holePending = false;
     m_movePending = false;
@@ -1299,18 +1613,23 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
         m_movePending = true;
         m_pendingVideo = false;
         m_pendingTo = to;
-        m_pendingCur = m_curPts;
+        m_pendingCur = m_pendingLossCur = m_curPts;
     }
     else if (std::abs(ahead) <= m_halfFrameLen)
         m_markBase = to - m_curPts;
 }
 
-// A gap the source asks for (addTimeGap) begins at the frame that comes at its time, within half a frame
+// A gap the source asks for (addTimeGap) begins at the frame that comes at its time, within half a frame (also
+// for a reader with a readPacket of its own, as LPCM's, which does not set m_halfFrameLen)
 void SimplePacketizerReader::applyTimeGaps()
 {
-    while (!m_timeGaps.empty() && (m_curPts - PTS_CONST_OFFSET + m_halfFrameLen) * 1e9 / INTERNAL_PTS_FREQ >=
-                                      static_cast<double>(m_timeGaps.front().first))
+    // (the frame's length asked for only where a gap waits: before its first frame a reader may not know it yet)
+    while (!m_timeGaps.empty())
     {
+        const double half = m_halfFrameLen > 0.0 ? m_halfFrameLen : getFrameDuration() / 2.0;
+        if ((m_curPts - PTS_CONST_OFFSET + half) * 1e9 / INTERNAL_PTS_FREQ <
+            static_cast<double>(m_timeGaps.front().first))
+            break;
         m_curPts += static_cast<double>(m_timeGaps.front().second) * INTERNAL_PTS_FREQ / 1e9;
         if (m_timeGaps.front().first == 0)  // only a cut part's sound starts after a gap; joins and pauses are later
             m_startGapNs += m_timeGaps.front().second;
@@ -1593,7 +1912,7 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
         {
             LTRACE(LT_INFO, 2,
                    getCodecInfo().displayName
-                       << " stream (track " << m_streamIndex << "): bad frame detected at position"
+                       << " stream (track " << m_streamIndex << "): bad frame detected at position "
                        << floatToTime((double)(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
                        << ". Resync stream.");
             m_needSync = true;
@@ -1670,6 +1989,7 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
             LTRACE(LT_DEBUG, 0, "Processed " << m_frameNum << " " << getCodecInfo().displayName << " frames");
         m_curPos += frameLen + skipBytes + skipBeforeBytes;
         m_processedBytes += frameLen + skipBytes + skipBeforeBytes;
+        adjustFrame(avPacket);
         // These bytes came out of the chain too, if we are inside one. A false frame decoded from
         // the first few hundred bytes of a tag is the ordinary case, and if it were not counted
         // here the same bytes would be excused twice.
@@ -1763,6 +2083,7 @@ CheckStreamRez SimplePacketizerReader::checkStream(uint8_t* buffer, const int le
     // ceiling a tagged file is not recognised at all: a real one carrying cover art answered
     // "Can't detect stream type" and could not be muxed.
     m_tagCeilingEnd = buffer + tagCeilingRunAt(buffer, end);
+    m_acceptedChainStart = nullptr;
 
     // ** ONE DAMAGED FRAME USED TO DECIDE THE WHOLE TRACK. ** After the first frame the next ones must decode back to
     // back, and the first that did not ended the detection with "not detected", although the data holds up to 64 MiB
@@ -1808,6 +2129,7 @@ CheckStreamRez SimplePacketizerReader::checkStream(uint8_t* buffer, const int le
             break;  // no frame of this codec behind the break
         from = brokeAt + 1;
     }
+    m_acceptedChainStart = nullptr;
     if (declaredByContainer() && frameProvesItself() && goodFramesAnywhere(buffer, end))
     {
         setTestMode(false);
@@ -1930,6 +2252,7 @@ uint8_t* SimplePacketizerReader::frameChainBreak(uint8_t* from, uint8_t* end, co
         else
             break;
     }
+    m_acceptedChainStart = frame;  // checkStream keeps it only where this chain is accepted
     const int freq = getFreq();
     bool firstStep = true;
     int i = 0;

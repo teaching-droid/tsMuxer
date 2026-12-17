@@ -1,6 +1,6 @@
 # BDMV-Ordner in eine brennbare ISO verwandeln
 
-Diese Anleitung zeigt Schritt für Schritt, wie aus einem BDMV-Disc-Ordner eine BD-ROM-ISO wird, die sich gefahrlos auf mehrschichtige Medien brennen lässt. Sie entstand mit tsMuxeR GUI 2.11.0 und wurde bis 2.13 aktualisiert; die Bildschirmfotos zeigen genau das, was auch bei Ihnen zu sehen ist.
+Diese Anleitung zeigt Schritt für Schritt, wie aus einem BDMV-Disc-Ordner eine BD-ROM-ISO wird, die sich gefahrlos auf mehrschichtige Medien brennen lässt. Die Bildschirmfotos zeigen genau das, was auch bei Ihnen zu sehen ist.
 
 ## Was dieser Reiter macht
 
@@ -109,7 +109,7 @@ Dasselbe Kontrollkästchen gibt es im Reiter Input, in der Dual-Layer-Gruppe neb
 
 `Auch vor dem Break auffüllen` legt eine zweite, kleinere Schutzzone vor den Break (voreingestellt 4 MB). Die normale Schutzzone ist bewusst asymmetrisch, weil die meisten Defekte am Anfang der nächsten Schicht liegen; schalten Sie das nur für Medien ein, die auch kurz vor dem Break versagen.
 
-`Ursprüngliche Dateireihenfolge beibehalten (Seamless Branching)` verhindert, dass die Dateien umsortiert werden. Normalerweise wird die größte Datei zuerst abgelegt, was der Schutzzone die beste Position verschafft. Setzt Ihre Disc dagegen auf Seamless Branching, wo die Stream-Dateien in ihrer ursprünglichen Reihenfolge bleiben müssen, setzen Sie hier den Haken.
+`Ursprüngliche Dateireihenfolge beibehalten (Seamless Branching)` verhindert, dass die Dateien umsortiert werden. Normalerweise wird die größte Stream-Datei zuerst abgelegt, gleich nach den Navigationsdateien, was der Schutzzone die beste Position verschafft. Setzt Ihre Disc dagegen auf Seamless Branching, wo die Stream-Dateien in ihrer ursprünglichen Reihenfolge bleiben müssen, setzen Sie hier den Haken.
 
 ![Erweiterte Einstellungen](img/de/08_advanced.png)
 

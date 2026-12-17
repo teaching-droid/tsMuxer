@@ -23,10 +23,15 @@ extern bool active;  // a report is being written: LTRACE hands every line on to
 // out. Returns false, the error said, when they do not go together.
 bool takeOptions(int& argc, char** argv);
 // Opens the report and writes its start: version, build, system, the command line, the meta file and the sources.
-// Returns false, the error said, when the file cannot be written or is a file of the job.
-bool writeStart(int argc, char** argv);
+// Returns 0, or the exit code with the error said: 1 when the report is named as a file of the job, 3 when it cannot
+// be written. sourceNotMeta says whether the first of two names is a source given in place of the meta file, as the
+// run decides it: such a name is not read as a meta file.
+int writeStart(int argc, char** argv, bool (*sourceNotMeta)(const std::string&));
 // A line said with LTRACE: printed as LTRACE prints it, and written to the report
 void trace(unsigned level, int errIndex, const std::string& text);
+// A line that is printed only after the report is closed (the line of a sample's zip, which holds the report, once
+// the zip is written): written to the report now, as LTRACE writes a line it prints
+void traceShownLater(unsigned level, const std::string& text);
 // The start of a line said without its end (LTRACE2): printed, and kept for the line that ends it
 void partial(unsigned level, const std::string& text);
 // The progress of a mux, one line in the report for every tenth of the way
@@ -49,7 +54,7 @@ bool keepingNames();
 void setOutput(const std::string& output);
 // The sources the meta file names, in its order, each once
 std::vector<std::string> metaSources();
-// The run was given a meta file: a mux or a demux
+// The run was given a meta file, or a source in its place: a mux or a demux
 bool muxRun();
 // The output and the end of the run, with its exit code; a run ended by a signal says so
 void writeOutput(const std::string& output);

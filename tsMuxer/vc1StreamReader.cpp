@@ -370,6 +370,16 @@ int VC1StreamReader::decodeFrame(uint8_t* buff)
     }
     else
         m_curPts = m_curDts - m_pcrIncPerFrame;  // pcrInc;
+    // ** THE PICTURE AFTER LOST DATA GOES ON AT ITS OWN TIME. ** (MPEGStreamReader::lossMove) After lost packets of a
+    // transport stream every picture came early by the pictures lost, to the end, and the sound with it. At the first
+    // I picture after the loss the clock goes on at its PES time, and the pictures after it with it, the B pictures
+    // shown before it too.
+    if (const int64_t move = lossMove(byteOf(buff), m_frame.pict_type == VC1PictType::I_TYPE, m_curPts, m_curDts);
+        move > 0)
+    {
+        m_curPts += move;
+        m_curDts += move;
+    }
     return 0;
 }
 

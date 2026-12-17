@@ -5,12 +5,14 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -19,6 +21,7 @@
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -723,7 +726,199 @@ std::string stripDelayToken(const std::string& fileName)
 namespace
 {
 std::atomic<bool> saveSrtSucceeded{false};
-std::filesystem::path saveSrtPath(const std::string& name) { return {std::u8string(name.begin(), name.end())}; }
+// ** A SAVE-SRT FILE ON A LONG PATH TAKES ITS NAME. ** The file is written under a temporary name, by the path files
+// are opened by, and was put in its place by the path as it was written, which Windows does not find from 260
+// characters on: the run said that the temporary file "could not replace" the file, and left it there under that
+// name. The file is put in its place by the path it was opened by (windowsPath).
+std::filesystem::path saveSrtPath(const std::string& name)
+{
+#ifdef _WIN32
+    return {toWide(windowsPath(name)).data()};
+#else
+    return {std::u8string(name.begin(), name.end())};
+#endif
+}
+std::string saveSrtText(const std::filesystem::path& p)
+{
+#ifdef _WIN32
+    return toUtf8(p.c_str());
+#else
+    const std::u8string u = p.u8string();
+    return {u.begin(), u.end()};
+#endif
+}
+
+// ** A FILE IS WRITTEN THROUGH A LINK ONLY WHERE THE SYSTEM FOLLOWS THE LINK TO IT. ** The file a symbolic link names
+// was worked out from the text of the link alone, and the new file was written beside that file and took its place.
+// A link the system itself does not follow was followed that way all the same: one behind too many links in a row,
+// one another user made in a folder all may write (on a system that guards those), one of a kind that is switched
+// off. The file that was replaced was then one the system would not have opened by that name. Now the system is asked
+// as well. A link it follows to the file the text names is written through as before, and so is a link it follows to
+// nothing where the text names a file that is not there. A link it does not follow, or does not follow to the place
+// its text names, is not written through: the job ends before it writes anything, with a line that names the link
+// (saveSrtLinkRefused). A link the system follows whose file's name cannot be worked out is a plain name, as before.
+// Where the system cannot say whether the link's file and the file the text names are one (a volume that gives its
+// files no numbers), the text is taken, as before: the system did follow the link to a file, and a job that ran is
+// not stopped for a question that has no answer there.
+// ** A LINK TO A DEVICE, A PIPE, A SOCKET OR A FOLDER IS NOT WRITTEN. ** The new file was written beside what such a
+// link names and then put in its place: a device or a pipe was replaced by a plain file, and a folder made the job
+// fail at its end with its temporary file left. Such a link is refused like one the system does not follow, with a
+// line that says what it points to; nothing is written over, into or beside what it names. On Linux and macOS the
+// system says which of them a name is. On Windows it says so of a folder only: a device or a pipe there either
+// cannot be asked, and is refused as a link the system does not follow, or is not told from a file.
+enum class LinkPlace
+{
+    Plain,     // no symbolic link, or one whose file's name cannot be worked out: the name as given
+    Followed,  // the system opens the file the text names through the link: that file's name
+    Nothing,   // the system follows the link to nothing, and the name its text ends at is not there: that name
+    Refused    // not written through: the name as given, which no job writes
+};
+
+// Whether the system opens one file by the two names: 1 it does, 0 it does not, -1 it could not be asked. The
+// library's own question first. It ends with an error for two names of one pipe, device or socket, which are one
+// file all the same: there the numbers the system gives a file are compared. Not those alone: in a program built
+// for a 32-bit system they cannot be read of a file of 2 GiB or more.
+int sameFile(const std::filesystem::path& a, const std::filesystem::path& b)
+{
+    std::error_code ec;
+    if (std::filesystem::status(b, ec).type() == std::filesystem::file_type::not_found)
+        return 0;
+    const bool same = std::filesystem::equivalent(a, b, ec);
+    if (!ec)
+        return same ? 1 : 0;
+#ifdef _WIN32
+    return -1;
+#else
+    struct stat sa = {};
+    struct stat sb = {};
+    if (stat(a.c_str(), &sa) != 0)
+        return -1;
+    if (stat(b.c_str(), &sb) != 0)
+        return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino ? 1 : 0;
+#endif
+}
+
+std::string notAFile(const std::filesystem::file_type type)
+{
+    return type == std::filesystem::file_type::directory   ? "a folder"
+           : type == std::filesystem::file_type::fifo      ? "a pipe"
+           : type == std::filesystem::file_type::socket    ? "a socket"
+           : type == std::filesystem::file_type::character ? "a device"
+           : type == std::filesystem::file_type::block     ? "a device"
+                                                           : "something else";
+}
+
+// ** A SAVE-SRT FILE NAMED BY A LINK IS WRITTEN WHERE THE LINK POINTS. ** Renamed into its place, a file whose name was
+// a symbolic link replaced the link with a plain file, and the file the link pointed to kept its old text. It is
+// written beside the file the link points to (there or not) and takes its place; the link stays. A link of a link is
+// followed, and one relative to its folder as the system finds that folder. The zip of a sample and the lock of an
+// output named by a link to nothing are placed by the same rule (saveSrtWrittenName).
+LinkPlace saveSrtLink(const std::string& name, std::string& place, std::string& why)
+{
+    place = name;
+    why.clear();
+    const std::filesystem::path link = saveSrtPath(name);
+    std::error_code ec;
+    if (!std::filesystem::is_symlink(std::filesystem::symlink_status(link, ec)))
+        return LinkPlace::Plain;
+    ec.clear();
+    std::filesystem::path p = link;
+    for (int links = 0; links < 40; ++links)
+    {
+        if (std::error_code there; !std::filesystem::is_symlink(std::filesystem::symlink_status(p, there)))
+            break;  // also where nothing is there yet: the place the file is written to
+        const std::filesystem::path to = std::filesystem::read_symlink(p, ec);
+        if (ec)
+            break;
+        if (to.is_absolute())
+            p = to;
+        else
+        {
+            const std::filesystem::path folder =
+                std::filesystem::canonical(p.has_parent_path() ? p.parent_path() : std::filesystem::path("."), ec);
+            if (!ec)
+                p = folder / to;
+            else
+            {
+                // ** ALSO WHERE THE WHOLE PATH OF THE FOLDER CANNOT BE WORKED OUT. ** There (a folder above it may
+                // not be read) the link was not followed: the file was written beside the link and took its place,
+                // and the file the link names kept what it had. On Linux and macOS the name the link holds is then
+                // taken beside the link as it is written, which is how the system follows it there. Not on Windows,
+                // which takes ".." out of a name by its text and follows a link from the folder it really lies in:
+                // behind a folder link the two can be different files. There the link is not followed, as before.
+#ifdef _WIN32
+                break;
+#else
+                p = p.parent_path() / to;
+                ec.clear();
+#endif
+            }
+        }
+    }
+    std::error_code loop;
+    const bool walked = !ec && p != link && !std::filesystem::is_symlink(p, loop);
+    // what the system itself makes of the link
+    std::error_code sys;
+    const std::filesystem::file_type opened = std::filesystem::status(link, sys).type();
+    if (opened == std::filesystem::file_type::none)
+    {
+        why = systemErrorText(sys);
+        while (!why.empty() && (why.back() == '.' || why.back() == ' ')) why.pop_back();  // as some systems end it
+        if (why.empty())
+            why = "error " + std::to_string(sys.value());
+        return LinkPlace::Refused;
+    }
+    if (opened != std::filesystem::file_type::not_found && opened != std::filesystem::file_type::regular)
+    {
+        why = "no file: " + notAFile(opened);
+        return LinkPlace::Refused;
+    }
+    if (!walked)
+        return LinkPlace::Plain;
+    // asked by the path files are opened by: the name worked out can be a long one where the name given is not
+    const std::filesystem::path named = saveSrtPath(saveSrtText(p));
+    std::error_code at;
+    if (opened == std::filesystem::file_type::not_found)
+    {
+        const std::filesystem::file_type there = std::filesystem::symlink_status(named, at).type();
+        if (there == std::filesystem::file_type::none)
+        {
+            why = "not asked: " + systemErrorText(at);  // whether that name is there
+            return LinkPlace::Refused;
+        }
+        if (there != std::filesystem::file_type::not_found)
+            return LinkPlace::Refused;
+        place = saveSrtText(p);
+        return LinkPlace::Nothing;
+    }
+    // another file than the one the link opens: not written through. Where it cannot be asked, the text is taken.
+    if (sameFile(link, named) == 0)
+        return LinkPlace::Refused;
+    place = saveSrtText(p);
+    return LinkPlace::Followed;
+}
+
+// ** THE PLACE IS WORKED OUT ONCE. ** The place of a zip or a save-srt file was worked out anew at its lock, where
+// its temporary file was opened, and where that file took its name. A link pointed elsewhere in between gave a lock
+// at one place and the file at another, a temporary file that was looked for where it was not and left behind, or a
+// file put over the link. The place found where the lock is taken (saveSrtFixPlace) is the place for the whole run.
+std::mutex fixedPlacesGuard;
+std::map<std::string, std::string> fixedPlaces;
+
+// The place alone. For a link that is not written through it is the name as given, never the file its text names.
+std::string saveSrtPlace(const std::string& name)
+{
+    {
+        const std::lock_guard<std::mutex> guard(fixedPlacesGuard);
+        if (const auto fixed = fixedPlaces.find(name); fixed != fixedPlaces.end())
+            return fixed->second;
+    }
+    std::string place;
+    std::string why;
+    saveSrtLink(name, place, why);
+    return place;
+}
 }  // namespace
 
 std::string saveSrtTempName(const std::string& name)
@@ -733,7 +928,63 @@ std::string saveSrtTempName(const std::string& name)
 #else
     const auto pid = static_cast<unsigned long>(getpid());
 #endif
-    return name + ".tsmuxer-new-" + std::to_string(pid);
+    return saveSrtPlace(name) + ".tsmuxer-new-" + std::to_string(pid);
+}
+
+std::string saveSrtWrittenName(const std::string& name) { return saveSrtPlace(name); }
+
+std::string saveSrtFixPlace(const std::string& name, bool& refused, std::string& why)
+{
+    refused = false;
+    why.clear();
+    {
+        const std::lock_guard<std::mutex> guard(fixedPlacesGuard);
+        if (const auto fixed = fixedPlaces.find(name); fixed != fixedPlaces.end())
+            return fixed->second;
+    }
+    std::string place;
+    refused = saveSrtLink(name, place, why) == LinkPlace::Refused;
+    if (refused)
+        return name;  // not kept: no job writes it
+    const std::lock_guard<std::mutex> guard(fixedPlacesGuard);
+    return fixedPlaces.emplace(name, place).first->second;
+}
+
+bool saveSrtLinkRefused(const std::string& name, std::string& why)
+{
+    std::string place;
+    return saveSrtLink(name, place, why) == LinkPlace::Refused;
+}
+
+std::string saveSrtLinkRefusedLine(const std::string& what, const std::string& shownName, const std::string& why)
+{
+    if (why.empty())
+        return what + " " + shownName +
+               " is a symbolic link that the system does not follow to the place its text names, so nothing was "
+               "written.";
+    if (const std::string mark = "no file: "; why.compare(0, mark.size(), mark) == 0)
+        return what + " " + shownName + " is a symbolic link to " + why.substr(mark.size()) +
+               ", not to a file, so nothing was written.";
+    if (const std::string mark = "not asked: "; why.compare(0, mark.size(), mark) == 0)
+    {
+        std::string reason = why.substr(mark.size());
+        while (!reason.empty() && (reason.back() == '.' || reason.back() == ' ')) reason.pop_back();
+        return what + " " + shownName +
+               " is a symbolic link, and the system could not say whether it leads to the place its text names" +
+               (reason.empty() ? "" : " (" + reason + ")") + ", so nothing was written.";
+    }
+    return what + " " + shownName + " is a symbolic link that the system does not follow (" + why +
+           "), so nothing was written.";
+}
+
+std::string saveSrtNotAFile(const std::string& name)
+{
+    std::error_code ec;
+    const std::filesystem::file_type type = std::filesystem::status(saveSrtPath(name), ec).type();
+    if (type == std::filesystem::file_type::none || type == std::filesystem::file_type::not_found ||
+        type == std::filesystem::file_type::regular)
+        return {};
+    return notAFile(type);
 }
 
 void setSaveSrtJobSucceeded() { saveSrtSucceeded = true; }
@@ -759,9 +1010,17 @@ std::string stopSignalName(const int sig)
     return "SIGTERM";
 #endif
 }
-static std::atomic<bool> stopWatchedNow{false};
-bool stopWatched() { return stopWatchedNow.load(); }
-void setStopWatched(const bool value) { stopWatchedNow.store(value); }
+// A count, not a flag: the watch of a whole job (main.cpp, FinishWatch) holds the ones of the mux loop and the image
+// copy inside it, and the inner one ending left the outer stretch unwatched
+static std::atomic<int> stopWatchedNow{0};
+bool stopWatched() { return stopWatchedNow.load() > 0; }
+void setStopWatched(const bool value)
+{
+    if (value)
+        ++stopWatchedNow;
+    else if (stopWatchedNow.load() > 0)
+        --stopWatchedNow;
+}
 
 int finishSaveSrt(const std::string& tempName, const std::string& name, std::string& why)
 {
@@ -774,10 +1033,10 @@ int finishSaveSrt(const std::string& tempName, const std::string& name, std::str
     // in a run that writes nothing the file is one that was only counted, and takes its name there
     if (dryRun::enabled() && dryRun::rename(tempName, name))
         return 0;
-    std::filesystem::rename(saveSrtPath(tempName), saveSrtPath(name), ec);
+    std::filesystem::rename(saveSrtPath(tempName), saveSrtPath(saveSrtPlace(name)), ec);
     if (!ec)
         return 0;
-    why = ec.message();
+    why = systemErrorText(ec);
     return 2;
 }
 

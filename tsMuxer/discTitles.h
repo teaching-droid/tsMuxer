@@ -35,6 +35,7 @@ struct DiscTitle
     std::vector<std::string> versionClips;
     bool isMain = false;  // a main title: the main film, or one of the episodes or films of a disc of several
     std::string note;     // "main film", "version of title 1 (4 clips differ)", or why a playlist is left out
+    std::vector<std::string> missingClips;  // the clips of its play items that are not in the folder, "00800.m2ts"
     // What the playlist says of its picture: the dynamic range of its video (the first video entry of its stream
     // table: 0 SDR, 1 HDR10, 2 Dolby Vision; -1 for a playlist without video), and a sub path of type 10, which plays
     // the enhancement layer of a dual layer Dolby Vision picture. With the PID of that video, whether it is HEVC, and
@@ -65,6 +66,9 @@ struct DiscTitles
     std::vector<std::string> shortOnes;  // the playlists under the minimum length, by name
     double minSeconds = 120;
     bool minApplied = true;  // false when no playlist is that long: the shorter ones are the titles then
+    // The title title=main takes: 1, or where title 1 misses clips, the first version of it that has them all; 0 when
+    // there is none (title=main stops then)
+    int mainChoice = 1;
 };
 
 // The disc folder (the one holding BDMV, or BDMV itself) of a path, also inside a disc image; empty when the path is no

@@ -15,6 +15,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <map>
 
@@ -685,6 +686,18 @@ void TextSubtitlesRenderFT::drawText(const string& text, RECT* rect)
     FT_Vector pen;
     pen.x = rect->left;
     pen.y = rect->top;
+    // ** AN UNDERLINE STARTS WHERE ITS TEXT IS. ** The pen is given to FT_Set_Transform below, which reads it in 64ths
+    // of a pixel, so the glyphs are drawn a 64th of the pen's x to the right of it (9 pixels at the centre of a 1920
+    // picture); the underline and the strike-out line started at the pen itself, the strike-out line ended there too,
+    // so the underline was that much longer than its text and stood out to its left, and the strike-out line was beside
+    // its text. They are moved with the glyphs now; the glyphs stay where they always were. Where the next piece of the
+    // line has the same line (an underline over "<b>bold</b>" in the middle of underlined text), the line runs on to
+    // where the next piece's starts, as it did before: the next piece is moved a little further than this one, and the
+    // underline had a hole at every change of style.
+    const auto lineStart = [](const int64_t x)
+    { return static_cast<int>((std::min)(x + (x > 0 ? x >> 6 : 0), int64_t{INT_MAX})); };  // in 64 bits: x may be large
+    const int64_t glyphShift = rect->left > 0 ? rect->left >> 6 : 0;
+    const int start = lineStart(rect->left);
     if (rect->left < 0)
         rect->left = 0;
     if (rect->top < 0)
@@ -722,17 +735,28 @@ void TextSubtitlesRenderFT::drawText(const string& text, RECT* rect)
         {
             const int y = pen.y + (m_face->size->metrics.ascender >> 6) + m_underline_position - m_line_thickness / 2;
             for (int i = 0; i < m_line_thickness; ++i)
-                drawHorLine(rect->left, /*rect->left + size.cx*/ maxX, y + i, rect);
+                drawHorLine(start, /*rect->left + size.cx*/
+                            m_nextOpts & Font::UNDERLINE ? (std::max)(maxX, lineStart(m_nextLeft)) : maxX, y + i, rect);
         }
         if (m_font.m_opts & Font::STRIKE_OUT)
         {
             const int y =
                 pen.y + static_cast<int>((m_face->size->metrics.ascender >> 6) * 2.0 / 3.0) - m_line_thickness / 2;
             for (int i = 0; i < m_line_thickness; ++i)
-                drawHorLine(rect->left, /*rect->left + size.cx*/ pen.x, y + i, rect);
+            {
+                const int end =
+                    static_cast<int>((std::min)(static_cast<int64_t>(pen.x) + glyphShift, int64_t{INT_MAX}));
+                drawHorLine(start, /*rect->left + size.cx*/
+                            m_nextOpts & Font::STRIKE_OUT ? (std::max)(end, lineStart(m_nextLeft)) : end, y + i, rect);
+            }
         }
     }
 }
+
+// ** A WIDTH PAST WHAT AN INT HOLDS IS TOO WIDE. ** As on Windows: a crafted line wider than 2^31 pixels came out of
+// the int of its width negative or small, and counted as fitting. Such a width is kept at 2^24 pixels, wider than any
+// picture; a width below that is the same.
+static int32_t widthOf(const FT_Pos width) { return width < (1 << 24) ? static_cast<int32_t>(width) : 1 << 24; }
 
 void TextSubtitlesRenderFT::getTextSize(const string& text, SIZE* mSize)
 {
@@ -785,10 +809,20 @@ void TextSubtitlesRenderFT::getTextSize(const string& text, SIZE* mSize)
                                          pen.x += m_line_thickness - 1;
                                      pen.x += lround(m_font.m_borderWidth / 2.0F);
                                      mSize->cy = m_face->size->metrics.height >> 6;
-                                     mSize->cx = pen.x + kept->second.bitmapLeft;
+                                     mSize->cx = widthOf(pen.x + kept->second.bitmapLeft);
                                      return true;
                                  });
+    // The width is where the last glyph's bitmap starts, plus its advance; its ink, with the border, can end right of
+    // that, by up to about a 16th of the font size, and a slanted glyph (italics drawn by slanting) by more. A line
+    // ending within a quarter of the font size (half in such italics) of the picture's right edge is drawn to see
+    // where its ink ends (textFits).
+    const double reach = m_font.m_size / (m_emulateItalic ? 2.0 : 4.0) + 2.0 * m_font.m_borderWidth + 2.0;
+    m_inkOverhang = mSize->cx >= (1 << 24) || !(reach > 0) ? 0 : reach < (1 << 24) ? static_cast<int>(reach) : 1 << 24;
 }
+
+// The pen given to FT_Set_Transform is read in 64ths of a pixel, so the glyphs of a piece placed at x are drawn a 64th
+// of x further right (drawText).
+int64_t TextSubtitlesRenderFT::drawnAt(const int64_t x) const { return x + (x >> 6); }
 
 int TextSubtitlesRenderFT::getLineSpacing() { return m_face->size->metrics.height >> 6; }
 

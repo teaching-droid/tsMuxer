@@ -14,8 +14,20 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#elif defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/param.h>
+#endif
 
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
+#include <utility>
 
 #include "../directory.h"
 #include "../discImage.h"
@@ -26,6 +38,170 @@ namespace
 {
 int to_fd(void* impl) { return static_cast<int>(reinterpret_cast<std::intptr_t>(impl)); }
 void* from_fd(int fd) { return reinterpret_cast<void*>(static_cast<std::intptr_t>(fd)); }
+
+// A file's own numbers: its device, its number on that device, and on Linux the time it was made where the system
+// gives it. A number the file system gives again to a new file, after the file that had it was removed, comes with
+// another time. APFS and HFS+ practically do not give a number again, and there another program can set a file's
+// time of making.
+struct FileNumber
+{
+    dev_t dev = 0;
+    uint64_t ino = 0;
+    int64_t bornSec = 0;
+    int64_t bornNsec = 0;
+    bool operator<(const FileNumber& o) const
+    {
+        if (dev != o.dev)
+            return dev < o.dev;
+        if (ino != o.ino)
+            return ino < o.ino;
+        return bornSec != o.bornSec ? bornSec < o.bornSec : bornNsec < o.bornNsec;
+    }
+    bool operator==(const FileNumber& o) const
+    {
+        return dev == o.dev && ino == o.ino && bornSec == o.bornSec && bornNsec == o.bornNsec;
+    }
+};
+
+// the files this program opened for writing (writtenFiles in file.h): their numbers, and for each name they were
+// opened by, the numbers of the files opened by it
+struct WrittenFiles
+{
+    std::mutex lock;
+    std::set<FileNumber> numbers;
+    std::map<std::string, std::set<FileNumber>> names;
+};
+
+// never destroyed: a file removed while the program ends (a temporary file of a static object) asks it too
+WrittenFiles& written()
+{
+    static auto* files = new WrittenFiles;
+    return *files;
+}
+
+std::string writtenKey(const char* name)
+{
+    std::error_code ec;
+    const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(name), ec);
+    return (ec ? std::filesystem::path(name) : full).lexically_normal().string();
+}
+
+// A local file system that keeps a file's number for the file's life (writtenFiles in file.h)
+#if defined(__linux__)
+bool numbersKept(const struct statfs& fs)
+{
+    switch (static_cast<unsigned long>(fs.f_type))
+    {
+    case 0xEF53UL:      // ext2, ext3, ext4
+    case 0x58465342UL:  // XFS
+    case 0x9123683EUL:  // Btrfs
+    case 0xF2F52010UL:  // F2FS
+    case 0x2FC12FC1UL:  // ZFS
+    case 0x01021994UL:  // tmpfs
+        return true;
+    default:
+        return false;
+    }
+}
+#elif defined(__APPLE__)
+bool numbersKept(const struct statfs& fs)
+{
+    return strcmp(fs.f_fstypename, "apfs") == 0 || strcmp(fs.f_fstypename, "hfs") == 0;
+}
+#endif
+
+bool numberKept(const int fd)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    struct statfs fs = {};
+    return fstatfs(fd, &fs) == 0 && numbersKept(fs);
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+bool numberKept(const char* name)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    struct statfs fs = {};
+    return statfs(name, &fs) == 0 && numbersKept(fs);
+#else
+    (void)name;
+    return false;
+#endif
+}
+
+#if defined(__linux__) && defined(STATX_BTIME)
+// statx is used only where both of its forms answer for /, once at the first question; else stat, for the whole run
+// (where statx is refused, as by a sandbox). So every record and every question of one run are of one kind.
+bool statxWorks()
+{
+    static const bool works = []
+    {
+        struct statx sx = {};
+        if (statx(AT_FDCWD, "/", 0, STATX_INO | STATX_BTIME, &sx) != 0)
+            return false;
+        // O_PATH needs no right to read /, which a sandbox may deny where it lets statx answer
+        const int fd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd == -1)
+            return false;
+        const bool both = statx(fd, "", AT_EMPTY_PATH, STATX_INO | STATX_BTIME, &sx) == 0;
+        ::close(fd);
+        return both;
+    }();
+    return works;
+}
+#endif
+
+// The numbers of an open file (name null) or of the file a name opens: 1 asked, 0 the name opens nothing, -1 another
+// error
+int lookUp(const int fd, const char* name, FileNumber* number)
+{
+#if defined(__linux__) && defined(STATX_BTIME)
+    struct statx sx = {};
+    if (statxWorks())
+    {
+        const int done = name ? statx(AT_FDCWD, name, 0, STATX_INO | STATX_BTIME, &sx)
+                              : statx(fd, "", AT_EMPTY_PATH, STATX_INO | STATX_BTIME, &sx);
+        if (done != 0)
+            return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        number->dev = makedev(sx.stx_dev_major, sx.stx_dev_minor);
+        number->ino = sx.stx_ino;
+        if (sx.stx_mask & STATX_BTIME)
+        {
+            number->bornSec = sx.stx_btime.tv_sec;
+            number->bornNsec = sx.stx_btime.tv_nsec;
+        }
+        return 1;
+    }
+#endif
+    struct stat st = {};
+    if ((name ? stat(name, &st) : fstat(fd, &st)) != 0)
+        return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+    number->dev = st.st_dev;
+    number->ino = static_cast<uint64_t>(st.st_ino);
+    return 1;
+}
+
+void noteWritten(const int fd, const char* name, const unsigned int oflag)
+{
+    FileNumber number;
+    if (fd == -1 || !(oflag & File::ofWrite) || lookUp(fd, nullptr, &number) != 1 || !numberKept(fd))
+        return;
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    files.numbers.insert(number);
+    files.names[writtenKey(name)].insert(number);
+}
+
+// the number of the file a name opens now: 1 asked, 0 the name opens nothing, -1 it cannot be asked (another error,
+// or a file system that does not keep numbers)
+int numberOfName(const std::string& name, FileNumber* number)
+{
+    const int found = lookUp(-1, name.c_str(), number);
+    return found == 1 && !numberKept(name.c_str()) ? -1 : found;
+}
 
 int makeUnixOpenFlags(unsigned int oflag)
 {
@@ -89,6 +265,7 @@ File::File(const char* fName, unsigned int oflag, unsigned int systemDependentFl
         ss << "Error opening file " << fName << ": " << strerror(errno) << "(" << errno << ")";
         throw std::runtime_error(ss.str());
     }
+    noteWritten(fd, fName, oflag);
     m_impl = from_fd(fd);
 }
 
@@ -125,8 +302,54 @@ bool File::open(const char* fName, unsigned int oflag, unsigned int systemDepend
         createDir(extractFileDir(fName), true);
     auto fd = ::open(fName, sysFlags | systemDependentFlags, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
     openAtEnd(fd, oflag);
+    noteWritten(fd, fName, oflag);
     m_impl = from_fd(fd);
     return fd != -1;
+}
+
+int writtenFiles::madeHere(const std::string& name)
+{
+    FileNumber number;
+    if (numberOfName(name, &number) != 1)
+        return -1;
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    if (files.numbers.count(number))
+        return 1;
+    // Another file only where the device is the one a file of this name was written on: a drive mounted again gets
+    // another device number, and its files are not told there.
+    const auto opened = files.names.find(writtenKey(name.c_str()));
+    if (opened == files.names.end())
+        return -1;
+    for (const FileNumber& n : opened->second)
+        if (n.dev == number.dev)
+            return 0;
+    return -1;
+}
+
+void writtenFiles::removed(const std::string& name, const bool gone)
+{
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    const auto opened = files.names.find(writtenKey(name.c_str()));
+    if (opened == files.names.end())
+        return;
+    FileNumber now;
+    const int there = gone ? 0 : numberOfName(name, &now);
+    if (there < 0)
+        return;  // the removal failed and the name cannot be asked: the file may still be there, nothing goes
+    for (const FileNumber& n : opened->second)
+    {
+        if (there == 1 && n == now)
+            continue;            // the removal failed: the file is still this program's
+        bool elsewhere = false;  // the file is still there by another name it was written by (a link was removed)
+        for (const auto& [other, numbers] : files.names)
+            if (other != opened->first && numbers.count(n))
+                if (FileNumber o; const int found = numberOfName(other, &o))
+                    elsewhere = elsewhere || found < 0 || o == n;  // a name that cannot be asked keeps it
+        if (!elsewhere)
+            files.numbers.erase(n);
+    }
 }
 
 bool File::close()
@@ -186,7 +409,7 @@ int File::write(const void* buffer, uint32_t count)
                << (written < 0 ? strerror(errno) : "nothing could be written (is the drive full?)");
             if (written < 0)
                 ss << " (" << errno << ")";
-            throw std::runtime_error(ss.str());
+            throw FileWriteError(ss.str());
         }
         data += written;
         left -= static_cast<uint32_t>(written);

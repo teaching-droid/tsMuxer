@@ -43,6 +43,14 @@ class VVCStreamReader final : public MPEGStreamReader
     [[nodiscard]] bool isSlice(VvcUnit::NalType nalType) const;
     [[nodiscard]] bool isSuffix(VvcUnit::NalType nalType) const;
     void incTimings();
+    // A picture before the first parameter sets is left out, as in the HEVC reader (HEVCStreamReader::
+    // passPictureLeftOut): its time and its place in the count pass, and none of its units is written (skipNal).
+    // m_auLeftOut: the access unit read last is such a one. m_setsRead: the parameter sets the stream has given whole
+    // so far as the mux reads it, SPS 2, PPS 4 (a VPS is not needed by every stream), not those checkStream read ahead.
+    void passPictureLeftOut();
+    bool m_auLeftOut = false;
+    unsigned m_setsRead = 0;
+    int m_picturesLeftOutBeforeSets = 0;
     int toFullPicOrder(const VvcSliceHeader* slice, int pic_bits);
     int placesOfLeadingPictures(uint8_t* nal, uint8_t* end) const;
     // The depth incTimings will find in the period that begins at this picture (an IDR picture, or the IRAP picture
@@ -72,6 +80,10 @@ class VVCStreamReader final : public MPEGStreamReader
     // The place a period that begins at the picture being read begins at (toFullPicOrder)
     [[nodiscard]] int periodStart() const;
     int m_frameDepth;
+    // the picture being read: where its first slice begins in the data given, and whether it is an IRAP picture (for
+    // lossMove, at incTimings)
+    int64_t m_pictureByte = -1;
+    bool m_pictureIrap = false;
 
     int m_picOrderMsb;
     int m_prevPicOrder;

@@ -24,6 +24,7 @@
 #include "srtStreamReader.h"
 #include "trueHDAC3MergeReader.h"
 #include "tsPacket.h"
+#include "vc1StreamReader.h"
 #include "vodCoreException.h"
 
 #ifdef _WIN32
@@ -358,7 +359,12 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
         {
             m_discVideoPending = video;
             m_discVideoPendingIndex = streamIndex;
+            m_discMainVideo = video;
         }
+    // and of each picture in picture video, at its first packet as well
+    if (isVideo && isSecondary && m_bluRayMode)
+        if (const auto video = dynamic_cast<MPEGStreamReader*>(codecReader))
+            m_pipVideoPending.emplace_back(streamIndex, video);
 
     const int rank = isPrimaryVideo ? 3 : (isVideo ? 2 : (codecName[0] == 'A' ? 1 : 0));
     if (rank > m_mainStreamRank)
@@ -1500,7 +1506,7 @@ int TSMuxer::calcM2tsFrameCnt() const
 // was short by the two to four packets those add, every interval.
 //
 // extraFrames is what the caller is about to add and has not added yet.
-// ** THE CLOCK OF A CONSTANT RATE (K18). ** With --bitrate the clock may not run ahead of the bits written since the
+// ** THE CLOCK OF A CONSTANT RATE. ** With --bitrate the clock may not run ahead of the bits written since the
 // last PCR at that rate. The term was (m_lastPCR + m_pcrBits) * 90000 / rate, which adds bits to 90 kHz ticks: it moved
 // the clock only near the start of the clock, so data above the rate went out faster and the output was not at a
 // constant rate. --maxbitrate alone also sets m_cbrBitrate; its term is kept as it was, as pcrForMaxRate holds that
@@ -1715,6 +1721,15 @@ void TSMuxer::buildPesHeader(const uint8_t pesStreamID, AVPacket& avPacket, int 
 {
     const int64_t curDts = internalClockToPts(avPacket.dts) + m_timeOffset;
     const int64_t curPts = internalClockToPts(avPacket.pts) + m_timeOffset;
+    // a time below 0 is written as its low 33 bits, 26.5 hours late: said once, where it was never meant to happen
+    if ((curDts < 0 || curPts < 0) && !m_negativeTimeSaid)
+    {
+        m_negativeTimeSaid = true;
+        LTRACE(LT_ERROR, 2,
+               "Error: a time below 0 (" << (std::min)(curDts, curPts) / 90 << " ms) is written for PID 0x" << std::hex
+                                         << pid << std::dec
+                                         << "; it wraps to 26.5 hours. A higher --start-time avoids it.");
+    }
     // no zero-init: serialize/writePESExtension/writeAdditionData write every byte that
     // is later copied (bufLen), and this runs once per PES (1200/s for TrueHD)
     uint8_t tmpBuffer[2048];
@@ -2461,19 +2476,40 @@ void TSMuxer::finishFileBlock(const int64_t newPts, const int64_t newPCR, const 
 
 bool TSMuxer::blockFull() const { return m_processedBlockSize >= m_interliaveBlockSize; }
 
+// ** ONE LINE IN THE WORDS OF THE OTHER DISC FORMAT WARNINGS. ** A UHD disc carries its main video at 1080 or 2160
+// lines, progressive. The two lines said "video height < 1080 is not standard for V3 Blu-ray" and "interlaced video is
+// not standard for V3 Blu-ray", which named neither the picture nor what the disc carries. One line now says both.
 void TSMuxer::warnV3Video(MPEGStreamReader* video)
 {
     const unsigned height = video->getStreamHeight();
-    if (height > 0 && height < 1080)  // 0: never read, said nothing about
-        LTRACE(LT_WARN, 2, "Warning: video height < 1080 is not standard for V3 Blu-ray.");
-    if (video->getInterlaced())
-        LTRACE(LT_WARN, 2, "Warning: interlaced video is not standard for V3 Blu-ray.");
+    const bool lowHeight = height > 0 && height < 1080;  // 0: never read, said nothing about
+    const bool interlaced = video->getInterlaced();
+    if (!lowHeight && !interlaced)
+        return;
+    std::ostringstream picture;
+    if (height > 0)
+        picture << video->getStreamWidth() << "x" << height << (interlaced ? " interlaced" : "");
+    else
+        picture << "interlaced";
+    LTRACE(LT_WARN, 2,
+           "Warning: the main video is " << picture.str()
+                                         << ", which is not a format of the disc: a UHD disc carries 1920x1080 or "
+                                            "3840x2160, progressive. The disc is written as asked, and a disc player "
+                                            "may not play it.");
 }
 
 // A disc carries its main video in a few sizes and rates only. 640x360, 720p at 25, 576p at 50, H.264 at 2160 lines,
 // and HEVC at 120 or 240 pictures a second or at 7680x4320 went onto a disc without a word, with a frame rate code of 0
 // or a size code the picture does not have. The disc is written as asked; the warning says that a player may not play
 // it. Heights below 1080 and interlaced video on a UHD disc have their warnings in warnV3Video.
+// ** THE SCAN, AN AVCHD DISC, 3D AND THE CODING. ** The test was of the size and the rate only, with the list of a
+// Blu-ray disc for every disc. 1080 lines progressive at 25, 29.97, 50 or 59.94, 720 lines interlaced, 480 lines
+// progressive, H.264 other than the profiles and levels a disc carries, 10 bit or 4:2:2 video, MPEG-2 or VC-1 on a UHD
+// disc and 8 bit HEVC on a UHD disc went onto a disc without a word, the 576 and 480 lines rules said "interlaced"
+// without testing it, an AVCHD disc was told the rates of a Blu-ray disc and called one, and the list of the rates of a
+// UHD disc left out 60, which it takes. Now the scan is tested (a stream that says it may hold fields or interlaced
+// frames counts as interlaced, as a player shows it), an AVCHD disc and a 3D disc have their own lists, and a second
+// line says when the coding is not one the disc carries. Each line comes once for the track, at its first packet.
 void TSMuxer::warnDiscVideo(MPEGStreamReader* video)
 {
     const unsigned width = video->getStreamWidth();
@@ -2481,38 +2517,214 @@ void TSMuxer::warnDiscVideo(MPEGStreamReader* video)
     const double fps = video->getFPS();
     if (width == 0 || height == 0 || fps <= 0)
         return;
+    const bool uhd = isV3() && !m_avchdMode;
+    const char* disc = m_avchdMode ? "an AVCHD disc" : (uhd ? "a UHD disc" : "a Blu-ray disc");
+    // The second view of 3D has the size and the rate of the first, which the main muxer tests: only its coding
+    if (m_subMode)
+    {
+        warnDiscVideoCoding(video, disc, uhd);
+        return;
+    }
     const auto rateIn = [fps](std::initializer_list<double> rates)
     { return std::any_of(rates.begin(), rates.end(), [fps](const double r) { return std::fabs(fps - r) < 0.01; }); };
     const bool hevc = dynamic_cast<HEVCStreamReader*>(video) != nullptr;
+    const bool h264 = dynamic_cast<H264StreamReader*>(video) != nullptr;
+    const bool interlaced = video->getInterlaced();
+    const bool is1080 = (width == 1920 || width == 1440) && height == 1080;
+    const bool discSize =
+        is1080 || (width == 1280 && height == 720) || (width == 720 && (height == 576 || height == 480));
+    // 1080 lines: progressive at 23.976 or 24, interlaced at 25 or 29.97 (a rate of frames, two fields each)
+    const bool rate1080 = rateIn({23.976, 24}) || (interlaced && rateIn({25, 29.97}));
     std::string why;
-    if (hevc && isV3())
+    if (m_avchdMode)
+    {
+        if (!discSize)
+            why = "the picture sizes of an AVCHD disc are 1920x1080, 1440x1080, 1280x720, 720x576 and 720x480";
+        else if (is1080 && !(rate1080 || (!interlaced && rateIn({50, 59.94}))))
+            why =
+                "1080 lines on an AVCHD disc are progressive at 23.976, 24, 50 or 59.94 pictures a second, or "
+                "interlaced at 25 or 29.97";
+        else if (height == 720 && (interlaced || !rateIn({23.976, 24, 50, 59.94})))
+            why = "720 lines on an AVCHD disc are progressive at 23.976, 24, 50 or 59.94 pictures a second";
+        else if (height == 576 && !(interlaced && rateIn({25})))
+            why = "576 lines on an AVCHD disc are interlaced at 25 pictures a second";
+        else if (height == 480 && !(rateIn({23.976}) || (interlaced && rateIn({29.97}))))
+            why = "480 lines on an AVCHD disc are interlaced at 29.97 pictures a second, or 23.976 with pulldown";
+    }
+    else if (m_masterMode)
+    {
+        // 3D video of 1280x720 progressive at 50 or 59.94 pictures a second is named in an information line, not a
+        // warning: it is not the usual format of a 3D disc
+        if (width == 1280 && height == 720 && !interlaced && rateIn({50, 59.94}))
+            LTRACE(LT_INFO, 2,
+                   "3D video is 1280x720 at " << (rateIn({50}) ? "50" : "59.94")
+                                              << " pictures a second: a 3D disc usually carries 1920x1080 progressive "
+                                                 "at 23.976 or 24.");
+        else if (!(width == 1920 && height == 1080 && !interlaced && rateIn({23.976, 24})))
+            why = "a 3D disc carries 1920x1080 progressive at 23.976 or 24 pictures a second";
+    }
+    else if (hevc && uhd)
     {
         if (width > 3840 || height > 2160)
             why = "a UHD disc carries at most 3840x2160";
         else if (!rateIn({23.976, 24, 25, 29.97, 50, 59.94, 60}))
-            why = "a UHD disc carries 23.976, 24, 25, 29.97, 50 or 59.94 pictures a second";
+            why = "a UHD disc carries 23.976, 24, 25, 29.97, 50, 59.94 or 60 pictures a second";
+        else if (height == 1080 && !rateIn({23.976, 24, 59.94}))
+            why = "1080 lines on a UHD disc are 23.976, 24 or 59.94 pictures a second";
     }
+    // Below 1080 lines and interlaced, warnV3Video has said it; MPEG-2 and VC-1, warnDiscVideoCoding
+    else if (uhd && (!h264 || height < 1080 || interlaced))
+    {
+    }
+    else if (uhd && !(is1080 && rateIn({23.976, 24})))
+        why = "a UHD disc carries H.264 only at 1920x1080 progressive, 23.976 or 24 pictures a second";
     else if (height > 1080)
         why =
             "a Blu-ray disc carries H.264, MPEG-2 and VC-1 video up to 1920x1080, and a UHD disc carries 2160 lines "
             "as HEVC only";
-    else if (!((width == 1920 || width == 1440) && height == 1080) && !(width == 1280 && height == 720) &&
-             !(width == 720 && (height == 576 || height == 480)))
+    else if (!discSize)
         why = "the picture sizes of a Blu-ray disc are 1920x1080, 1440x1080, 1280x720, 720x576 and 720x480";
-    else if (height == 720 && !rateIn({23.976, 24, 50, 59.94}))
-        why = "720p on a Blu-ray disc is 23.976, 24, 50 or 59.94 pictures a second";
+    else if (height == 720 && (interlaced || !rateIn({23.976, 24, 50, 59.94})))
+        why = "720 lines on a Blu-ray disc are progressive at 23.976, 24, 50 or 59.94 pictures a second";
     else if (height == 576 && !rateIn({25}))
-        why = "576 lines on a Blu-ray disc are 25 pictures a second (interlaced)";
-    else if (height == 480 && !rateIn({23.976, 29.97}))
-        why = "480 lines on a Blu-ray disc are 29.97 pictures a second (interlaced), or 23.976 with pulldown";
-    else if (height == 1080 && !rateIn({23.976, 24, 25, 29.97, 50, 59.94}))
-        why = "1080 lines on a Blu-ray disc are 23.976, 24, 25, 29.97, 50 or 59.94 pictures a second";
-    if (why.empty())
+        why = "576 lines on a Blu-ray disc are 25 pictures a second";
+    else if (height == 480 && !(rateIn({23.976}) || (interlaced && rateIn({29.97}))))
+        why = "480 lines on a Blu-ray disc are interlaced at 29.97 pictures a second, or 23.976 with pulldown";
+    else if (height == 1080 && !rate1080)
+        why =
+            "1080 lines on a Blu-ray disc are progressive at 23.976 or 24 pictures a second, or interlaced at 25 or "
+            "29.97";
+    if (!why.empty())
+        LTRACE(LT_WARN, 2,
+               "Warning: the main video is " << width << "x" << height << (interlaced ? " interlaced" : "") << " at "
+                                             << doubleToStr(fps, 3)
+                                             << " pictures a second, which is not a format of the disc: " << why
+                                             << ". The disc is written as asked, and a disc player may not play it.");
+    warnDiscVideoCoding(video, disc, uhd);
+}
+
+// ** HOW THE PICTURES ARE CODED. ** Profile, level, bit depth and chroma format of a disc's video. A value the reader
+// does not know is not tested. MPEG-2, VC-1 and HEVC on an AVCHD disc have their warning in MuxerManager, which names
+// the codec. Of a 3D stream, each view is tested with its own parameter set.
+void TSMuxer::warnDiscVideoCoding(MPEGStreamReader* video, const char* disc, const bool uhd)
+{
+    const auto* h264Reader = dynamic_cast<H264StreamReader*>(video);
+    const MPEGStreamReader::VideoCoding c = h264Reader ? h264Reader->videoCodingOf(m_subMode) : video->getVideoCoding();
+    const bool hevc = dynamic_cast<HEVCStreamReader*>(video) != nullptr;
+    const bool h264 = h264Reader != nullptr;
+    const bool mpeg2 = dynamic_cast<MPEG2StreamReader*>(video) != nullptr;
+    const bool vc1 = dynamic_cast<VC1StreamReader*>(video) != nullptr;
+    const auto chromaName = [](const int f) {
+        return f == 0 ? "4:0:0" : f == 1 ? "4:2:0" : f == 2 ? "4:2:2" : "4:4:4";
+    };
+    const auto levelName = [](const int level) { return int32ToStr(level / 10) + "." + int32ToStr(level % 10); };
+    std::ostringstream found;
+    std::string carries;
+    if (m_subMode)
+    {
+        const int maxLevel = m_avchdMode ? 42 : 41;
+        if (h264 && c.level > maxLevel)
+        {
+            found << "H.264 at level " << levelName(c.level);
+            carries = std::string(m_avchdMode ? "a 3D AVCHD disc" : "a 3D disc") + " carries both views up to level " +
+                      levelName(maxLevel);
+        }
+    }
+    else if (uhd && (mpeg2 || vc1))
+    {
+        found << (mpeg2 ? "MPEG-2" : "VC-1");
+        carries = "a UHD disc carries its main video as HEVC, or as H.264 at 1080 lines";
+    }
+    else if (hevc && c.bitDepth != 0 && !m_avchdMode)
+    {
+        if (c.chroma != 1 || c.bitDepth > 10 || c.profile > 2)
+        {
+            found << "HEVC " << (c.profile == 4 ? std::string("Range extensions") : "profile " + int32ToStr(c.profile))
+                  << ", " << c.bitDepth << " bit " << chromaName(c.chroma);
+            carries = std::string(disc) + " carries HEVC Main 10, 10 bit 4:2:0";
+        }
+        else if (c.level > 51)
+        {
+            found << "HEVC at level " << levelName(c.level);
+            carries = std::string(disc) + " carries HEVC up to level 5.1";
+        }
+        else if (uhd && c.bitDepth == 8)
+        {
+            // Not a format of the disc, but the Main 10 decoder of a player decodes Main as well
+            LTRACE(LT_WARN, 2,
+                   "Warning: the main video is 8 bit HEVC, and a UHD disc carries HEVC Main 10, 10 bit. A player that "
+                   "decodes Main 10 decodes Main as well; the disc is written as asked.");
+            return;
+        }
+    }
+    else if (h264 && c.bitDepth != 0)
+    {
+        const int maxLevel = m_avchdMode ? 42 : 41;
+        if (c.bitDepth != 8 || c.chroma != 1 ||
+            !(c.profile == 100 || c.profile == 77 || (c.profile == 66 && c.constrained)))
+        {
+            const char* name = c.profile == 66    ? "Baseline"
+                               : c.profile == 88  ? "Extended"
+                               : c.profile == 100 ? "High"
+                               : c.profile == 110 ? "High 10"
+                               : c.profile == 122 ? "High 4:2:2"
+                               : c.profile == 244 ? "High 4:4:4 Predictive"
+                               : c.profile == 44  ? "CAVLC 4:4:4 Intra"
+                                                  : nullptr;
+            found << "H.264 " << (name ? std::string(name) : "profile " + int32ToStr(c.profile)) << ", " << c.bitDepth
+                  << " bit " << chromaName(c.chroma);
+            carries = std::string(disc) + " carries H.264 High or Main profile, 8 bit 4:2:0";
+        }
+        else if (c.level > maxLevel)
+        {
+            found << "H.264 at level " << levelName(c.level);
+            carries = std::string(disc) + " carries H.264 up to level " + levelName(maxLevel);
+        }
+    }
+    else if (mpeg2 && c.level != 0 && !m_avchdMode &&
+             (c.chroma != 1 || c.profile != 4 || (c.level != 4 && c.level != 6 && c.level != 8)))
+    {
+        found << "MPEG-2 " << chromaName(c.chroma)
+              << (c.profile != 4 ? " in a profile other than Main" : " at a level other than Main, High 1440 or High");
+        carries = std::string(disc) + " carries MPEG-2 Main profile at Main, High 1440 or High level, 4:2:0";
+    }
+    else if (vc1 && c.level > 3 && !m_avchdMode)
+    {
+        found << "VC-1 at level " << c.level;
+        carries = std::string(disc) + " carries VC-1 Advanced profile up to level 3";
+    }
+    if (!carries.empty())
+        LTRACE(LT_WARN, 2,
+               "Warning: " << (m_subMode ? "the second view of the 3D video" : "the main video") << " is "
+                           << found.str() << ", which is not a format of the disc: " << carries
+                           << ". The disc is written as asked, and a disc player may not play it.");
+}
+
+// ** A PICTURE-IN-PICTURE VIDEO. ** It was not tested at all: one larger than 720x480, interlaced, or at a rate other
+// than the main video's went onto a Blu-ray disc without a word. One line now, at its first packet; the disc is
+// written as asked. A 25 Hz disc also takes a 720x576 progressive one at 25 pictures a second.
+void TSMuxer::warnPipVideo(MPEGStreamReader* video)
+{
+    if (m_avchdMode || isV3())
+        return;
+    const unsigned width = video->getStreamWidth();
+    const unsigned height = video->getStreamHeight();
+    const double fps = video->getFPS();
+    if (width == 0 || height == 0 || fps <= 0)
+        return;
+    const double mainFps = m_discMainVideo ? m_discMainVideo->getFPS() : 0.0;
+    const bool interlaced = video->getInterlaced();
+    const bool otherRate = mainFps > 0 && std::fabs(fps - mainFps) >= 0.01;
+    const bool pal = mainFps > 0 && std::fabs(mainFps - 25.0) < 0.01;
+    if (!interlaced && !otherRate && width <= 720 && (height <= 480 || (pal && height <= 576)))
         return;
     LTRACE(LT_WARN, 2,
-           "Warning: the main video is " << width << "x" << height << " at " << doubleToStr(fps, 3)
-                                         << " pictures a second, which is not a format of the disc: " << why
-                                         << ". The disc is written as asked, and a disc player may not play it.");
+           "Warning: the picture-in-picture video is "
+               << width << "x" << height << (interlaced ? " interlaced" : "") << " at " << doubleToStr(fps, 3)
+               << " pictures a second, which is not a format of the disc: a Blu-ray disc carries picture-in-picture "
+                  "video up to 720x480, or 720x576 on a 25 Hz disc, progressive, at the rate of the main video"
+               << (mainFps > 0 ? " (" + doubleToStr(mainFps, 3) + ")" : std::string())
+               << ". The disc is written as asked, and a disc player may not play it.");
 }
 
 bool TSMuxer::muxPacket(AVPacket& avPacket)
@@ -2532,6 +2744,14 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
         warnDiscVideo(m_discVideoPending);
         m_discVideoPending = nullptr;
     }
+    if (!m_pipVideoPending.empty())
+        for (auto pip = m_pipVideoPending.begin(); pip != m_pipVideoPending.end(); ++pip)
+            if (pip->first == avPacket.stream_index)
+            {
+                warnPipVideo(pip->second);
+                m_pipVideoPending.erase(pip);
+                break;
+            }
 
 #ifdef _DEBUG
     // assert (avPacket.dts >= m_lastProcessedDts);
@@ -2573,9 +2793,46 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
             // the first decoding times came before the clock, and those pictures were late. Every PCR moves back by
             // that shift; the presentation and decoding times stay as they were.
             const int64_t firstDtsShift = internalClockToPts(avPacket.dts);
+            // ** NO DECODING TIME BELOW 0. ** With a start time below the lead of the B pictures (a plain .ts, whose
+            // start can be as low as 0), the first decoding times came before 0 and were written wrapped, 26.5 hours
+            // late. The start is raised by that lead, as for a timeshift that starts a track before the mux
+            // (MuxerManager), in steps of the 45 kHz clock --start-time takes.
+            if (m_timeOffset + firstDtsShift < 0 && m_firstPts.size() == 1 && !m_subMode && !m_masterMode)
+            {
+                const int64_t raised = (-firstDtsShift + 1) / 2 * 2;
+                LTRACE(LT_WARN, 2,
+                       "Warning: the first picture is decoded "
+                           << -firstDtsShift / 90 << " ms before it is shown, so at a start time of "
+                           << m_timeOffset / 2
+                           << " its decoding time is below 0, which cannot be "
+                              "written. Raising the start time to "
+                           << raised / 2 << " (45 kHz clock, as --start-time takes).");
+                m_timeOffset = raised;
+            }
             m_fixed_pcr_offset = m_timeOffset - m_vbvLen + firstDtsShift;
             if (m_fixed_pcr_offset < 0)
+            {
+                // The clock cannot start before 0, so the decoder gets only the time up to the first decoding time to
+                // fill its buffer, not --vbv-len; below one frame and 0.1 s the first frames reach it late
+                const int64_t delay = m_timeOffset + firstDtsShift;
+                const double fps = streamInfo.m_mpegReader ? streamInfo.m_mpegReader->getFPS() : 0.0;
+                const int64_t floor = 9000 + (fps > 0.0 ? static_cast<int64_t>(90000.0 / fps) : 3600);
+                if (m_firstPts.size() == 1 && !m_subMode)
+                {
+                    if (delay < floor)
+                        LTRACE(LT_WARN, 2,
+                               "Warning: the start-up delay is " << delay / 90 << " ms, not the " << m_vbvLen / 90
+                                                                 << " ms of --vbv-len, as the clock cannot start "
+                                                                    "before 0: the first frames reach the decoder "
+                                                                    "after their decoding time. A higher --start-time "
+                                                                    "gives the full delay.");
+                    else
+                        LTRACE(LT_INFO, 2,
+                               "The start-up delay is " << delay / 90 << " ms, not the " << m_vbvLen / 90
+                                                        << " ms of --vbv-len: the clock cannot start before 0.");
+                }
                 m_fixed_pcr_offset = 0;
+            }
             m_prevM2TSPCR = (m_fixed_pcr_offset - 100) *
                             300;  // add a little extra delta (100) to prevent 0 bitrate for first several packets
         }
@@ -2627,15 +2884,60 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     // where two came more than 0.1 s apart, so did two PCRs: every step was 125 ms for video at 8 fps, and a stream
     // of subtitles alone went 12 s without one. Packets that carry only a PCR now fill such a gap, each at most 0.09 s
     // after the one before.
+    // ** A GAP IS FILLED UP TO A WEEK IN AN OUTPUT. ** A Matroska block or a subtitle cue could come any time after the
+    // one before, and the gap up to it was filled whatever its length: 100,000 hours were 4 billion such packets, about
+    // 20 MB for every hour. The gaps of an output are now filled up to a week of time in all (m_pcrFillLeft), the
+    // length at which a time is taken as damage in the stream report too (StreamReport::bytes); a gap longer than what
+    // is left is not filled, as no gap was before such packets came in, and it is said once.
+    // ** A GAP THAT IS NOT FILLED IS JUMPED CLEANLY. ** The packet before such a gap was spread over the whole gap and
+    // arrived up to the gap after its time, as the bytes between two clock values arrive at one rate; with --bitrate
+    // the null packets of the rate were counted for the whole gap at once, a count too large for its number, and what
+    // was written then was not the padding of the gap. One step of the clock is written first now, which takes the
+    // packet before, and the jump itself gets no null packets. The warning said "0.0 hours" when the week had been used
+    // up by many short gaps; it says so now.
     if (newPES && m_lastPCR != -1 && !m_inplacePending &&
         (m_interliaveBlockSize == 0 || avPacket.stream_index == m_mainStreamIndex))
     {
         constexpr int64_t PCR_FILL_STEP = PCR_MAX_INTERVAL - PCR_MAX_INTERVAL / 10;
-        while (newPCR - m_lastPCR > PCR_MAX_INTERVAL)
+        const int64_t gap = newPCR - m_lastPCR;
+        if (gap > PCR_MAX_INTERVAL && gap > m_pcrFillLeft)
         {
+            const bool padded = m_cbrBitrate != -1 && m_minBitrate != -1;
+            const bool alone = gap > INT64_C(7) * 24 * 3600 * 90000;  // more than the week by itself
+            const std::string unpadded = padded ? std::string(" No null packets are written across ") +
+                                                      (alone ? "it" : "them") + " for the rate given either."
+                                                : std::string();
+            if (!m_pcrFillSaid && alone)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the time jumps " << doubleToStr(static_cast<double>(gap) / (3600.0 * 90000), 1)
+                                                  << " hours ahead between two packets, more than tsMuxeR fills with "
+                                                     "packets that carry only the clock (a week in one output). The "
+                                                     "clock is not filled there."
+                                                  << unpadded);
+            else if (!m_pcrFillSaid)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the gaps between the packets of this output have used up the week that tsMuxeR fills "
+                       "with packets that carry only the clock. The clock is not filled in the gaps after that."
+                           << unpadded);
+            m_pcrFillSaid = true;
             const int64_t step = m_lastPCR + PCR_FILL_STEP;
             writePATPMT(step);
             writePCR(step);
+            const int minBitrate = m_minBitrate;
+            m_minBitrate = -1;  // no padding across the jump (writeFloorPadding)
+            writePATPMT(newPCR);
+            writePCR(newPCR);
+            m_minBitrate = minBitrate;
+        }
+        else if (gap > PCR_MAX_INTERVAL)
+        {
+            m_pcrFillLeft -= gap;
+            while (newPCR - m_lastPCR > PCR_MAX_INTERVAL)
+            {
+                const int64_t step = m_lastPCR + PCR_FILL_STEP;
+                writePATPMT(step);
+                writePCR(step);
+            }
         }
     }
 
@@ -2890,7 +3192,7 @@ int TSMuxer::writeTSFrames(const int pid, const uint8_t* buffer, const int64_t l
                 {
                     // With --bitrate the bits of the interval stay counted: the padding that writePCR writes is the
                     // rate over the interval less those bits, and with the count dropped it padded the whole
-                    // interval, doubling a stream held to the rate (K18). writePCR counts them itself.
+                    // interval, doubling a stream held to the rate. writePCR counts them itself.
                     if (!m_cbrGiven)
                     {
                         m_cbrWinBits += m_pcrBits - m_cbrCarryBits;  // counted before the count is dropped
@@ -3418,6 +3720,7 @@ void TSMuxer::parseMuxOpt(const std::string& opts)
         else if (paramPair[0] == "--blu-ray" || paramPair[0] == "--blu-ray-v3" || paramPair[0] == "--avchd")
         {
             m_bluRayMode = true;
+            m_avchdMode = paramPair[0] == "--avchd";
             m_computeMuxStats = true;
             // A disc carries AC-3, E-AC-3, DTS and DTS-HD as stream id 0xfd with its extension, as --help says and as
             // the window always sets it for a disc. Only --new-audio-pes did it, so a disc from a meta file without it
@@ -3479,7 +3782,7 @@ void TSMuxer::parseMuxOpt(const std::string& opts)
         }
     }
     m_cbrGiven = rateGiven;
-    // ** --bitrate IS A CEILING TOO (K18). ** A constant rate was kept only from below, by padding: data above it went
+    // ** --bitrate IS A CEILING TOO. ** A constant rate was kept only from below, by padding: data above it went
     // out as fast as the streams asked, so --cbr --bitrate=40000 over a 90 Mbit/s video muxed at 94 Mbit/s, the
     // rate of --vbr, and only a warning said so. The clock now may not run ahead of the bits at that rate (cbrClock),
     // and pictures the rate cannot carry in time are counted and said, as for --maxbitrate (ceilingRate).

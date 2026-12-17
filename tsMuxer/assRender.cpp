@@ -77,14 +77,17 @@ Lib& lib()
 #ifdef _WIN32
     // From the folder of tsMuxeR.exe by its full path first, so that no ass-9.dll of the current folder is taken; the
     // libraries it needs are then found beside it as well. Then by name, from the system.
+    // The full path was asked for and given in the code page of the system, in 260 characters: in a folder with
+    // letters outside the code page it named no file, and only the load by name found the library. It is the path
+    // as Windows holds it now.
     HMODULE h = nullptr;
-    char exe[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    if (n > 0 && n < MAX_PATH)
+    std::vector<wchar_t> exe(32768);
+    const DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (n > 0 && n < exe.size())
     {
-        std::string dir(exe, n);
-        dir.resize(dir.find_last_of("\\/") + 1);
-        h = LoadLibraryA((dir + "ass-9.dll").c_str());
+        std::wstring dir(exe.data(), n);
+        dir.resize(dir.find_last_of(L"\\/") + 1);
+        h = LoadLibraryW((dir + L"ass-9.dll").c_str());
     }
     for (const char* name : {"ass-9.dll", "libass-9.dll", "libass.dll", "ass.dll"})
         if (h == nullptr)

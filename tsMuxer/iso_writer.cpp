@@ -815,8 +815,12 @@ int ISOFile::write(const void* data, const uint32_t len)
 
 bool ISOFile::open(const char* name, unsigned int oflag, unsigned int systemDependentFlags)
 {
+    // ** A STREAM FILE NAMED IN CAPITALS IS A STREAM FILE TOO. ** A disc folder copied with names such as
+    // BDMV/STREAM/00000.M2TS gave --bdmv-to-iso an image in which those files were ordinary files, not real-time ones,
+    // and did not begin on a 64 KB boundary, while the room for that boundary was kept for them (main.cpp counts the
+    // stream files without regard to case). The extension is now compared without regard to case.
     FileTypes fileType = FileTypes::File;
-    if (strEndWith(name, ".m2ts") || strEndWith(name, ".ssif"))
+    if (const std::string upper = strToUpperCase(name); strEndWith(upper, ".M2TS") || strEndWith(upper, ".SSIF"))
         fileType = FileTypes::RealtimeFile;
     const std::string isoName = toIsoSeparator(name);
     m_entry = m_owner->getEntryByName(isoName, fileType);

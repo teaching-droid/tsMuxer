@@ -562,7 +562,12 @@ std::string windowsPath(const std::string& path)
         return p;
     }
     constexpr DWORD LONGEST_PLAIN = 247;
-    if (path.empty() || path.compare(0, 4, R"(\\.\)") == 0 || path.compare(0, 4, "//./") == 0)
+    // ** THE DEVICE PREFIX IN MIXED SLASHES IS THE DEVICE PREFIX TOO. ** A path of the device space was known by its
+    // prefix written in one kind of slash only. Written with both kinds (\\./ or //.\), a path of 248 characters or
+    // more was taken for a network path and given that prefix, and its file could not be opened, where the same path
+    // in one kind of slash was opened. It is left as it is, as those are.
+    const auto slash = [](const char c) { return c == '\\' || c == '/'; };
+    if (path.empty() || (path.size() >= 4 && slash(path[0]) && slash(path[1]) && path[2] == '.' && slash(path[3])))
         return path;
     const std::vector<wchar_t> wide = toWide(path);
     const DWORD needed = GetFullPathNameW(wide.data(), 0, nullptr, nullptr);
@@ -573,7 +578,12 @@ std::string windowsPath(const std::string& path)
     if (len == 0 || len >= needed)
         return path;
     std::wstring prefixed;
-    if (len > 2 && full[0] == L'\\' && full[1] == L'\\')
+    // ** A LONG PATH WRITTEN //?/C:/... HAS THE PREFIX ALREADY. ** Windows gives the full path of one back with the
+    // prefix in backslashes, and it was taken for a network path and given \\?\UNC\ in front as well: the file "does
+    // not exist". It is used as Windows gave it.
+    if (len > 3 && full[0] == L'\\' && full[1] == L'\\' && full[2] == L'?' && full[3] == L'\\')
+        prefixed.assign(full.data(), len);
+    else if (len > 2 && full[0] == L'\\' && full[1] == L'\\')
         prefixed = L"\\\\?\\UNC\\" + std::wstring(full.data() + 2, len - 2);
     else
         prefixed = L"\\\\?\\" + std::wstring(full.data(), len);
@@ -606,4 +616,38 @@ std::string toUtf8(const wchar_t* wideStr)
     WideCharToMultiByte(CP_UTF8, 0, wideStr, -1, s.data(), needed, nullptr, nullptr);
     return s;
 }
+
+std::string systemErrorText(const std::error_code& ec)
+{
+    if (ec.category() != std::system_category())
+        return ec.message();
+    // English first, as the library asks; else the system's language
+    const DWORD languages[] = {MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT)};
+    for (const DWORD language : languages)
+    {
+        wchar_t text[1024] = {};
+        DWORD len = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                                   static_cast<DWORD>(ec.value()), language, text, 1023, nullptr);
+        while (len > 0 && (text[len - 1] == L'\n' || text[len - 1] == L'\r' || text[len - 1] == L' ')) text[--len] = 0;
+        if (len > 0)
+            return toUtf8(text);
+    }
+    return "Windows error " + std::to_string(ec.value());
+}
+#else
+std::string systemErrorText(const std::error_code& ec) { return ec.message(); }
 #endif
+
+// ** A DISC FOLDER ON A LONG PATH IS A FOLDER. ** std::filesystem was asked about a folder by the path as it was
+// written, and on Windows a long path without the prefix is not found that way: a Blu-ray or DVD folder on such a path
+// was "Can't open file", though every file in it could be read. It is asked by the path the files are opened by
+// (windowsPath); on other systems by the path as it is.
+std::u8string filesystemName(const std::string& utf8Path)
+{
+#ifdef _WIN32
+    const std::string p = windowsPath(utf8Path);
+#else
+    const std::string& p = utf8Path;
+#endif
+    return {p.begin(), p.end()};
+}

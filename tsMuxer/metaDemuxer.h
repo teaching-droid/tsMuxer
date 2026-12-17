@@ -57,6 +57,7 @@ struct StreamInfo
     AbstractReader* m_mergeAc3DataReader;
 
     int m_lastAVRez;
+    bool m_waited = false;  // the last read of the track answered DATA_DELAYED (StreamReader::afterWait)
     int64_t m_readCnt;
     bool m_notificated;
     int m_readerID;
@@ -338,10 +339,12 @@ class METADemuxer final : public AbstractDemuxer
     [[nodiscard]] std::map<int, std::pair<uint64_t, std::vector<std::vector<uint8_t>>>> getBlockAdditionInfoByStream();
     bool takeBlockAdditions(int streamIndex, int64_t pts, std::vector<uint8_t>& out) override;
     // How long the sources say they run, without reading them: a playlist by its play items, a container by the
-    // length it states. A join counts its first file only and an elementary stream states nothing, so this can fall
-    // short or be 0. It is used to reckon how many parts a --split-duration makes, and in the checks of the clock's
-    // range and of the chapter count. With sumJoins, for the size of a constant bitrate disc, which may not fall short
-    // for a join, a join of files counts as the sum of their lengths, each file opened again for it.
+    // length it states. An elementary stream states nothing, so this can be 0. Without sumJoins a join of files counts
+    // its first file only and can fall short: so the parts of a --split-duration are reckoned, and the check of the
+    // clock's range where nothing moves the times up. With sumJoins it counts as the sum of the lengths of its files,
+    // each file opened again for it: for the sizes of a constant bitrate disc and of a cut, which may not fall short
+    // for a join, for the chapter count, and for the checks of the clock's range where a negative timeshift raises the
+    // start, or a timeshift or --start-time moves the times up.
     [[nodiscard]] int64_t statedDurationNano(bool sumJoins = false);
     int64_t getDemuxedSize() override;
     int addStream(const std::string& codec, const std::string& codecStreamName,

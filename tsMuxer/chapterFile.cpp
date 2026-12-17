@@ -278,7 +278,8 @@ std::vector<AVChapter> parseOgm(const std::string& text, const std::string& file
     {
         if (time.empty())
             continue;
-        const double seconds = chapterTimeToSeconds(time, fileName + ", line " + std::to_string(timeLine[number]));
+        const double seconds =
+            chapterTimeToSeconds(time, fileName + ", line " + std::to_string(timeLine[number]), ERR_SOURCE);
         const int64_t start = static_cast<int64_t>(seconds * 1e9 + 0.5);
         const auto name = names.find(number);
         chapters.emplace_back(start, name != names.end() ? name->second : std::string(), std::string());
@@ -355,7 +356,7 @@ std::vector<AVChapter> parseXml(const std::string& text, const std::string& file
             if (tagText(display, "ChapterLanguage", 0, display.size(), value))
                 language = chapterLanguage(trimmed(value), fileName);
         }
-        const int64_t start = static_cast<int64_t>(chapterTimeToSeconds(timeStr, fileName) * 1e9 + 0.5);
+        const int64_t start = static_cast<int64_t>(chapterTimeToSeconds(timeStr, fileName, ERR_SOURCE) * 1e9 + 0.5);
         chapters.emplace_back(start, name, language);
     }
     if (chapters.empty() && hiddenLeftOut > 0)
@@ -369,7 +370,7 @@ std::vector<AVChapter> parseXml(const std::string& text, const std::string& file
 }
 }  // namespace
 
-double chapterTimeToSeconds(const std::string& text, const std::string& where)
+double chapterTimeToSeconds(const std::string& text, const std::string& where, const int errCode)
 {
     // The reader below skips whatever it does not understand, so "abc" became a chapter at 0:00 and
     // "-00:00:05" one at 0:05, while a negative, endless or very large time vanished from the output
@@ -404,7 +405,7 @@ double chapterTimeToSeconds(const std::string& text, const std::string& where)
     }
     const double seconds = ok ? timeToFloat(t) : 0.0;
     if (!ok || !std::isfinite(seconds) || seconds < 0.0 || seconds > 100000.0 * 3600.0)
-        THROW(ERR_SOURCE, where << ": \"" << t << "\" is not a time from 0 to 100000 hours, written as HH:MM:SS.mmm")
+        THROW(errCode, where << ": \"" << t << "\" is not a time from 0 to 100000 hours, written as HH:MM:SS.mmm")
     return seconds;
 }
 

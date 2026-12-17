@@ -127,6 +127,9 @@ struct CheckStreamRez
     // What a track no reader accepts is, where its container says it (srcnotsupported): the subpictures of a DVD, the
     // JPEG pictures of an MP4 file. Such a track was listed "Can't detect stream type", as if it were damaged.
     std::string notSupported;
+    // Why a track the listing names cannot be read on a meta line (srcleftout): AAC that an ADTS header cannot
+    // describe. Empty for every other track. A source in place of the meta file leaves such a track out (main.cpp).
+    std::string leftOut;
 };
 
 const static CodecInfo vvcCodecInfo(CODEC_V_MPEG4_H266, "VVC", "V_MPEGI/ISO/VVC");

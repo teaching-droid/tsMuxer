@@ -81,13 +81,20 @@ class MuxerManager final
     void setDemuxFolder(const std::string& folder) { m_demuxFolder = folder; }
     // --split-duration, --split-size or --split-chapters was given with a value the split takes
     [[nodiscard]] bool splitAsked() const { return m_isoSplitBytes > 0 || m_isoSplitTicks > 0 || m_isoSplitChapters; }
+    // The split writes parts (name.split.n.ext) and no file of the output's name: a size or a length is given, or
+    // --split-chapters with a chapter after the start (the chapters given, else the source's). A transport stream
+    // with no such chapter splits nothing and is written under its name; a Matroska file is written as parts all the
+    // same.
+    [[nodiscard]] bool splitWritesParts(bool matroska);
     [[nodiscard]] const std::string& demuxFolder() const { return m_demuxFolder; }
     // The line doMux prints when the sources are read and the output is being finished; none when empty
     void setFinishingNote(const std::string& note) { m_finishingNote = note; }
     // A mux of the program's own making, as the blank playlist's: no progress lines, and no notes of its readers
     void setQuiet() { m_metaDemuxer.setQuiet(true); }
-    // The length the containers of the sources state, 0 when none does (a raw stream)
-    [[nodiscard]] int64_t statedDurationNano() { return m_metaDemuxer.statedDurationNano(); }
+    // The length the containers of the sources state, 0 when none does (a raw stream). A join of files counts as the
+    // sum of their lengths: its first file alone was counted, and 1000 chapters over a join of two files were refused
+    // only after the whole mux, where those of one file are refused before it.
+    [[nodiscard]] int64_t statedDurationNano() { return m_metaDemuxer.statedDurationNano(true); }
     [[nodiscard]] bool getHevcFound() const { return m_metaDemuxer.m_HevcFound; }
     [[nodiscard]] bool getMvcFound() const { return m_metaDemuxer.m_MvcFound; }
     [[nodiscard]] AbstractMuxer* getMainMuxer() const;

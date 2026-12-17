@@ -8,7 +8,7 @@
 
 // Whether the last picture of a raw video stream is whole, read from its slices as the syntax of its standard gives
 // them (no picture is decoded). A raw file cut at a byte position ends inside a picture, and that part was muxed as the
-// last picture without a word (K19).
+// last picture without a word.
 //
 // It says "cut" only when that is certain: the data of the last slice ends inside a macroblock or coding tree unit, or
 // the slices stop before the end of the picture, which every profile these readers follow rules out for a whole

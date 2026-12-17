@@ -240,6 +240,8 @@ std::string HevcUnitWithProfile::getProfileString() const
         rez += string("Main10");
     else if (profile_idc == 3)
         rez += string("MainStillPicture");
+    else if (profile_idc == 4)  // 4:2:2, 4:4:4 and 12 bit: it was listed as "Unknown"
+        rez += string("Range extensions");
     else if (profile_idc == 0)
         rez += string("Not defined");
     else
@@ -922,14 +924,21 @@ int HevcHdrUnit::deserialize()
                 }
             }
             else if (payloadType == 4 && payloadSize >= 8 && !isHDR10plus)
-            {                           // HDR10Plus Metadata
-                m_reader.skipBits(8);   // country_code
-                m_reader.skipBits(32);  // terminal_provider
+            {  // HDR10Plus Metadata
+                const auto country_code = m_reader.getBits<uint8_t>(8);
+                const unsigned terminal_provider_code = m_reader.getBits(16);
+                const unsigned terminal_provider_oriented_code = m_reader.getBits(16);
                 const auto application_identifier = m_reader.getBits<uint8_t>(8);
                 const auto application_version = m_reader.getBits<uint8_t>(8);
                 const auto num_windows = m_reader.getBits<uint8_t>(2);
                 m_reader.skipBits(6);
-                if (application_identifier == 4 && application_version == 1 && num_windows == 1)
+                // ** HDR10+ OF VERSION 0, OR WITH TWO OR THREE WINDOWS, IS HDR10+ TOO. ** A stream whose messages have
+                // application_version 0, or more than one window, was listed and muxed as plain HDR10: only version 1
+                // with one window was taken. Versions 0 and 1 with one to three windows are taken now. The country and
+                // provider codes in front of them were not looked at: they are tested too (B5, 003C, 0001), so that a
+                // message of another kind with the same numbers behind them is not taken for HDR10+.
+                if (country_code == 0xb5 && terminal_provider_code == 0x3c && terminal_provider_oriented_code == 1 &&
+                    application_identifier == 4 && application_version <= 1 && num_windows != 0)
                 {
                     isHDR10plus = true;
                     V3_flags |= HDR10PLUS;

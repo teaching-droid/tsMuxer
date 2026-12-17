@@ -110,8 +110,9 @@ std::string dvdSubtitleIdx(const std::string& vobPath);
 // An .idx/.sub pair of DVD subtitles: the name is a .sub file with its .idx file beside it
 bool isVobSubPair(const std::string& path);
 // The times of the units of a track (index: of the .idx file) of such a pair, in ms: they, not the times in the .sub
-// file, are the subtitle's times, which tools write differently
-std::vector<int64_t> vobSubTimes(const std::string& subPath, int index);
+// file, are the subtitle's times, which tools write differently. With filepos, also where each of those units begins
+// in the .sub file, its "filepos:", -1 where the line gives none.
+std::vector<int64_t> vobSubTimes(const std::string& subPath, int index, std::vector<int64_t>* filepos = nullptr);
 // The sub-picture streams the same program chain enables, as track numbers (0x20 + stream) with their languages: the
 // listing gives a stream whose first subtitle comes after the part of the file it reads as well
 std::vector<std::pair<int, std::string>> dvdSubtitleTracks(const std::string& vobPath);

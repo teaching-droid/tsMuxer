@@ -29,6 +29,10 @@ struct StreamDiscoveryData
     // substream behind it. Carried here for the same reason as the Dolby Vision flags below: it is
     // discovered while probing, with test mode on, and is NOT otherwise re-derived during muxing.
     bool isTrueHD = false;
+    // AC-3 and E-AC-3: the bytes from the first sync word the probe found, up to 64 KB. The reader that muxes has only
+    // its first block when the descriptor and the stream type of the track are decided; where that block holds no
+    // whole frame, as behind 2 MB of zeros, they are decided from these.
+    std::vector<uint8_t> ac3LeadBytes;
 
     // Video properties (filled for video codecs)
     int width = 0;

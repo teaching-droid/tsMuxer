@@ -46,6 +46,17 @@ class VC1StreamReader final : public MPEGStreamReader
     [[nodiscard]] unsigned getStreamHeight() const override { return m_sequence.coded_height; }
     [[nodiscard]] int getStreamHDR() const override { return 0; }
     bool getInterlaced() override { return m_sequence.interlace; }
+    [[nodiscard]] VideoCoding getVideoCoding() const override
+    {
+        VideoCoding c;
+        if (m_sequence.coded_width == 0)
+            return c;
+        c.profile = static_cast<int>(m_sequence.profile);
+        c.level = m_sequence.level;
+        c.bitDepth = 8;
+        c.chroma = 1;
+        return c;
+    }
     bool isIFrame() override { return m_lastIFrame; }
     void onSplitEvent() override { m_firstFileFrame = true; }
 

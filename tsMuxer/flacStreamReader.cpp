@@ -480,8 +480,30 @@ int FLACStreamReader::parseFrameHeader(const uint8_t* buff, const uint8_t* end, 
         fields->sampleSizeCode = bpsCode;
         fields->number = frameOrSample;
         fields->blockSize = blockSize;
+        fields->numberLen = utf8Len;
+        fields->headerLen = hdrLen + 1;
     }
     return blockSize;
+}
+
+// The length of the file header in front of a later file of a join ("fLaC" and its metadata blocks) at buff, 0 where
+// none begins there, NOT_ENOUGH_BUFFER where it does not end before end
+static int fileHeaderLength(const uint8_t* buff, const uint8_t* end)
+{
+    if (end - buff < 4 || memcmp(buff, FLAC_MARKER, 4) != 0)
+        return 0;
+    const uint8_t* p = buff + 4;
+    while (true)
+    {
+        if (end - p < 4)
+            return NOT_ENOUGH_BUFFER;
+        const bool isLast = (p[0] & 0x80) != 0;
+        p += 4 + ((p[1] << 16) | (p[2] << 8) | p[3]);
+        if (p > end)
+            return NOT_ENOUGH_BUFFER;
+        if (isLast)
+            return static_cast<int>(p - buff);
+    }
 }
 
 // While the type of a track is still being worked out, a frame header pattern is not enough. 0xFFF8 followed by fields
@@ -537,6 +559,30 @@ int FLACStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
     skipBytes = 0;
     skipBeforeBytes = 0;
 
+    // ** EVERY FILE OF A JOIN BEGINS WITH ITS OWN HEADER. ** "fLaC" and the metadata blocks of a later file, in front
+    // of its first frame, were taken for a damaged frame: the search for the next frame began again behind them, with
+    // "bad frame detected" and the header counted as lost data. They are stepped over now, in front of the frame.
+    if (!m_testMode)
+    {
+        // where the rest is not in the buffer yet, more is asked for; where it cannot fit, the search for the next
+        // frame steps over the header, as before
+        const bool fits = end - buff <= DEFAULT_FILE_BLOCK_SIZE;
+        int head = 0;
+        for (int next; (next = fileHeaderLength(buff + head, end)) != 0; head += next)
+            if (next == NOT_ENOUGH_BUFFER)
+                return fits && !m_lastBlock ? NOT_ENOUGH_BUFFER : 0;
+        if (head > 0)
+        {
+            m_joinedHeader = true;
+            if (end - (buff + head) < 16 && fits && !m_lastBlock)  // the longest frame header
+                return NOT_ENOUGH_BUFFER;
+            const int frameLen = decodeFrame(buff + head, end, skipBytes, skipBeforeBytes);
+            if (frameLen > 0)
+                skipBeforeBytes += head;
+            return frameLen == NOT_ENOUGH_BUFFER && !fits ? 0 : frameLen;
+        }
+    }
+
     FrameFields fields;
     const int blockSize = parseFrameHeader(buff, end, &fields);
     if (blockSize == 0)
@@ -588,6 +634,11 @@ int FLACStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
         fields.variableBlocks ? fields.number + static_cast<uint64_t>(fields.blockSize) : fields.number + 1;
     for (uint8_t* p = buff + 4; p + 2 <= end && p - buff <= MAX_FRAME_BYTES; p++)
     {
+        // the header of a later file of a join, where the frame's CRC-16 ends in front of it (see above): the header
+        // was taken into the last frame of the file before
+        if (p[0] == FLAC_MARKER[0] && end - p >= 4 && memcmp(p, FLAC_MARKER, 4) == 0 &&
+            flac_crc16(buff, static_cast<size_t>(p - 2 - buff)) == static_cast<uint16_t>((p[-2] << 8) | p[-1]))
+            return static_cast<int>(p - buff);
         const uint16_t sync = (p[0] << 8) | p[1];
         if (sync != FLAC_SYNC_FIXED && sync != FLAC_SYNC_VARIABLE)
             continue;
@@ -614,6 +665,79 @@ int FLACStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
     return NOT_ENOUGH_BUFFER;
 }
 
+// ** THE FRAMES OF A DEMUX ARE NUMBERED FROM THE START OF ITS OWN STREAM. ** Each frame header says how many frames
+// (or, in a stream of blocks of any size, samples) come before it, and a demux wrote the numbers of its source: in a
+// join the frames of the second file began again at 0, and a cut began at the number of its first frame in the
+// source, so a player that seeks by them found the wrong frame. A frame whose number is not the frames or samples
+// written before it gets that number, and the header's CRC-8 and the frame's CRC-16 again; a frame whose CRC-16 did not
+// match before matches as little after it.
+int FLACStreamReader::prepareDemuxPacket(uint8_t* data, const int size, const uint8_t** outData)
+{
+    *outData = data;
+    FrameFields f;
+    if (!m_demuxMode || size < 8 || parseFrameHeader(data, data + size, &f) == 0 || f.headerLen + 2 > size)
+        return size;
+    const uint64_t number = m_variableOut ? m_samplesOut : m_framesOut;
+    // The frame before this one has a size the format allows for the last frame of a stream only: below 16 samples,
+    // above the largest block the header states, or, in a stream of one block size, another size than the frames
+    // before it. In a join whose files end or are made so that cannot be helped; it is said once.
+    if (m_oddOut > 0 && m_joinedHeader && !m_oddSaid)
+    {
+        m_oddSaid = true;
+        LTRACE(LT_WARN, 2,
+               "Warning: FLAC stream (track " << m_streamIndex << "): a frame of " << m_oddOut
+                                              << " samples comes in the middle of the joined stream, where the format "
+                                                 "allows a frame of that size at the end of a stream only. A player "
+                                                 "may seek in the stream or play it wrongly after it.");
+    }
+    // a stream of blocks of any size made before the blocking strategy bit was, whose frames are numbered by their
+    // first sample with that bit 0: its numbers are left as they are
+    const bool oldVariable = !f.variableBlocks && m_minBlockSize > 0 && m_minBlockSize != m_maxBlockSize;
+    if (m_blockOut == 0)
+        m_blockOut = f.blockSize;
+    m_oddOut = f.blockSize < 16 || (!m_variableOut && !oldVariable && f.blockSize != m_blockOut) ||
+                       (m_maxBlockSize > 0 && f.blockSize > m_maxBlockSize)
+                   ? f.blockSize
+                   : 0;
+    ++m_framesOut;
+    m_samplesOut += static_cast<uint64_t>(f.blockSize);
+    if (oldVariable || (f.number == number && f.variableBlocks == m_variableOut))
+        return size;
+    // the coded number, as UTF-8 codes a character (up to 36 bits in 7 bytes)
+    uint8_t coded[7];
+    int len = 1;
+    if (number < 0x80)
+        coded[0] = static_cast<uint8_t>(number);
+    else
+    {
+        len = 2;  // 5 x len + 1 bits
+        while (len < 7 && number >> (5 * len + 1) != 0) ++len;
+        coded[0] = len == 7 ? 0xFE : static_cast<uint8_t>((0xFF << (8 - len)) | number >> (6 * (len - 1)));
+        for (int i = 1; i < len; ++i) coded[i] = static_cast<uint8_t>(0x80 | ((number >> (6 * (len - 1 - i))) & 0x3F));
+    }
+    const int extra = f.headerLen - 5 - f.numberLen;  // the block size and sample rate that follow the number
+    m_demuxFrame.resize(static_cast<size_t>(size - f.numberLen + len));
+    uint8_t* out = m_demuxFrame.data();
+    out[0] = 0xFF;
+    out[1] = static_cast<uint8_t>(m_variableOut ? FLAC_SYNC_VARIABLE : FLAC_SYNC_FIXED);
+    out[2] = data[2];
+    out[3] = data[3];
+    memcpy(out + 4, coded, len);
+    memcpy(out + 4 + len, data + 4 + f.numberLen, extra);
+    const int headerLen = 4 + len + extra;
+    out[headerLen] = flac_crc8(out, headerLen);
+    const int body = size - f.headerLen - 2;
+    memcpy(out + headerLen + 1, data + f.headerLen, body);
+    const int newSize = static_cast<int>(m_demuxFrame.size());
+    const auto stored = static_cast<uint16_t>(data[size - 2] << 8 | data[size - 1]);
+    const auto crc = static_cast<uint16_t>(flac_crc16(out, newSize - 2) ^
+                                           (stored ^ flac_crc16(data, static_cast<size_t>(size - 2))));
+    out[newSize - 2] = static_cast<uint8_t>(crc >> 8);
+    out[newSize - 1] = static_cast<uint8_t>(crc & 0xFF);
+    *outData = out;
+    return newSize;
+}
+
 // ---------------------------------------------------------------------------
 // Frame duration
 // ---------------------------------------------------------------------------
@@ -636,6 +760,10 @@ int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
         return 0;
 
     m_firstFrame = false;
+    FrameFields first;
+    const bool firstRead =
+        avPacket.data != nullptr && parseFrameHeader(avPacket.data, avPacket.data + avPacket.size, &first) > 0;
+    m_variableOut = firstRead && first.variableBlocks;
 
     // If we have stored CodecPrivate data (from MKV), write it as the file header.
     if (!m_codecPrivate.empty())
@@ -647,6 +775,37 @@ int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
             return 0;
         }
         memcpy(dstBuffer, m_codecPrivate.data(), size);
+        // ** A CUT IS NOT THE WHOLE SOURCE. ** The STREAMINFO said the samples and the MD5 of the whole source: a
+        // demux of 50 s of a 60 s track said 60 s. A total of 0 samples means unknown, an MD5 of 0 means not computed.
+        if (m_partOnly && size >= 42 && memcmp(dstBuffer, FLAC_MARKER, 4) == 0 && (dstBuffer[4] & 0x7F) == 0)
+        {
+            uint8_t* si = dstBuffer + 8;
+            // ** NOR IS A JOIN ONE STREAM OF ONE BLOCK SIZE. ** In a join the last frame of a file comes in the
+            // middle, and it is shorter than the blocks wherever the file's samples are no whole number of them: a
+            // stream of one block size may have such a frame at its end only, so a player that seeks by the frame
+            // numbers landed that many samples off after it. Where the first file of a join ends so, the stream is
+            // written as one of blocks of any size from its first frame on, each frame numbered by its first sample
+            // (prepareDemuxPacket), with the least block size the format allows. The sizes of the frames of a join
+            // are not known.
+            if (m_joined)
+            {
+                const int minBlock = si[0] << 8 | si[1];
+                const int maxBlock = si[2] << 8 | si[3];
+                const uint64_t total = static_cast<uint64_t>(si[13] & 0x0F) << 32 |
+                                       static_cast<uint64_t>(si[14]) << 24 | si[15] << 16 | si[16] << 8 | si[17];
+                if (!m_variableOut && firstRead && first.number == 0 && minBlock == maxBlock && maxBlock > 16 &&
+                    total % maxBlock != 0)
+                {
+                    m_variableOut = true;
+                    si[0] = 0;
+                    si[1] = 16;
+                }
+                memset(si + 4, 0, 6);
+            }
+            si[13] &= 0xF0;
+            memset(si + 14, 0, 4);
+            memset(si + 18, 0, 16);
+        }
         return size;
     }
 

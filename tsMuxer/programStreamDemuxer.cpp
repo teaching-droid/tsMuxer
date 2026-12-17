@@ -86,6 +86,8 @@ static int64_t packetPts(uint8_t* buff, const uint8_t* end)
     if (mpeg1Len != 0)
         return pts;
     const auto pesPacket = reinterpret_cast<PESPacket*>(buff);
+    if (end - buff < PESPacket::HEADER_SIZE + PESPacket::PTS_SIZE)
+        return -1;
     return (pesPacket->flagsLo & 0x80) == 0x80 ? pesPacket->getPts() : -1;
 }
 
@@ -129,6 +131,8 @@ void ProgramStreamDemuxer::openFile(const std::string& streamName)
         THROW(ERR_FILE_NOT_FOUND, "Can't open stream " << m_streamName)
     checkEncryptedInput(m_streamName, false);  // a VOB still encrypted (encryptedInput.h)
     m_dataProcessed = 0;
+    m_readOffset = 0;
+    m_packAt = -1;
 }
 
 int ProgramStreamDemuxer::mpegps_psm_parse(const uint8_t* buff, const uint8_t* end)
@@ -547,6 +551,9 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     }
     if (readedBytes > 0)
         m_bufferedReader->notify(m_readerID, readedBytes);
+    // where the data begins in the file, the bytes kept from the read before in front
+    const int64_t dataAt = m_readOffset - m_tmpBufferLen;
+    m_readOffset += readedBytes;
 
     m_lastReadRez = readRez;
     data += MAX_PES_HEADER_SIZE;
@@ -617,6 +624,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
         const uint8_t* const packetStart = curBuf;
         const auto pesPacket = reinterpret_cast<PESPacket*>(curBuf);
         int startcode = curBuf[3];
+        if (startcode == 0xba)  // a pack header: the place an .idx file gives a unit by
+            m_packAt = dataAt + (curBuf - data);
         if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) || (startcode == PES_VC1_ID) ||
             (startcode == PES_PRIVATE_DATA2))
         {
@@ -908,6 +917,7 @@ void ProgramStreamDemuxer::addSubPicture(const int stream, const uint8_t* data, 
     {
         sp.unit.clear();
         sp.pts = pts;
+        sp.unitAt = m_packAt;
     }
     else if (sp.unit.empty() && sp.pts < 0)
         return;
@@ -921,8 +931,29 @@ void ProgramStreamDemuxer::addSubPicture(const int stream, const uint8_t* data, 
     {
         if (!sp.timesRead)
         {
-            sp.times = vobSubTimes(unquoteStr(m_streamName), stream - 0x20);
+            std::vector<int64_t> filepos;
+            sp.times = vobSubTimes(unquoteStr(m_streamName), stream - 0x20, &filepos);
+            for (size_t k = 0; k < filepos.size(); ++k)
+                if (filepos[k] >= 0)
+                    sp.timeAt.emplace(filepos[k], k);
             sp.timesRead = true;
+        }
+        // ** A UNIT TAKES THE TIME OF ITS OWN LINE OF THE .IDX FILE. ** The times were given to the units in their
+        // order: where a unit of the .sub file was lost or damaged, every subtitle after it took the time of the one
+        // before, without a word. Each line of the .idx file gives the place of its unit in the .sub file as well, and
+        // a unit now takes the time of the line of its own place; the lines of units that are not there are passed
+        // over, said once. Where the lines give no place, or not that of the unit, the order counts as before.
+        if (const auto own = sp.timeAt.find(sp.unitAt); own != sp.timeAt.end() && own->second != sp.done)
+        {
+            if (!m_vobSubLostSaid && own->second > sp.done)
+            {
+                LTRACE(LT_WARN, 2,
+                       "Warning: subtitles of track " << stream << " that the .idx file of " << m_streamName
+                                                      << " lists are not in the .sub file; the ones after them keep "
+                                                         "their own times.");
+                m_vobSubLostSaid = true;
+            }
+            sp.done = own->second;
         }
         if (sp.done == sp.times.size() && !sp.timesRanOut)
         {
@@ -1027,29 +1058,91 @@ void ProgramStreamDemuxer::flushSubPictures(DemuxedData& demuxedData, const PIDS
     m_subPictureSaved = 0;
 }
 
+// ** A TIME STAMP IS TAKEN ONLY FROM A PACKET THE STREAM LEADS TO. ** The length of a file is the span from its first
+// time stamp to its last, and both were looked for behind every 00 00 01 of the bytes read. Sound or subtitle data
+// that holds these bytes by chance was read as a packet with a time stamp, and a title of a few minutes was listed
+// with a length of many hours. A packet counts now when the unit before it (a pack header, a system header or a
+// packet, each with its length) ends where it starts; the first one, and the one after bytes that belong to no unit,
+// counts when it ends at the start code of another unit or with the file.
+namespace
+{
+// The start code of the unit after the one at cur, when the one at cur ends at it (zero bytes may lie between, two
+// sectors of them at most); end when it ends with the file (fileEnd: end is where the file ends); nullptr when cur is
+// no such unit.
+uint8_t* nextUnit(uint8_t* cur, uint8_t* end, const bool fileEnd)
+{
+    constexpr int64_t MAX_ZEROS = 4096;
+    const int64_t avail = end - cur;
+    int64_t len;
+    if (cur[3] == 0xb9)  // the end code of the stream
+        len = 4;
+    else if (cur[3] == 0xba)  // a pack header, of a program stream or of an MPEG-1 system stream
+    {
+        if (avail >= 14 && (cur[4] & 0xc0) == 0x40)
+            len = 14 + (cur[13] & 7);
+        else if (avail >= 5 && (cur[4] & 0xf0) == 0x20)
+            len = 12;
+        else
+            return nullptr;
+    }
+    else if (cur[3] > 0xba && avail >= 6)  // a system header or a packet
+        len = 6 + (cur[4] << 8 | cur[5]);
+    else
+        return nullptr;
+    if (len > avail)
+        return nullptr;
+    uint8_t* next = cur + len;
+    const uint8_t* const zerosEnd = end - next > MAX_ZEROS ? next + MAX_ZEROS : end;
+    while (next < zerosEnd && *next == 0) ++next;
+    if (next == end)
+        return fileEnd ? end : nullptr;
+    if (*next == 1 && next - (cur + len) >= 2 && end - next > 1 && next[1] >= 0xb9)
+        return next - 2;
+    return nullptr;
+}
+
+// The first and the last time stamp of the packets in [buf, end), -1 without one. A packet that starts in the last
+// room bytes is not read. A packet of private stream 2 (the navigation data of a DVD) is not asked: it has no header
+// with a time stamp, only data, and its data bytes at that place were read as one.
+void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room, int64_t& first, int64_t& last)
+{
+    first = last = -1;
+    bool reached = false;  // the unit before ends at cur
+    uint8_t* cur = MPEGHeader::findNextMarker(buf, end);
+    while (end - cur >= room)
+    {
+        uint8_t* const next = nextUnit(cur, end, fileEnd);
+        const uint8_t startcode = cur[3];
+        if ((reached || next) &&
+            ((startcode >= 0xc0 && startcode <= 0xef) || startcode == PES_PRIVATE_DATA1 || startcode == PES_VC1_ID))
+        {
+            if (const int64_t pts = packetPts(cur, end); pts >= 0)
+            {
+                if (first < 0)
+                    first = pts;
+                last = pts;
+            }
+        }
+        reached = next != nullptr;
+        cur = next ? next : MPEGHeader::findNextMarker(cur + 4, end);
+    }
+}
+}  // namespace
+
 int64_t getLastPCR(const File& file, const int bufferSize, const int64_t fileSize)
 {
-    file.seek(FFMAX(0, fileSize - bufferSize), File::SeekMethod::smBegin);
+    const int64_t readAt = FFMAX(0, fileSize - bufferSize);
+    file.seek(readAt, File::SeekMethod::smBegin);
     const auto tmpBuffer = new uint8_t[bufferSize];
     const int len = file.read(tmpBuffer, bufferSize);
     if (len < 1)
-        return -2;
-    uint8_t* curPtr = tmpBuffer;
-    uint8_t* bufEnd = tmpBuffer + len;
-    int64_t lastPcrVal = -1;
-
-    curPtr = MPEGHeader::findNextMarker(curPtr, bufEnd);
-    while (curPtr <= bufEnd - 9 - 8)
     {
-        const uint8_t startcode = curPtr[3];
-        if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) || (startcode == PES_VC1_ID) ||
-            (startcode == PES_PRIVATE_DATA2))
-        {
-            if (const int64_t pts = packetPts(curPtr, bufEnd); pts >= 0)
-                lastPcrVal = pts;
-        }
-        curPtr = MPEGHeader::findNextMarker(curPtr + 4, bufEnd);
+        delete[] tmpBuffer;  // it was left behind when nothing could be read
+        return -2;
     }
+    int64_t firstPcrVal;
+    int64_t lastPcrVal;
+    packetTimes(tmpBuffer, tmpBuffer + len, readAt + len == fileSize, 9 + 8, firstPcrVal, lastPcrVal);
     delete[] tmpBuffer;
     return lastPcrVal;
 }
@@ -1074,24 +1167,11 @@ int64_t getPSDuration(const char* fileName)
             delete[] tmpBuffer;
             return 0;
         }
-        uint8_t* curPtr = tmpBuffer;
-        int64_t firstPcrVal = 0;
-        uint8_t* bufEnd = tmpBuffer + len;
-        curPtr = MPEGHeader::findNextMarker(curPtr, bufEnd);
-        while (curPtr <= bufEnd - 9)
-        {
-            const uint8_t startcode = curPtr[3];
-            if ((startcode >= 0xc0 && startcode <= 0xef) || (startcode == PES_PRIVATE_DATA1) ||
-                (startcode == PES_VC1_ID) || (startcode == PES_PRIVATE_DATA2))
-            {
-                if (const int64_t pts = packetPts(curPtr, bufEnd); pts >= 0)
-                {
-                    firstPcrVal = pts;
-                    break;
-                }
-            }
-            curPtr = MPEGHeader::findNextMarker(curPtr + 4, bufEnd);
-        }
+        int64_t firstPcrVal;
+        int64_t lastOfStart;
+        packetTimes(tmpBuffer, tmpBuffer + len, len == fileSize, 9, firstPcrVal, lastOfStart);
+        if (firstPcrVal < 0)
+            firstPcrVal = 0;
         delete[] tmpBuffer;
 
         // pcr from end of file
@@ -1106,7 +1186,21 @@ int64_t getPSDuration(const char* fileName)
 
         file.close();
 
-        return lastPcrVal >= 0 ? lastPcrVal - firstPcrVal : 0;
+        // ** A CLOCK THAT ENDS LOWER THAN IT BEGINS GIVES NO NEGATIVE LENGTH. ** Two recordings put one after the
+        // other, the second with the lower times, gave "Duration: 00:-1:-36.-518" and a negative durationSeconds, and a
+        // clock that wraps inside the file -26 hours. As in a transport stream (getTSDuration): a clock that wraps goes
+        // from the top of its 33 bits to the bottom and has 2^33 added; one that only ends lower has jumped back, and
+        // the file has no length to state.
+        if (lastPcrVal < 0)
+            return 0;
+        int64_t span = lastPcrVal - firstPcrVal;
+        if (span < 0)
+        {
+            if (firstPcrVal < 1ll << 32 || lastPcrVal >= 1ll << 32)
+                return 0;
+            span += 1ll << 33;
+        }
+        return span;
     }
     catch (...)
     {

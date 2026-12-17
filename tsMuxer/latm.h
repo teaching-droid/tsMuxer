@@ -26,6 +26,14 @@ class LatmToAdts
     // What the stream uses that is not read, as a sentence; empty while it is read.
     [[nodiscard]] const std::string& problem() const { return m_problem; }
 
+    // Packets of the track were lost before the bytes given next, which begin a PES with a frame: the frame waiting
+    // for its rest is let go, and the frames after are looked for with care (see convert).
+    void restart();
+    // The bytes let go or stepped over since the first frame, in all: where it grew, data of the track was lost
+    [[nodiscard]] int64_t droppedBytes() const { return m_dropped; }
+    // Of the frames the last convert gave, the bytes of those that began in the data given before it
+    [[nodiscard]] size_t carriedOut() const { return m_carriedOut; }
+
    private:
     struct Config
     {
@@ -36,11 +44,21 @@ class LatmToAdts
 
     void frame(const uint8_t* data, int size, std::vector<uint8_t>& out);
     bool readStreamMuxConfig(const uint8_t* data, int size, int& bitPos);
+    // A config that cannot be read: the track's problem where it is the first config, or the second in a row that
+    // says the same; otherwise only its frame is left out (a frame taken at a false sync word after a loss)
+    bool refuse(std::string problem);
 
     std::vector<uint8_t> m_pending;  // a frame not yet whole
     Config m_config;
     bool m_haveConfig = false;
     std::string m_problem;
+    bool m_framed = false;       // a frame was read: what is stepped over from here on is lost data
+    bool m_afterLoss = false;    // since a loss, no frame was taken whose next frame followed at its length
+    int64_t m_dropped = 0;       // droppedBytes
+    size_t m_carriedOut = 0;     // carriedOut
+    int m_nearLoss = 0;          // frames to come after a loss, in which a config that cannot be read is no change
+    std::string m_laterProblem;  // a later config that cannot be read, until the next config says the same
+    int m_laterFrames = 0;       // the frames left out since it
 };
 
 #endif  // LATM_H_

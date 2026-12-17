@@ -54,7 +54,11 @@ int MLPCodec::mlp_samplerate(const int ratebits)
     }
 }
 
-uint64_t MLPCodec::getFrameDuration() const { return INTERNAL_PTS_FREQ * m_samples / m_samplerate; }
+// (0 while the rate is not known yet: a reader can ask before its first frame, SimplePacketizerReader::applyTimeGaps)
+uint64_t MLPCodec::getFrameDuration() const
+{
+    return m_samplerate > 0 ? INTERNAL_PTS_FREQ * m_samples / m_samplerate : 0;
+}
 
 // returns frame position starting with sync_word 0xf8726f
 uint8_t* MLPCodec::findFrame(uint8_t* buffer, const uint8_t* end)

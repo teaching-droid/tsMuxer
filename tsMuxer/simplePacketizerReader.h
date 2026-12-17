@@ -104,6 +104,9 @@ class SimplePacketizerReader : public AbstractStreamReader
     // checkStream counts a whole last frame with it, and flushPacket leaves out a cut one.
     virtual int wholeFrameSizeAt(const uint8_t* p, const uint8_t* end) { return 0; }
     virtual double getFrameDuration() = 0;  // frame duration at nano seconds
+    // A frame handed over may be changed here, after it is counted as read: data and size may point elsewhere until
+    // the next packet is read (AACStreamReader puts its program config element in)
+    virtual void adjustFrame(AVPacket& avPacket) {}
     virtual const std::string getStreamInfo() = 0;
     // The description at the first frame of a mux, which is at frame with the read data behind it up to end. A reader
     // whose description needs more than that frame reads ahead in it; the others give getStreamInfo().
@@ -162,6 +165,9 @@ class SimplePacketizerReader : public AbstractStreamReader
     // disbelieve a sync below this and nowhere else. See oneTagCeiling for why.
     const uint8_t* m_tagCeilingEnd;
     bool m_lastBlock = false;  // the block being read is the last of the stream
+    // checkStream: the first frame of the chain of frames it accepted, inside the data it was given; null where it
+    // accepted none (a track taken on good frames found anywhere). Valid only until checkStream returns.
+    const uint8_t* m_acceptedChainStart = nullptr;
     // Bytes abandoned with no frame found, held back rather than counted as lost until a frame IS
     // found again. TRAILING DATA IS, BY DEFINITION, DATA AFTER WHICH NO FRAME EVER FOLLOWS, so a
     // gap that is never closed was the tail and a gap that is closed was a real hole. An
@@ -197,7 +203,7 @@ class SimplePacketizerReader : public AbstractStreamReader
         int64_t atByte;
         int64_t toNs;
         int64_t atNs;  // for a PES mark (gapNs AbstractDemuxer::PES_MARK): PES_MARK_HOLE or PES_MARK_NEW_CLOCK, and
-                       // PES_MARK_VIDEO
+                       // PES_MARK_VIDEO, PES_MARK_PICTURE_LOSS (with the picture's PID and count)
         int64_t gapNs;
     };
     std::deque<Jump> m_timeJumps;  // addTimeJump, in the order they come
@@ -211,17 +217,72 @@ class SimplePacketizerReader : public AbstractStreamReader
     int64_t m_lastFrameEnd = -1;
     bool m_rebasePending = false;  // a measure from scratch waits for the first frame of a PES
     bool m_holePending = false;    // so does a hole the demuxer saw (PES_MARK_HOLE)
+    // packets of the picture went missing before a PES of the track (PES_MARK_PICTURE_LOSS): waits as a hole does,
+    // with the picture's PID and the range of its count of packets missing the sign stands for (PES_MARK_PICTURE_PID,
+    // PES_MARK_PICTURE_COUNT: from the count at the mark before, to the count at the sign), and the picture's PID and
+    // count at the last mark; m_markBase of the last MARK_RECENT measures of the clock, the newest last, and the
+    // highest of them (butLast: but the newest, where there are two or more: a step of the PES times can be at that
+    // mark)
+    bool m_pictureLossPending = false;
+    int m_signPid = -1;
+    int64_t m_signFrom = 0;
+    int64_t m_signCount = 0;
+    int m_markPicturePid = -1;
+    int64_t m_markPictureCount = 0;
+    static constexpr size_t MARK_RECENT = 32;
+    std::deque<double> m_markRecent;
+    void noteMeasure();
+    [[nodiscard]] double markTop(bool butLast) const;
     // a loss waits for the next PES to confirm it (applyPesMark): the time of the PES after the loss and the count
     // there
     bool m_movePending = false;
     bool m_pendingMissing = false;
+    // the loss is one of the picture's packets, not seen in the track itself; the count there; which losses of the
+    // picture (its PID and the range of its count); whether the PES after the one the step is taken at agrees with
+    // it; and how the recent losses of the picture ended (notePictureLossEnd), each at its own time or not, its move,
+    // the time of the pictures lost, and which losses (the PID and the range of the count). Such a loss moves the
+    // clock only where the picture goes on at its own time after the losses in its range, and only by about as much
+    // as the picture lost there (PICTURE_MOVE_OFF)
+    bool m_pendingPicture = false;
+    double m_pendingLossCur = 0.0;
+    int m_pendingPicturePid = -1;
+    int64_t m_pendingPictureFrom = 0;
+    int64_t m_pendingPictureCount = 0;
+    bool m_pendingAgreed = false;
+    double m_pendingAlt[2] = {0.0, 0.0};  // the two last measures there
+    bool m_pictureFollowed = false;       // the job reads that picture (notePictureFollowed)
+    struct PictureOutcome
+    {
+        bool onTime;
+        double move;
+        double lostTime;
+        int pid;
+        int64_t fromCount;  // the losses between these counts
+        int64_t toCount;
+    };
+    // in the order told; at PICTURE_OUTCOMES the two newest are merged (notePictureLossEnd): none is dropped that a
+    // range still open needs
+    std::deque<PictureOutcome> m_pictureOutcomes;
+    static constexpr size_t PICTURE_OUTCOMES = 16;
+    static constexpr double PICTURE_MOVE_OFF = 0.25 * INTERNAL_PTS_FREQ;
     bool m_pendingVideo = false;  // a PES of the picture came since the loss
     double m_pendingTo = 0.0;
     double m_pendingCur = 0.0;
-    void applyPesMark(double to, bool newClock, bool hole, bool video, bool firstOfPes);
-    double m_markGap = 0.0;  // the moves of the clock not yet asked for (takeMarkGap)
+    void applyPesMark(double to, bool newClock, bool hole, bool video, bool pictureLoss, bool firstOfPes);
+    [[nodiscard]] bool movableStep(double step) const;  // more than half a frame, up to 10 s
+    // the outcomes of the losses of the picture the sound waits for are in; the step it moves by then (-1: none)
+    [[nodiscard]] bool pictureOutcomeIn() const;
+    double pictureStep();
+    void moveClock(double ahead);  // the sound goes on at its own time, ahead later
+    double m_markGap = 0.0;        // the moves of the clock not yet asked for (takeMarkGap)
 
    public:
+    // The job reads the picture this track's PES marks are set against (AbstractDemuxer::pictureTrackOf); a loss of
+    // it ended: onTime, the picture goes on at its own time after it, moved by move (internal ticks; 0: it was at its
+    // time already); lostTime, the time of the pictures lost there (internal ticks, -1: not known); which losses: the
+    // picture's PID and its count of packets missing before them and after them (MPEGStreamReader::takeLossOutcome)
+    void notePictureFollowed() { m_pictureFollowed = true; }
+    void notePictureLossEnd(bool onTime, int64_t move, int64_t lostTime, int pid, int64_t fromCount, int64_t lostCount);
     int64_t takeMarkGap() override
     {
         const auto gap = static_cast<int64_t>(m_markGap * m_stretch);

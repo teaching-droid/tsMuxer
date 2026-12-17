@@ -664,6 +664,11 @@ uint8_t* SRTStreamReader::renderNextMessage(uint32_t& renderedLen)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_shrunkCues
                                              << " subtitles in all did not fit the picture and were drawn smaller.");
+                if (m_unfitCues > 1)
+                    LTRACE(LT_WARN, 2,
+                           "Warning: track " << m_streamIndex << ": " << m_unfitCues
+                                             << " subtitles in all did not fit the picture at any size and were drawn "
+                                                "at the smallest size.");
                 if (m_unseenCues > 1)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_unseenCues
@@ -1165,21 +1170,21 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
     // the same steps to the same size as before, with less than half the measuring.
     //
     // ** A SIZE THAT CANNOT FIT IS NOT MEASURED. ** A line is at least as tall as the line height of its largest piece,
-    // which is about the font size (DejaVu Sans on FreeType: 1.04 x), so at line-spacing=1 a piece larger than four
+    // which is about the font size (DejaVu Sans on FreeType: 1.04 x), so at any line spacing a piece larger than four
     // times the picture's height is more than three pictures tall: it never fits, and the search runs below that bound
     // alone, and never above 16,384, half the largest glyph FreeType draws. Measured, such a size cost a mux on Linux
     // and macOS its time or its end: FreeType draws each glyph to read its width, and at font-size=44000 a glyph is
     // about 30,000 by 20,000 pixels, so 12 subtitles took 22 s and 607 MB (320x240); above about 49,000 a glyph is
     // larger than FreeType draws at all, and the mux ended with "Can't render symbol code", as <font size="+20"> on
     // font-size=65 did at 1080p. The search finds the same sizes as before, from sizes no larger than the bound: the 12
-    // subtitles take 0.05 s and 72 MB, with the same pictures. One result changes: a line-spacing below about 0.24
-    // counts a line as less tall than the picture although its glyphs are as tall as ever, so a short text such as "i"
-    // above the bound used to fit, and was drawn at its size, cut off by the picture; it is drawn at the bound now
-    // (font-size=5000 at 1080p and line-spacing=0.2: at 4320). A size of 0 or less is measured as before.
+    // subtitles take 0.05 s and 72 MB, with the same pictures. Every line counts at least as tall as itself (textFits),
+    // so no size above the bound fits at any line spacing. A size of 0 or less is measured as before.
     const std::vector<int> full = render->fittedSizes(piece.text);  // the sizes as written: m_fitScale is 1.0 here
     const int largest = full.empty() ? 0 : *std::max_element(full.begin(), full.end());
     const int bound = (std::min)(4 * render->m_height, 16384);
     const bool tooLarge = largest > bound && bound > 0;
+    bool unfit = false;   // no size fits: drawn at the smallest size (said below, where something is drawn)
+    double shrunk = 0.0;  // the scale a subtitle that does not fit is drawn at (said below, where something is drawn)
     if (hasVisibleText(piece.text) && (tooLarge || !render->textFits(piece.text)))
     {
         double lo = 0.0;
@@ -1221,19 +1226,33 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
         }
         render->m_fitScale = lo;
         m_lastFitScale = lo;
-        if (lo > 0.0 && m_shrunkCues++ == 0)
-            LTRACE(LT_WARN, 2,
-                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
-                                     << " does not fit the picture, which usually means its font size is too large "
-                                        "for it. It is drawn smaller, at the largest size that fits ("
-                                     << (lround(lo * 100) == 0 ? std::string("less than 1")
-                                                               : std::to_string(lround(lo * 100)))
-                                     << "% of its size).");
+        unfit = lo == 0.0;
+        shrunk = lo;
     }
     uint8_t* rez = m_srtRender->doConvert(piece.text, animation, piece.inTime, piece.outTime, renderedLen, piece.hide);
     render->m_fitScale = 1.0;
     if (rez)
     {
+        // ** A SUBTITLE DRAWN SMALLER IS SAID WHERE IT IS DRAWN. ** It was said, and counted, before it was drawn, so
+        // one that then drew nothing was said to be drawn smaller and to be left out both, and counted in both totals.
+        if (shrunk > 0.0 && m_shrunkCues++ == 0)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
+                                     << " does not fit the picture, which usually means its font size is too large "
+                                        "for it. It is drawn smaller, at the largest size that fits ("
+                                     << (lround(shrunk * 100) == 0 ? std::string("less than 1")
+                                                                   : std::to_string(lround(shrunk * 100)))
+                                     << "% of its size).");
+        // ** A SUBTITLE THAT FITS AT NO SIZE IS SAID. ** Where even the smallest sizes do not fit (a line wider than
+        // the picture at size 1, or lines that, with the spacing between them, are taller than the picture), the search
+        // ends at 0 and the subtitle was drawn at the smallest size without a word. It is drawn so still, and said; one
+        // that draws nothing at all is said to be left out instead (below).
+        if (unfit && m_unfitCues++ == 0)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(piece.inTime, ',')
+                                     << " does not fit the picture at any size, which usually means a line of it is "
+                                        "too long, or it has too many lines or too large a line spacing for it. It "
+                                        "is drawn at the smallest size.");
         m_screenShown = !piece.hide;
         return passOn(rez, renderedLen, &piece);
     }

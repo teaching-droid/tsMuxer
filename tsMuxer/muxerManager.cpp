@@ -23,6 +23,8 @@
 
 #include "ac3StreamReader.h"
 #include "chapterFile.h"
+#include "dvdTitles.h"
+#include "flacStreamReader.h"
 #include "h264StreamReader.h"
 #include "hevcStreamReader.h"
 #include "iso_writer.h"
@@ -64,6 +66,49 @@ int seekDefaultTrack(const std::vector<StreamInfo>& tracks, std::string& param, 
         }
     }
     return -1;
+}
+
+// A time of the mux as the output gives it, from the first picture of the video; a time before it with a minus sign
+std::string videoClock(const int64_t internal)
+{
+    const double seconds = static_cast<double>(internal) / static_cast<double>(INTERNAL_PTS_FREQ);
+    return (seconds < 0 ? "-" : "") + floatToTime(std::fabs(seconds));
+}
+
+// ** A WARNING FOR A SUBTITLE TRACK TIMED FROM ANOTHER START THAN THE VIDEO. ** A .sup file, a text track drawn into
+// pictures, an ASS or SSA track drawn with libass or an .idx/.sub pair can count its times from another start, as a
+// .sup timed from the start of a tape at 10:00:00 beside the film, or an .idx made for another cut of the film, and it
+// was muxed so without a word: its subtitles came after the end of the film, or none of them while it played. A track
+// whose first subtitle is after the end of the video, or none of whose subtitles is shown while the video plays, is
+// now warned about once at the end of the mux; nothing written changes. A subtitle shown from before the video to
+// after its end is taken as shown while it plays, and a late first subtitle inside the video gives no warning.
+void warnSubtitlesOutsideVideo(std::map<int, std::vector<int64_t>>& tracks, const int64_t from, const int64_t to)
+{
+    if (from < 0 || to <= from)
+        return;
+    for (auto& [track, times] : tracks)
+    {
+        if (times.empty())
+            continue;
+        std::sort(times.begin(), times.end());
+        bool shown = false;
+        for (size_t i = 0; i < times.size() && !shown; ++i)
+            shown =
+                (times[i] >= from && times[i] < to) || (times[i] < from && i + 1 < times.size() && times[i + 1] >= to);
+        if (times.front() >= to)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track "
+                       << track << ": its first subtitle is at " << videoClock(times.front() - from)
+                       << ", after the end of the video (" << videoClock(to - from)
+                       << "); its times may count from another start. Give timeshift= on its line to move them.");
+        else if (!shown)
+            LTRACE(LT_WARN, 2,
+                   "Warning: track "
+                       << track << ": none of its subtitles is shown while the video plays (" << videoClock(0) << " to "
+                       << videoClock(to - from) << "); they are at " << videoClock(times.front() - from) << " to "
+                       << videoClock(times.back() - from)
+                       << ", and their times may count from another start. Give timeshift= on its line to move them.");
+    }
 }
 }  // namespace
 
@@ -579,8 +624,9 @@ void MuxerManager::checkTimeshiftFitsClock()
         static constexpr int64_t CLOCK_WRAP = 1LL << 33;  // 90 kHz ticks
         const int64_t needed = -mostNegativeShift / (INTERNAL_PTS_FREQ / 90000) + 1;
         // The length of the sources where their containers say it; a raw stream does not, and then the start alone
-        // may not pass half the clock, which leaves more than 13 hours for the mux itself.
-        const int64_t length = m_metaDemuxer.statedDurationNano() / 1000000 * 90;  // ns to ms to 90 kHz ticks
+        // may not pass half the clock, which leaves more than 13 hours for the mux itself. A join counts all its
+        // files: its first file alone was counted.
+        const int64_t length = m_metaDemuxer.statedDurationNano(true) / 1000000 * 90;  // ns to ms to 90 kHz ticks
         if (std::max(needed, m_ptsOffset) + (length > 0 ? length : CLOCK_WRAP / 2) >= CLOCK_WRAP)
             THROW(ERR_USAGE, "A timeshift of " << (-mostNegativeShift * 1000 / INTERNAL_PTS_FREQ)
                                                << " ms needs the start of the mux raised so far that the times would "
@@ -595,7 +641,10 @@ void MuxerManager::checkTimeshiftFitsClock()
     {
         static constexpr int64_t CLOCK_WRAP = 1LL << 33;  // 90 kHz ticks
         const int64_t shift = mostPositiveShift / (INTERNAL_PTS_FREQ / 90000);
-        const int64_t length = m_metaDemuxer.statedDurationNano() / 1000000 * 90;  // ns to ms to 90 kHz ticks
+        // a join counts all its files where a timeshift or --start-time moves the times up, as above; each file is
+        // opened again for it
+        const bool moved = shift > 0 || m_ptsOffset != 54000000ll;
+        const int64_t length = m_metaDemuxer.statedDurationNano(moved) / 1000000 * 90;  // ns to ms to 90 kHz ticks
         if (m_ptsOffset >= CLOCK_WRAP || shift >= CLOCK_WRAP ||
             m_ptsOffset + shift + (length > 0 ? length : CLOCK_WRAP / 2) >= CLOCK_WRAP)
             THROW(ERR_USAGE, "--start-time (" << m_ptsOffset / 90000 << " s) and a timeshift of "
@@ -611,7 +660,7 @@ void MuxerManager::checkTracksBeforeOutput()
     checkMatroskaOnlyCodecs(ci, true);
 
     // A disc has 32 PIDs for each kind of stream: primary audio 0x1100 to 0x111F, subtitles 32 from 0x1200 (0x12A0 on
-    // a UHD disc), secondary audio from 0x1A00 and secondary video from 0x1B00. The 33rd took the next PID without a
+    // an HDR disc), secondary audio from 0x1A00 and secondary video from 0x1B00. The 33rd took the next PID without a
     // word, outside its range, where no player looks for that kind of stream: a 33rd primary audio track got 0x1120.
     if (m_bluRayMode)
     {
@@ -762,6 +811,12 @@ void MuxerManager::checkOtherTracks(const vector<StreamInfo>& ci) const
 {
     bool avcFound = false;
     bool mvcFound = false;
+    // ** THE SECOND VIEW OF 3D VIDEO ALONE IS REFUSED WHATEVER ITS LINE CALLS IT. ** The refusal at the end goes by the
+    // codec a line names. A line that called the second view V_MPEG4/ISO/AVC (its part of a Matroska track with
+    // subTrack=1, an .mvc file, its stream of a transport stream) passed, and the view was muxed alone, without a
+    // word, into a file or onto a disc that nothing can decode. The reader says what its first block holds, and such a
+    // track is no first view. Beside a first view or other H.264 video it is taken as before.
+    bool secondViewAsAvc = false;
     bool aacFound = false;
     bool mlpFound = false;
     bool mlpMergedWithAc3 = false;
@@ -770,7 +825,13 @@ void MuxerManager::checkOtherTracks(const vector<StreamInfo>& ci) const
     for (const StreamInfo& si : ci)
     {
         if (si.m_codec == h264CodecInfo.programName)
-            avcFound = true;
+        {
+            const auto* h264 = dynamic_cast<const H264StreamReader*>(si.m_streamReader);
+            if (h264 != nullptr && h264->secondViewAlone())
+                secondViewAsAvc = true;
+            else
+                avcFound = true;
+        }
         else if (si.m_codec == h264DepCodecInfo.programName)
             mvcFound = true;
         else if (si.m_codec == aacCodecInfo.programName)
@@ -868,6 +929,10 @@ void MuxerManager::checkOtherTracks(const vector<StreamInfo>& ci) const
     if (!avcFound && mvcFound)
         THROW(ERR_INVALID_STREAMS_SELECTED,
               "Fatal error: MVC depended view track can't be muxed without AVC base view track")
+    if (!avcFound && secondViewAsAvc)
+        THROW(ERR_INVALID_STREAMS_SELECTED,
+              "The second view of 3D video (MVC) cannot be muxed alone: nothing can decode it without its first "
+              "view. Add the track of the first view (AVC) of the same source.")
 }
 
 // A demux already puts a track's language and its delay into the file name. The same request asked
@@ -910,6 +975,13 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
     std::vector<double> keptTimes;
     std::vector<AVChapter> keptInfo;
     int playing = -1;
+    // ** A CHAPTER AT OR AFTER THE END OF THE CUT IS SAID TO BE LEFT OUT. ** It was dropped without a word. One line
+    // says so, for all of them: the window gives a disc all the chapters of its source.
+    // ** ONLY WHERE THE OUTPUT HAS A LIST OF CHAPTERS. ** A transport stream was told so too, and writes no chapters:
+    // the line is for a disc and a Matroska file.
+    const bool listWritten = m_bluRayMode || dynamic_cast<MatroskaMuxerFactory*>(&m_factory) != nullptr;
+    size_t pastEnd = 0;
+    double firstPastEnd = 0.0;
     for (size_t i = 0; i < times.size(); ++i)
     {
         if (times[i] <= start)
@@ -928,7 +1000,17 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
                 keptInfo.push_back(std::move(moved));
             }
         }
+        else if (times[i] >= end && (pastEnd++ == 0 || times[i] < firstPastEnd))
+            firstPastEnd = times[i];
     }
+    if (listWritten && pastEnd == 1)
+        LTRACE(LT_WARN, 2,
+               "Warning: the chapter at " << floatToTime(firstPastEnd) << " is at or after the end of the cut ("
+                                          << floatToTime(end) << ") and is left out.");
+    else if (listWritten && pastEnd > 1)
+        LTRACE(LT_WARN, 2,
+               "Warning: " << pastEnd << " chapters, from the one at " << floatToTime(firstPastEnd)
+                           << " on, are at or after the end of the cut (" << floatToTime(end) << ") and are left out.");
     if (playing >= 0)
     {
         keptTimes.insert(keptTimes.begin(), 0.0);
@@ -1110,6 +1192,21 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
             if (auto* copied = dynamic_cast<VideoCopyStreamReader*>(si.m_streamReader))
                 copied->configUntilCutStart();
+    // ** A JOIN IS NOT ITS FIRST FILE EITHER. ** The demux of "a.flac"+"b.flac" wrote the STREAMINFO of a.flac: the
+    // samples and the MD5 of the first file alone, so the file was read as 5 s long where it holds 8 s, and a checking
+    // decoder found the MD5 wrong. A FLAC track whose line joins files is written as a cut is
+    // (FLACStreamReader::setPartOnly): its samples unknown and its MD5 not computed.
+    // The reader is told of the join as well (FLACStreamReader::setJoined): where the first file ends with a short
+    // frame, the joined stream is not of one block size.
+    if (m_demuxMode)
+        for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+            if (auto* flac = dynamic_cast<FLACStreamReader*>(si.m_streamReader))
+            {
+                if (m_cutStart > 0 || m_cutEnd > 0 || extractFileList(si.m_fullStreamName).size() > 1)
+                    flac->setPartOnly();
+                if (extractFileList(si.m_fullStreamName).size() > 1)
+                    flac->setJoined();
+            }
     findCutKeyPictures();
     applyCutOrigin();
 
@@ -1134,6 +1231,25 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     std::set<int> mutedByCut;            // --cut-start: the video streams that gave pictures, none of them kept
     std::map<int, int64_t> lastPicture;  // --cut-start: per video stream, the time of its last picture, and
     std::map<int, int64_t> lastKey;      // of its last key picture
+    // The times of the video muxed, and of each subtitle track of a .sup file, of text or ASS drawn into pictures or of
+    // an .idx/.sub pair (warnSubtitlesOutsideVideo); an .idx/.sub pair copied as it is, into a Matroska output, has a
+    // subtitle in each packet
+    int64_t videoFrom = -1;
+    int64_t videoTo = -1;
+    std::map<int, std::vector<int64_t>> subtitleTimes;
+    std::set<int> subtitleUnits;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+    {
+        const bool copied = dynamic_cast<const MatroskaCopyStreamReader*>(si.m_streamReader) != nullptr;
+        const auto* container = dynamic_cast<const ContainerToReaderWrapper*>(si.m_dataReader);
+        const bool drawnAss = container != nullptr && container->m_assDrawing.count({si.m_streamName, si.m_pid}) > 0;
+        const bool vobSubPair = si.m_pid > 0 && isVobSubPair(unquoteStr(trimStr(si.m_streamName)));
+        if (si.m_codec == "S_HDMV/PGS" && copied && vobSubPair)
+            subtitleUnits.insert(si.m_streamReader->getStreamIndex());
+        if ((si.m_codec == "S_HDMV/PGS" && (si.m_pid == 0 || drawnAss || vobSubPair)) ||
+            (si.m_codec == "S_TEXT/UTF8" && !copied))
+            subtitleTimes[si.m_streamReader->getStreamIndex()];
+    }
     // A picture a cut leaves out is not counted in the reader's "Processed N video frames", which counted every
     // picture of the source: part 2 of a film cut in two said 15000 for its 7488
     const auto leftOut = [](const AVPacket& packet)
@@ -1323,6 +1439,26 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             m_cutShownFrom = avPacket.pts;
         firstMuxed.emplace(avPacket.stream_index, avPacket.pts);
         anyMuxed = true;
+        // the video ends where its last picture ends; a subtitle is shown at the time of its composition segment
+        // (0x16), the other segments of a display set come before it; only the first piece of a segment handed on
+        // in pieces starts a segment. A segment drawn for a demux has its "PG" header and two times in front of it.
+        if (avPacket.size > 0 && isCutVideo(avPacket.codec))
+        {
+            int64_t frame = (std::max)(avPacket.duration, int64_t{0});
+            if (const auto* video = dynamic_cast<const MPEGStreamReader*>(avPacket.codec);
+                frame == 0 && video != nullptr && video->getFPS() > 0)
+                frame = llround(static_cast<double>(INTERNAL_PTS_FREQ) / video->getFPS());
+            videoFrom = videoFrom < 0 ? avPacket.pts : (std::min)(videoFrom, avPacket.pts);
+            videoTo = (std::max)(videoTo, avPacket.pts + frame);
+        }
+        else if (const auto times = subtitleTimes.find(avPacket.stream_index);
+                 avPacket.size > 0 && avPacket.data != nullptr && times != subtitleTimes.end())
+        {
+            const int code = avPacket.size > 10 && avPacket.data[0] == 'P' && avPacket.data[1] == 'G' ? 10 : 0;
+            if (subtitleUnits.count(avPacket.stream_index) > 0 ||
+                (avPacket.data[code] == 0x16 && (avPacket.flags & AVPacket::FORCE_NEW_FRAME) != 0))
+                times->second.push_back(avPacket.pts);
+        }
         if (m_subStreamIndex.find(avPacket.stream_index) != m_subStreamIndex.end())
             m_subMuxer->muxPacket(avPacket);
         else
@@ -1333,6 +1469,7 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     stopWatch.reset();
     if (const int sig = stopSignal(); sig != 0)
         THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(sig) << " before it was finished.")
+    warnSubtitlesOutsideVideo(subtitleTimes, videoFrom, videoTo);
 
     // Everything is read. What follows can take a while on a large output and can still fail, so the progress line
     // stays below 100 percent (METADemuxer::updateReport) and this says what is going on.
@@ -1988,7 +2125,7 @@ void MuxerManager::parseMuxOpt(const string& opts)
         }
     }
     // --inner-only works out the zeros at each layer break itself, from the disc and the data, so a guard given by
-    // hand on the same line is one of two answers to one question. It was decided (12 Oct) that on a meta line the two
+    // hand on the same line is one of two answers to one question. On a meta line the two
     // exclude each other and the job ends before anything is written, naming both, as the window's tick already does
     // by greying the guard boxes. The mux printed one line saying the guard is not used and went on with rc 0, so a
     // script that asked for a 64 MB guard got another padding without an error. --bdmv-to-iso keeps taking both, as
@@ -2004,7 +2141,7 @@ void MuxerManager::parseMuxOpt(const string& opts)
                                                 "the layer break from the size of the disc. Remove one of the two. "
                                                 "Nothing has been written.")
     }
-    // Decided 27 Oct: a guard given by size is written, and the line says the other option is not used.
+    // A guard given by size is written, and the line says the other option is not used.
     if (m_noLayerBreakGuard && (m_layerBreakGuardMB >= 0 || m_layerBreakGuardBeforeMB >= 0))
         LTRACE(LT_WARN, 2,
                "Warning: --no-layer-break-guard and a guard size are both given; the guard of the size given is "
@@ -2282,6 +2419,21 @@ static int64_t padRateOf(const int64_t given, const int64_t maxRate, const int64
 bool MuxerManager::paddedLengthUnknown()
 {
     return padRateOf(m_padRateGiven, m_padMaxRate, m_padMinRate) > 0 && paddedOutputSize() == 0;
+}
+
+bool MuxerManager::splitWritesParts(const bool matroska)
+{
+    if (m_isoSplitBytes > 0 || m_isoSplitTicks > 0)
+        return true;
+    if (!m_isoSplitChapters)
+        return false;
+    if (matroska)
+        return true;
+    // as preinitMux hands the chapters to the muxer, and TSMuxer::setChapters drops a mark at the start
+    if (!m_chapters.empty())
+        return std::any_of(m_chapters.begin(), m_chapters.end(), [](const double seconds) { return seconds > 0.0; });
+    const std::vector<AVChapter> source = sourceChapters();
+    return std::any_of(source.begin(), source.end(), [](const AVChapter& chapter) { return chapter.start > 0; });
 }
 
 int64_t MuxerManager::paddedOutputSize()

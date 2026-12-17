@@ -952,8 +952,18 @@ bool readClipEntryPoints(const std::string& clpiFileName, int& videoPid, std::ve
             uint32_t coarse = 0, coarseSpn = 0, nextFine = fineCount;
             if (!be(one + 4 + 8 * c, 4, coarse) || !be(one + 8 + 8 * c, 4, coarseSpn))
                 return false;
+            // The fine entries of a coarse entry run up to those of the next one, so the coarse entries of a map point
+            // into the fine ones in order. Where the next one points back, the fine entries would be read again for
+            // each pair (65535 coarse entries over 262143 fine ones: billions of entry points). No such map is read.
             if (c + 1 < coarseCount && be(one + 4 + 8 * (c + 1), 4, v))
+            {
                 nextFine = v >> 14;
+                if (nextFine < coarse >> 14)
+                {
+                    points.clear();
+                    return false;
+                }
+            }
             for (uint32_t f = coarse >> 14; f < nextFine && f < fineCount; ++f)
             {
                 uint32_t fine = 0;
@@ -1462,8 +1472,7 @@ MPLSParser::MPLSParser()
       OUT_time(0),
       m_m2tsOffset(0),
       isDependStreamExist(false),
-      mvc_base_view_r(false),
-      subPath_type(0)
+      mvc_base_view_r(false)
 {
     number_of_primary_video_stream_entries = 0;
     number_of_primary_audio_stream_entries = 0;
@@ -1643,6 +1652,11 @@ int MPLSParser::composeUHD_metadata(uint8_t* buffer, const int bufferSize, const
 
 int MPLSParser::compose(uint8_t* buffer, int bufferSize, const DiskType dt)
 {
+    // ** EACH SUB PATH HAS ITS OWN TYPE. **
+    // One type was kept for all sub paths, set by the last video in PID order. With a picture-in-picture video beside a
+    // Dolby Vision enhancement layer, both sub paths were written as picture-in-picture, and both stream entries named
+    // the first one. Now each sub path is written with its own type, in PID order: the enhancement layer's first, then
+    // one for each picture-in-picture video, and each stream entry names the sub path of its kind.
     for (const MPLSStreamInfo& si : m_streamInfo)
     {
         const StreamType stream_coding_type = si.stream_coding_type;
@@ -1651,12 +1665,12 @@ int MPLSParser::compose(uint8_t* buffer, int bufferSize, const DiskType dt)
             if (si.isSecondary)
             {
                 number_of_SubPaths++;
-                subPath_type = 7;  // PIP not fully implemented yet
+                m_subPathTypes.push_back(7);  // PIP not fully implemented yet
             }
             else if (si.isDvEnhancement)
             {
                 number_of_SubPaths++;
-                subPath_type = 10;
+                m_subPathTypes.push_back(10);
             }
         }
     }
@@ -1701,7 +1715,7 @@ int MPLSParser::compose(uint8_t* buffer, int bufferSize, const DiskType dt)
         const MPLSStreamInfo& mainStreamInfo = getMainStream();
         vector<ExtDataBlockInfo> blockVector;
 
-        if (number_of_SubPaths > 0 && subPath_type == 7)
+        if (std::find(m_subPathTypes.begin(), m_subPathTypes.end(), 7) != m_subPathTypes.end())
         {
             bufferSize = composePip_metadata(buff, sizeof(buff), mainStreamInfo.m_index);
             const ExtDataBlockInfo extDataBlock(buff, bufferSize, 1, 1);
@@ -1788,6 +1802,27 @@ void MPLSParser::UO_mask_table(BitStreamReader& reader)
     reader.skipBits(32);  // UO_mask_table;
     reader.skipBits(32);  // UO_mask_table cont;
 }
+
+namespace
+{
+// ** A PART OF A PLAYLIST IS LEFT BY ITS OWN LENGTH. ** A play item, a stream entry and its attributes each begin with
+// their length, and the next one begins after it. They were left where their reading ended: an entry of a type or a
+// coding that is not read, a length longer than what is read, or bytes after the stream table of a play item put
+// everything after it out of step. The reader is moved on to the end the length gives. A length shorter than what
+// was read, or than `minLength` (the fixed part every such part has), or one that reaches past `limit` (the bit
+// where the part that holds it ends, -1 for the end of the data) or past the data, is damage: the part is left as it
+// was read. The move is made from where the reader is, so the time stays in step with the size of the data.
+void leavePart(BitStreamReader& reader, const int start, const int length, const int minLength, const int limit)
+{
+    const int64_t now = reader.getBitsCount();
+    const int64_t dataEnd = now + static_cast<int64_t>(reader.getBitsLeft());
+    const int64_t end = start + static_cast<int64_t>(length) * 8;
+    if (length < minLength || end <= now ||
+        end > (limit < 0 ? dataEnd : (std::min)(dataEnd, static_cast<int64_t>(limit))))
+        return;
+    reader.skipBits(static_cast<unsigned>(end - now));
+}
+}  // namespace
 
 void MPLSParser::parsePlayList(uint8_t* buffer, const int len)
 {
@@ -2031,8 +2066,7 @@ void MPLSParser::dropContradictingPlayItems()
         // This used to be done only when the list was exactly as long as the play items, a test
         // from when it was a flat list. A sub play item naming a play item that does not exist, or
         // a last play item that none names, made the lengths differ; the erase was then skipped,
-        // and every play item after the dropped one got the dependent clip of the one before it
-        // (T2-F1).
+        // and every play item after the dropped one got the dependent clip of the one before it.
         if (index < m_mvcFiles.size())
             m_mvcFiles.erase(m_mvcFiles.begin() + index);
 
@@ -2326,12 +2360,12 @@ void MPLSParser::composePlayList(BitStreamWriter& writer)
     const MPLSStreamInfo& dependStreamInfo = mainStreamInfo;
 
     // One SubPath() for each sub path the count above declares. Each one already holds a sub play item for every play
-    // item (composeSubPath), and the stream entries name sub path 0. The loop ran to number_of_SubPaths times the
-    // number of play items, so a disc split into several clips, with picture-in-picture or a Dolby Vision
-    // enhancement layer, had as many SubPath() structures as clips under a count of 1.
+    // item (composeSubPath), and the stream entries name the sub path of their kind. The loop ran to
+    // number_of_SubPaths times the number of play items, so a disc split into several clips, with picture-in-picture
+    // or a Dolby Vision enhancement layer, had as many SubPath() structures as clips under a count of 1.
     for (size_t SubPath_id = 0; SubPath_id < static_cast<size_t>(number_of_SubPaths); SubPath_id++)
     {
-        composeSubPath(writer, SubPath_id, dependStreamInfo.m_index, subPath_type);  // pip
+        composeSubPath(writer, SubPath_id, dependStreamInfo.m_index, m_subPathTypes[SubPath_id]);
     }
 
     *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
@@ -2345,8 +2379,8 @@ void MPLSParser::composeSubPath(BitStreamWriter& writer, const size_t subPathNum
     const int beforeCount = writer.getBitsCount() / 8;
 
     writer.putBits(8, 0);     // reserved_for_future_use
-    writer.putBits(8, type);  // SubPath_type = 7 (In-mux and Synchronous type of Picture-in-Picture), 5
-                              // - MVC depend stream
+    writer.putBits(8, type);  // SubPath_type: 7 picture in picture (in-mux, synchronous), 10 Dolby Vision layer;
+                              // the second view of 3D is type 8, in the extension
     writer.putBits(15, 0);    // reserved_for_future_use
     writer.putBits(1, 0);     // is_repeat_SubPath = false
     writer.putBits(8, 0);     // reserved_for_future_use
@@ -2447,9 +2481,9 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
             writer.putBits(16, i);  // ref_to_PlayItem_id
             writer.putBits(8, k);   // ref_to_secondary_video_stream_id
             writer.putBits(8, 0);   // reserved_for_future_use
-            // pip_timeline_type == 1. Synchronous type of Picture-in-Picture
+            // pip_timeline_type 1, synchronous (pipLumma is never negative)
             writer.putBits(4, pipParams.lumma >= 0 ? 1 : 0);
-            writer.putBit(1);       // is_luma_key = 0
+            writer.putBit(1);       // is_luma_key = 1: the key is always written
             writer.putBit(1);       // trick_playing_flag. keep PIP windows when tricking
             writer.putBits(10, 0);  // reserved_for_word_align
             writer.putBits(8, 0);   // reserved_for_future_use
@@ -2648,8 +2682,8 @@ void MPLSParser::parseSubPathEntryExtension(uint8_t* data, const uint32_t dataLe
                 // The dependent-view clips used to go into one flat list, every sub play item's clip and
                 // every extra clip entry of a multi-clip sub play item alike, and the list is read by play
                 // item index. With extra entries (3D with angles), or sub play items that are not one per
-                // play item, every later play item would have got another play item's dependent clip
-                // (T2-F1). Each play item now gets the clip of the sub play item that names it in its
+                // play item, every later play item would have got another play item's dependent clip.
+                // Each play item now gets the clip of the sub play item that names it in its
                 // sync_PlayItem_id. The extra entries are the other angles' clips; the main path is read at
                 // its first angle, so the first clip is the one that goes with it.
                 const auto subPlayItems = reader.getBits<uint8_t>(8);
@@ -2780,7 +2814,8 @@ void MPLSParser::composeExtensionData(BitStreamWriter& writer, const vector<ExtD
 void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
 {
     MPLSPlayItem newItem;
-    reader.skipBits(16);  // length
+    const int itemLength = reader.getBits<int>(16);
+    const int itemStart = reader.getBitsCount();
     char clip_Information_file_name[6];
     char clip_codec_identifier[5];
     CLPIStreamInfo::readString(clip_Information_file_name, reader, 5);
@@ -2818,6 +2853,7 @@ void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
         }
     }
     STN_table(reader, PlayItem_id);
+    leavePart(reader, itemStart, itemLength, 0, -1);
 }
 
 void MPLSParser::composePlayItem(BitStreamWriter& writer, const size_t playItemNum,
@@ -3100,7 +3136,12 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
     }
 
     // secondary video
-    int secondaryVNum = 0;
+    const auto firstOf = [this](const int type)
+    {
+        const auto it = std::find(m_subPathTypes.begin(), m_subPathTypes.end(), type);
+        return it == m_subPathTypes.end() ? 0 : static_cast<int>(it - m_subPathTypes.begin());
+    };
+    int secondaryVNum = firstOf(7);
     for (auto& i : streamInfo)
     {
         const StreamType stream_coding_type = i.stream_coding_type;
@@ -3141,7 +3182,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
         if (isVideoStreamType(stream_coding_type) && i.isDvEnhancement)
         {
             i.type = 4;
-            i.composeStreamEntry(writer, PlayItem_id);
+            i.composeStreamEntry(writer, PlayItem_id, firstOf(10));
             i.composeStreamAttributes(writer);
         }
     }
@@ -3154,7 +3195,10 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
 
 void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
 {
-    reader.skipBits(32);  // length, reserved_for_future_use
+    // the entries are read inside the table, which ends where its length says
+    const int tableStart = reader.getBitsCount() + 16;
+    const int tableEnd = tableStart + reader.getBits<int>(16) * 8;
+    reader.skipBits(16);  // reserved_for_future_use
     number_of_primary_video_stream_entries = reader.getBits<uint8_t>(8);
     number_of_primary_audio_stream_entries = reader.getBits<uint8_t>(8);
     number_of_PG_textST_stream_entries = reader.getBits<uint8_t>(8);
@@ -3183,16 +3227,16 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
          primary_video_stream_id++)
     {
         MPLSStreamInfo streamInfo;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
     for (int primary_audio_stream_id = 0; primary_audio_stream_id < number_of_primary_audio_stream_entries;
          primary_audio_stream_id++)
     {
         MPLSStreamInfo streamInfo;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
 
@@ -3206,16 +3250,16 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
         // that follow those of the ordinary entries). They were read as ordinary subtitles, and offered and written
         // as ones, numbered after the film's own.
         streamInfo.isPiP = PG_textST_stream_id >= number_of_PG_textST_stream_entries;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
 
     for (int IG_stream_id = 0; IG_stream_id < number_of_IG_stream_entries; IG_stream_id++)
     {
         MPLSStreamInfo streamInfo;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
 
@@ -3224,8 +3268,8 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
     {
         MPLSStreamInfo streamInfo;
         streamInfo.isSecondary = true;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
 
         const auto number_of_primary_audio_ref_entries = reader.getBits<uint8_t>(8);
@@ -3243,8 +3287,8 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
     {
         MPLSStreamInfo streamInfo;
         streamInfo.isSecondary = true;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
 
         const auto number_of_secondary_audio_ref_entries = reader.getBits<uint8_t>(8);
@@ -3270,8 +3314,8 @@ void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)
          DV_video_stream_id++)
     {
         MPLSStreamInfo streamInfo;
-        streamInfo.parseStreamEntry(reader);
-        streamInfo.parseStreamAttributes(reader);
+        streamInfo.parseStreamEntry(reader, tableEnd);
+        streamInfo.parseStreamAttributes(reader, tableEnd);
         m_stnTables[PlayItem_id].streams.push_back(streamInfo);
     }
 }
@@ -3481,9 +3525,10 @@ MPLSStreamInfo::~MPLSStreamInfo()
     delete rightEye;
 }
 
-void MPLSStreamInfo::parseStreamEntry(BitStreamReader& reader)
+void MPLSStreamInfo::parseStreamEntry(BitStreamReader& reader, const int limit)
 {
-    reader.skipBits(8);  // length
+    const int length = reader.getBits<int>(8);
+    const int start = reader.getBitsCount();
     type = reader.getBits<uint8_t>(8);
     if (type == 1)
     {
@@ -3505,6 +3550,7 @@ void MPLSStreamInfo::parseStreamEntry(BitStreamReader& reader)
         reader.skipBits(32);
         reader.skipBits(8);
     }
+    leavePart(reader, start, length, 9, limit);  // 9 bytes: every type this reads
 }
 
 void MPLSStreamInfo::composePGS_SS_StreamEntry(BitStreamWriter& writer, const size_t entryNum) const
@@ -3556,14 +3602,14 @@ void MPLSStreamInfo::composeStreamEntry(BitStreamWriter& writer, size_t entryNum
     }
     else if (type == 3)
     {
-        writer.putBits(8, subPathID);  // ref_to_SubPath_id. constant subPathID == 0
+        writer.putBits(8, subPathID);  // ref_to_SubPath_id
         writer.putBits(16, streamPID);
         writer.putBits(32, 0);
         writer.putBits(8, 0);
     }
     else if (type == 4)
     {
-        writer.putBits(8, 0);
+        writer.putBits(8, subPathID);  // ref_to_SubPath_id
         writer.putBits(16, streamPID);
         writer.putBits(32, 0);
         writer.putBits(8, 0);
@@ -3573,9 +3619,10 @@ void MPLSStreamInfo::composeStreamEntry(BitStreamWriter& writer, size_t entryNum
     *lengthPos = static_cast<uint8_t>(writer.getBitsCount() / 8 - initPos);
 }
 
-void MPLSStreamInfo::parseStreamAttributes(BitStreamReader& reader)
+void MPLSStreamInfo::parseStreamAttributes(BitStreamReader& reader, const int limit)
 {
-    reader.skipBits(8);  // length
+    const int length = reader.getBits<int>(8);
+    const int start = reader.getBitsCount();
     stream_coding_type = static_cast<StreamType>(reader.getBits(8));
     if (isVideoStreamType(stream_coding_type))
     {
@@ -3601,6 +3648,11 @@ void MPLSStreamInfo::parseStreamAttributes(BitStreamReader& reader)
         character_code = reader.getBits<uint8_t>(8);
         CLPIStreamInfo::readString(language_code, reader, 3);
     }
+    // The attributes are left by their length (leavePart). An entry of a coding that is none of these was left after
+    // its coding byte, so every entry after it in the table was read four bytes late: a track listed behind it had no
+    // PID, or another one, and lost its language. A length that reaches past the stream table, or one shorter than
+    // the 5 bytes of every coding this reads, is not followed.
+    leavePart(reader, start, length, 5, limit);
 }
 
 void MPLSStreamInfo::composeStreamAttributes(BitStreamWriter& writer)

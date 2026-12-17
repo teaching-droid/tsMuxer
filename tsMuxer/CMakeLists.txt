@@ -32,6 +32,7 @@ add_executable (tsmuxer
   bitStream.cpp
   bitmapSubtitles.cpp
   blurayHelper.cpp
+  burstUnpacker.cpp
   chapterFile.cpp
   bufferedFileReader.cpp
   bufferedFileWriter.cpp

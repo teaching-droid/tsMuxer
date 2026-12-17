@@ -9,12 +9,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <stdexcept>
 
+#include "vod_common.h"
 #include "zlib.h"
 
 namespace sample
@@ -64,6 +67,16 @@ std::FILE* openFile(const std::string& name, const bool write)
     return _wfopen(toWide(windowsPath(name)).data(), write ? L"wb" : L"rb");
 #else
     return std::fopen(name.c_str(), write ? "wb" : "rb");
+#endif
+}
+
+// the name for std::filesystem, as openFile opens it (a long path on Windows with its prefix)
+std::filesystem::path fsName(const std::string& name)
+{
+#ifdef _WIN32
+    return {toWide(windowsPath(name)).data()};
+#else
+    return {name};
 #endif
 }
 
@@ -174,10 +187,13 @@ class Source
 class Target
 {
    public:
-    explicit Target(const std::string& name) : m_file(openFile(name, true))
+    // shown: the name the error gives, when it is not name (the zip, written under a temporary name). The error has
+    // the system's reason: a zip that could not be written was refused without one.
+    explicit Target(const std::string& name, const std::string& shown = std::string()) : m_file(openFile(name, true))
     {
-        if (m_file == nullptr)
-            throw OutputError("The file " + name + " cannot be written.");
+        if (const int error = errno; m_file == nullptr)
+            throw OutputError("The file " + (shown.empty() ? name : shown) +
+                              " cannot be written: " + std::strerror(error) + ".");
     }
     ~Target()
     {
@@ -188,6 +204,8 @@ class Target
     Target& operator=(const Target&) = delete;
     void write(const uint8_t* data, const size_t n)
     {
+        if (stopSignal() != 0)  // a stop request (main.cpp watches it in the sample mode): the zip is not finished
+            throw OutputError("The sample was stopped before it was written.");
         if (n > 0 && std::fwrite(data, 1, n, m_file) != n)
             throw OutputError("The sample cannot be written: the disc may be full.");
         m_written += static_cast<int64_t>(n);
@@ -251,15 +269,19 @@ int64_t bisect(const int64_t size, const int64_t target, const int64_t step,
 
 struct TsLayout
 {
-    int packet = 0;  // 188, or 192 with the 4 byte time code of a Blu-ray clip in front
-    int sync = 0;    // the place of 0x47 in a packet
+    // 188, 192 with the 4 byte time code of a Blu-ray clip in front, or 204 with 16 bytes of error correction after it
+    int packet = 0;
+    int sync = 0;  // the place of 0x47 in a packet
     int64_t first = 0;
 };
 
+// ** A TRANSPORT STREAM OF 204-BYTE PACKETS IS CUT AS ANY. ** Such a file, which tsMuxeR reads since 4.0.0, was not
+// known here: a sample of it was refused, as "tsMuxeR does not know where a reader can begin in a file of this kind".
+// Its packets are looked for after those of 188 and 192 bytes, and the cut steps by its packet as for them.
 bool tsLayout(const Source& src, TsLayout& ts)
 {
-    const Bytes b = src.read(0, 192 * 8);
-    for (const int packet : {188, 192})
+    const Bytes b = src.read(0, 192 * 8);  // five packets of 204 from any byte of the first end before byte 1020
+    for (const int packet : {188, 192, 204})
         for (int64_t first = 0; first < packet; ++first)
         {
             const int sync = packet == 192 ? 4 : 0;
@@ -319,7 +341,9 @@ void cutTs(const Request& r, const Source& src, Target& out, Result& res)
     TsLayout ts;
     if (!tsLayout(src, ts))
         throw std::runtime_error("The source looked like a transport stream, but its packets were not found.");
-    res.kind = ts.packet == 192 ? "M2TS (192 byte packets)" : "MPEG-TS (188 byte packets)";
+    res.kind = ts.packet == 192   ? "M2TS (192 byte packets)"
+               : ts.packet == 204 ? "MPEG-TS (204 byte packets)"
+                                  : "MPEG-TS (188 byte packets)";
     int64_t atByte = 0;
     if (r.take == Take::At)
     {
@@ -1156,6 +1180,7 @@ enum class EsKind
 {
     H264,
     Hevc,
+    Vvc,
     Mpeg2,
     Vc1,
     Ac3,
@@ -1173,6 +1198,8 @@ EsKind esKindOf(const std::string& ext)
         return EsKind::H264;
     if (ext == ".265" || ext == ".h265" || ext == ".hevc" || ext == ".hvc")
         return EsKind::Hevc;
+    if (ext == ".266" || ext == ".h266" || ext == ".vvc")
+        return EsKind::Vvc;
     if (ext == ".m2v" || ext == ".mpv" || ext == ".m1v")
         return EsKind::Mpeg2;
     if (ext == ".vc1")
@@ -1204,6 +1231,8 @@ bool esEntry(const EsKind kind, const uint8_t* p, const size_t n)
         return code && (p[3] & 0x1F) == 7;
     case EsKind::Hevc:
         return code && (p[3] >> 1 & 0x3F) == 32;
+    case EsKind::Vvc:  // a VPS, or the SPS of a stream without one (the type in the second byte, of layer 0)
+        return code && (p[3] & 0x3F) == 0 && ((p[4] >> 3) == 14 || (p[4] >> 3) == 15);
     case EsKind::Mpeg2:
         return code && p[3] == 0xB3;
     case EsKind::Vc1:
@@ -1261,9 +1290,14 @@ double constantByteRate(const EsKind kind, const Bytes& b)
     return 0;
 }
 
+// ** VVC ON ITS OWN IS CUT AS HEVC IS. ** A .vvc or .266 file, which tsMuxeR reads, was refused as "a file of this
+// kind" the cutter did not know. It begins at its VPS (or its SPS where it has no VPS), or at a key picture with the
+// parameter sets of the start put in front, and ends before a picture (its delimiter, its picture header, or a slice
+// that carries one), as an HEVC stream does.
 void cutEs(const Request& r, const Source& src, Target& out, Result& res, const EsKind kind)
 {
-    const bool video = kind == EsKind::H264 || kind == EsKind::Hevc || kind == EsKind::Mpeg2 || kind == EsKind::Vc1;
+    const bool video = kind == EsKind::H264 || kind == EsKind::Hevc || kind == EsKind::Vvc || kind == EsKind::Mpeg2 ||
+                       kind == EsKind::Vc1;
     res.kind = video ? "a video stream on its own" : "a sound stream on its own";
     if (kind == EsKind::Other)
         throw std::runtime_error(
@@ -1294,16 +1328,19 @@ void cutEs(const Request& r, const Source& src, Target& out, Result& res, const 
     Bytes params;  // the parameter sets of the start of the file, put in front of a key picture that has none
     if (start > 0)
     {
-        // Where a reader can begin: a sequence's parameters (or a frame of sound) after the place. H.264 and HEVC that
-        // give their parameter sets at the start of the file only, as many encoders write them, begin at a key picture
-        // after the place, with the parameter sets of the start put in front. Near the end of a file, where neither
-        // comes after the place, the last one before it: parameters within a sample's length, else a key picture.
+        // Where a reader can begin: a sequence's parameters (or a frame of sound) after the place. H.264, HEVC and VVC
+        // that give their parameter sets at the start of the file only, as many encoders write them, begin at a key
+        // picture after the place, with the parameter sets of the start put in front. Near the end of a file, where
+        // neither comes after the place, the last one before it: parameters within a sample's length, else a key
+        // picture.
         const auto isEntry = [kind](const uint8_t* p, size_t n) { return esEntry(kind, p, n); };
-        const bool keyForm = kind == EsKind::H264 || kind == EsKind::Hevc;
+        const bool keyForm = kind == EsKind::H264 || kind == EsKind::Hevc || kind == EsKind::Vvc;
         const auto isKey = [kind](const uint8_t* p, size_t n)
         {
             if (n < 6 || p[0] != 0 || p[1] != 0 || p[2] != 1)
                 return false;
+            if (kind == EsKind::Vvc)  // an IDR or CRA picture (7 to 9) of layer 0
+                return (p[3] & 0x3F) == 0 && (p[4] >> 3) >= 7 && (p[4] >> 3) <= 9;
             return kind == EsKind::H264 ? (p[3] & 0x1F) == 5 : ((p[3] >> 1 & 0x3F) >= 16 && (p[3] >> 1 & 0x3F) <= 21);
         };
         int64_t entry = src.find(start, 16 << 20, 16, isEntry);
@@ -1319,15 +1356,17 @@ void cutEs(const Request& r, const Source& src, Target& out, Result& res, const 
         if (atKey)
         {
             // the parameter sets: what comes before the first picture of the file
-            const int64_t firstSlice = src.find(0, 4 << 20, 6,
-                                                [kind](const uint8_t* p, size_t n)
-                                                {
-                                                    if (n < 6 || p[0] != 0 || p[1] != 0 || p[2] != 1)
-                                                        return false;
-                                                    const int t =
-                                                        kind == EsKind::H264 ? (p[3] & 0x1F) : (p[3] >> 1 & 0x3F);
-                                                    return kind == EsKind::H264 ? (t >= 1 && t <= 5) : t <= 21;
-                                                });
+            const int64_t firstSlice =
+                src.find(0, 4 << 20, 6,
+                         [kind](const uint8_t* p, size_t n)
+                         {
+                             if (n < 6 || p[0] != 0 || p[1] != 0 || p[2] != 1)
+                                 return false;
+                             const int t = kind == EsKind::H264  ? (p[3] & 0x1F)
+                                           : kind == EsKind::Vvc ? (p[4] >> 3)
+                                                                 : (p[3] >> 1 & 0x3F);
+                             return kind == EsKind::H264 ? (t >= 1 && t <= 5) : t <= (kind == EsKind::Vvc ? 11 : 21);
+                         });
             if (firstSlice <= 0 || src.find(0, firstSlice, 16, isEntry) < 0)
                 throw std::runtime_error(
                     "The stream gives no parameter sets before its first picture, so a part of "
@@ -1353,6 +1392,9 @@ void cutEs(const Request& r, const Source& src, Target& out, Result& res, const 
                   (kind == EsKind::Hevc &&
                    ((tail[i + 3] >> 1 & 0x3F) == 35 ||
                     ((tail[i + 3] >> 1 & 0x3F) <= 21 && i + 5 < tail.size() && (tail[i + 5] & 0x80)))) ||
+                  (kind == EsKind::Vvc && i + 5 < tail.size() && (tail[i + 3] & 0x3F) == 0 &&
+                   ((tail[i + 4] >> 3) == 19 || (tail[i + 4] >> 3) == 20 ||
+                    ((tail[i + 4] >> 3) <= 11 && (tail[i + 5] & 0x80)))) ||
                   (kind == EsKind::Mpeg2 && tail[i + 3] == 0x00))))
             {
                 end = back + static_cast<int64_t>(i);
@@ -1371,6 +1413,275 @@ void cutEs(const Request& r, const Source& src, Target& out, Result& res, const 
                                                   : ", from a key picture")
                    : "") +
         (end < src.size() ? std::string(video ? ", up to the start of a picture" : ", up to a frame") : "") + ".");
+}
+
+// ---- AV1 on its own (.obu) and IVF (AV1, VP8, VP9) ----
+
+// leb128 at b[at]: the value, and in len its bytes; -1 where it does not end within 8 bytes or the data
+int64_t leb128(const Bytes& b, const size_t at, size_t& len)
+{
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8 && at + i < b.size(); ++i)
+    {
+        v |= static_cast<uint64_t>(b[at + i] & 0x7F) << (7 * i);
+        if (!(b[at + i] & 0x80))
+        {
+            len = i + 1;
+            return v > (uint64_t{1} << 40) ? -1 : static_cast<int64_t>(v);
+        }
+    }
+    return -1;
+}
+
+// One OBU of a temporal unit read in order, its header at b[at], its data at b[data]: 1 the unit begins a coded video
+// sequence (a sequence header before the first frame header, and that frame a key frame of temporal layer 0, shown
+// at once: show_existing_frame 0, frame_type KEY_FRAME, show_frame 1, the first bits of uncompressed_header; with a
+// reduced still picture header every frame is one), 0 it does not, -1 the next OBU decides
+int av1Opens(const Bytes& b, const size_t at, const size_t data, bool& sequence, bool& reduced)
+{
+    const int type = b[at] >> 3 & 0x0F;
+    if (type == 1)
+    {
+        sequence = true;
+        reduced = data < b.size() && (b[data] >> 3 & 1);  // seq_profile f(3), still_picture f(1), then this
+        return -1;
+    }
+    if (type != 3 && type != 4 && type != 6)
+        return -1;
+    const bool layer0 = !(b[at] & 0x04) || (at + 1 < b.size() && (b[at + 1] >> 5) == 0);  // temporal_id
+    return sequence && layer0 && (reduced || (data < b.size() && (b[data] & 0xF0) == 0x10)) ? 1 : 0;
+}
+
+// Whether the OBUs from b[at] on, in the low overhead form (each with its size), begin a coded video sequence
+// (av1Opens): a temporal unit a reader can begin with
+bool obusOpenSequence(const Bytes& b, size_t at)
+{
+    bool sequence = false;
+    bool reduced = false;
+    while (at + 2 <= b.size() && !(b[at] & 0x80) && (b[at] & 0x02))
+    {
+        const size_t field = at + 1 + (b[at] >> 2 & 1);
+        size_t len = 0;
+        const int64_t size = leb128(b, field, len);
+        if (size < 0)
+            return false;
+        if (const int r = av1Opens(b, at, field + len, sequence, reduced); r >= 0)
+            return r == 1;
+        at = field + len + static_cast<size_t>(size);
+    }
+    return false;
+}
+
+// The same for a temporal unit of Annex B: its size, the size of its first frame unit, then each OBU behind
+// its length; an OBU there may carry its own size field as well
+bool annexBOpensSequence(const Bytes& b)
+{
+    size_t len = 0;
+    if (leb128(b, 0, len) < 0)
+        return false;
+    size_t at = len;
+    const int64_t frameUnit = leb128(b, at, len);
+    if (frameUnit < 0)
+        return false;
+    at += len;
+    bool sequence = false;
+    bool reduced = false;
+    for (const size_t end = at + static_cast<size_t>(frameUnit); at < end && at < b.size();)
+    {
+        const int64_t obu = leb128(b, at, len);
+        if (obu <= 0 || at + len >= b.size())
+            return false;
+        at += len;
+        size_t data = at + 1 + (b[at] >> 2 & 1);
+        if (b[at] & 0x02)
+        {
+            size_t sizeLen = 0;
+            if (leb128(b, data, sizeLen) < 0)
+                return false;
+            data += sizeLen;
+        }
+        if (const int r = av1Opens(b, at, data, sequence, reduced); r >= 0)
+            return r == 1;
+        at += static_cast<size_t>(obu);
+    }
+    return false;
+}
+
+// A key frame of VP8 or VP9, as VpxStreamReader::parseFrameHeader reads one: VP8 by the frame tag's
+// lowest bit and the start code 9D 01 2A; VP9 by its uncompressed header (frame_marker, profile, show_existing_frame 0,
+// frame_type 0, show_frame, error_resilient_mode, then the sync code 49 83 42)
+bool vpxKey(const Bytes& b, const bool vp9)
+{
+    if (!vp9)
+        return b.size() >= 10 && (b[0] & 1) == 0 && b[3] == 0x9D && b[4] == 0x01 && b[5] == 0x2A;
+    const auto bit = [&b](const size_t i) { return i / 8 < b.size() && (b[i / 8] >> (7 - i % 8) & 1) != 0; };
+    if (!bit(0) || bit(1))
+        return false;
+    size_t i = (bit(2) && bit(3)) ? 5 : 4;  // profile 3 has a reserved bit after the profile
+    if (bit(i) || bit(i + 1))
+        return false;
+    i += 4;
+    uint32_t sync = 0;
+    for (size_t k = 0; k < 24; ++k) sync = sync << 1 | (bit(i + k) ? 1 : 0);
+    return sync == 0x498342;
+}
+
+// ** AV1 AND IVF ARE CUT AT A KEY FRAME. ** An AV1 stream on its own (.obu) and an IVF file of AV1, VP8 or VP9, which
+// tsMuxeR reads, were refused as "a file of this kind" the cutter did not know. Neither has start codes to look for:
+// their units are found by their sizes from the first byte on, the temporal units of AV1 (from a temporal delimiter,
+// or in Annex B by their own sizes) and the frames of IVF. The sample begins at a unit a reader can begin with, one
+// that begins a coded video sequence (AV1: a sequence header and a key frame, av1Opens) or a key frame (VP8, VP9), and
+// ends before a unit. An IVF sample keeps the file header in front, its frame count set to the frames of the sample;
+// --at finds the time by the times of its frames.
+void cutAv1(const Request& r, const Source& src, Target& out, Result& res, const bool ivf)
+{
+    struct Unit
+    {
+        int64_t pos;
+        bool key;
+        double seconds;  // an IVF frame's time
+    };
+    std::vector<Unit> units;
+    int64_t pos = 0;
+    Bytes header;
+    if (ivf)
+    {
+        header = src.read(0, 32);
+        const std::string fourcc = header.size() >= 32 ? std::string(header.begin() + 8, header.begin() + 12) : "";
+        if (fourcc != "AV01" && fourcc != "VP80" && fourcc != "VP90")
+            throw std::runtime_error("The IVF file holds " + (fourcc.empty() ? std::string("no header") : fourcc) +
+                                     ", not AV1, VP8 or VP9, so no place a reader can begin at is known in it.");
+        res.kind = "IVF (" + fourcc + ")";
+        const auto headerLen = static_cast<int64_t>(header[6] | header[7] << 8);
+        if (headerLen < 32 || headerLen > src.size())
+            throw std::runtime_error("The header of the IVF file gives a length of " + std::to_string(headerLen) +
+                                     " bytes, which no IVF file has.");
+        const uint32_t rate = le32(header.data() + 16);
+        const uint32_t scale = le32(header.data() + 20);
+        header = src.read(0, headerLen);
+        for (pos = headerLen; pos + 12 <= src.size();)
+        {
+            const Bytes f = src.read(pos, 12 + 1024);  // the frame's first OBUs, metadata before the frame among them
+            const int64_t size = le32(f.data());
+            if (size <= 0 || pos + 12 + size > src.size())
+                break;  // a frame cut off at the end: not taken
+            const Bytes data(f.begin() + 12, f.end());
+            uint64_t pts = 0;
+            for (int i = 11; i >= 4; --i) pts = pts << 8 | f[static_cast<size_t>(i)];
+            units.push_back({pos, fourcc == "AV01" ? obusOpenSequence(data, 0) : vpxKey(data, fourcc == "VP90"),
+                             rate ? static_cast<double>(pts) * scale / rate : 0.0});
+            pos += 12 + size;
+        }
+    }
+    else
+    {
+        res.kind = "an AV1 stream on its own";
+        const Bytes h = src.read(0, 64);
+        const bool lowOverhead =
+            !h.empty() && !(h[0] & 0x80) && (h[0] & 0x02) && ((h[0] >> 3 & 0x0F) == 2 || (h[0] >> 3 & 0x0F) == 1);
+        bool anyDelimiter = false;
+        std::vector<Unit> sequences;  // where a stream without temporal delimiters gives its sequence headers
+        // what a unit is judged by: its first OBUs, metadata before the frame among them
+        constexpr int64_t LOOK = 1024;
+        while (pos < src.size())
+        {
+            const Bytes b = src.read(pos, lowOverhead ? 16 : LOOK);
+            size_t len = 0;
+            if (lowOverhead)
+            {
+                if (b.size() < 2 || (b[0] & 0x80) || !(b[0] & 0x02))
+                    break;
+                const int type = b[0] >> 3 & 0x0F;
+                const size_t field = 1 + (b[0] >> 2 & 1);
+                const int64_t size = leb128(b, field, len);
+                if (size < 0 || pos + static_cast<int64_t>(field + len) + size > src.size())
+                    break;
+                if (type == 2)
+                {
+                    anyDelimiter = true;
+                    units.push_back({pos, obusOpenSequence(src.read(pos, LOOK), 0), 0});
+                }
+                else if (type == 1)
+                    sequences.push_back({pos, obusOpenSequence(src.read(pos, LOOK), 0), 0});
+                pos += static_cast<int64_t>(field + len) + size;
+            }
+            else
+            {
+                const int64_t size = leb128(b, 0, len);
+                if (size <= 0 || pos + static_cast<int64_t>(len) + size > src.size())
+                    break;
+                units.push_back({pos, annexBOpensSequence(b), 0});
+                pos += static_cast<int64_t>(len) + size;
+            }
+        }
+        if (lowOverhead && !anyDelimiter)
+            units = sequences;
+        if (units.empty())
+            throw std::runtime_error(
+                "The AV1 stream begins neither with OBUs that give their sizes nor with the temporal units of Annex B, "
+                "so no place a reader can begin at is known in it.");
+    }
+    const int64_t first = units.empty() ? pos : units.front().pos;
+    const int64_t room = r.maxBytes - static_cast<int64_t>(header.size());
+    int64_t atByte = first;
+    if (r.take == Take::At)
+    {
+        if (!ivf)
+            throw std::runtime_error(
+                "An AV1 stream on its own holds no times, so a time cannot be found in it. Take its start or its "
+                "end, or a sample of the file it came from.");
+        for (const Unit& u : units)
+            if (u.seconds <= r.atSeconds)
+                atByte = u.pos;
+        res.lines.push_back("The time was found by the times of the frames: " + clock(r.atSeconds) + " is near byte " +
+                            std::to_string(atByte) + ".");
+    }
+    // the first unit a reader can begin with at or after the place, else the last one before it
+    const int64_t rough = r.take == Take::Start ? first : first + roughStart(r, src.size() - first, atByte - first);
+    const Unit* from = nullptr;
+    for (const Unit& u : units)
+        if (u.key && (from == nullptr || from->pos < rough))
+            from = &u;
+    if (from == nullptr)
+        throw std::runtime_error(ivf ? "The IVF file holds no key frame." : "The AV1 stream holds no sequence header.");
+    const int64_t start = from->pos;
+    // up to the last unit that ends within the sample; a first unit larger than the sample is cut short
+    int64_t end = start;
+    int frames = 0;
+    bool cutShort = false;
+    for (auto u = units.begin() + (from - units.data()); u != units.end(); ++u)
+    {
+        const int64_t next = u + 1 != units.end() ? (u + 1)->pos : pos;
+        if (next - start > room)
+        {
+            cutShort = frames == 0;
+            if (cutShort)
+            {
+                end = start + room;
+                frames = 1;
+            }
+            break;
+        }
+        end = next;
+        ++frames;
+    }
+    if (ivf)
+    {
+        putLe32(header.data() + 24, static_cast<uint32_t>(frames));
+        out.write(header);
+    }
+    out.copy(src, start, end);
+    res.lines.push_back(
+        (ivf ? "The file header (" + std::to_string(header.size()) + " bytes), its frame count set to the " +
+                   std::to_string(frames) + " frames of the sample, then bytes "
+             : std::string("Bytes ")) +
+        std::to_string(start) + " to " + std::to_string(end - 1) + " of the source (" + mb(end - start) + ")" +
+        (start > first ? std::string(ivf ? ", from a key frame" : ", from a temporal unit with a sequence header")
+                       : "") +
+        (cutShort    ? std::string(", the first unit cut short, as it is larger than the sample")
+         : end < pos ? std::string(ivf ? ", up to the start of a frame" : ", up to the start of a temporal unit")
+                     : "") +
+        ".");
 }
 
 // ---- the zip ----
@@ -1434,6 +1745,10 @@ Result cut(const Request& r, const std::string& target)
              std::memcmp(head.data() + 4, "free", 4) == 0 || std::memcmp(head.data() + 4, "wide", 4) == 0 ||
              std::memcmp(head.data() + 4, "mdat", 4) == 0)
         cutMp4(r, src, out, res);
+    else if (std::memcmp(head.data(), "DKIF", 4) == 0)
+        cutAv1(r, src, out, res, true);
+    else if (ext == ".obu" || ext == ".av1")
+        cutAv1(r, src, out, res, false);
     else
         cutEs(r, src, out, res, esKindOf(ext));
     out.close();
@@ -1444,8 +1759,59 @@ Result cut(const Request& r, const std::string& target)
 
 void writeZip(const std::string& zipName, const std::vector<std::pair<std::string, std::string>>& entries)
 {
+    // ** THE ZIP TAKES ITS NAME WHEN IT IS COMPLETE. ** It was written under its own name from the first byte: a run
+    // that was stopped or ended while writing it left a cut-off zip under that name, in the place of a zip that was
+    // there before. It is written beside it, under the temporary name every unfinished output has, and put in its
+    // place at the end; a zip that was there stays until then. An error names the zip, not the temporary name.
+    // ** A ZIP NAMED BY A LINK IS WRITTEN WHERE THE LINK POINTS. ** Renamed into its place, a zip whose name was a
+    // symbolic link replaced the link with a plain file, and the file the link pointed to kept the old zip; written
+    // under its own name, it had gone through the link. It is written beside the file the link points to (there or
+    // not) and takes its place; the link stays. The place is the one its lock lies beside (saveSrtWrittenName).
+    const std::string place = saveSrtWrittenName(zipName);
+    const std::string tmpName = saveSrtTempName(zipName);  // of the same place, with no second look at it
+    const std::filesystem::path tmpPath = fsName(tmpName);
+    // ** THE ZIP'S FOLDER IS MADE, AS A MUX MAKES ITS OUTPUT'S. ** A zip named in a folder that is not there was
+    // refused after the whole cut, without a reason, where a mux into such a name makes the folder. The folders that
+    // are not there are made, and those of them that are empty go again when the zip fails. Not those of a link's
+    // file, which is not written through a folder that is not there.
+    std::vector<std::filesystem::path> madeFolders;
+    {
+        std::error_code ec;
+        for (std::filesystem::path dir = fsName(zipName).parent_path();
+             !dir.empty() && !std::filesystem::exists(dir, ec) && !ec; dir = dir.parent_path())
+        {
+            madeFolders.push_back(dir);
+            if (!dir.has_parent_path() || dir.parent_path() == dir)
+                break;
+        }
+        if (!madeFolders.empty() && !std::filesystem::create_directories(madeFolders.front(), ec) && ec)
+        {
+            std::string why = ec.message();
+            while (!why.empty() && (why.back() == '.' || why.back() == ' ')) why.pop_back();  // as some systems end it
+            for (const auto& dir : madeFolders)  // those it made before it failed
+                if (std::filesystem::is_directory(dir, ec) && std::filesystem::is_empty(dir, ec) && !ec)
+                    std::filesystem::remove(dir, ec);
+            throw OutputError("The file " + zipName + " cannot be written: " + why + ".");
+        }
+    }
+    struct RemoveUnfinished
+    {
+        const std::filesystem::path& path;
+        const std::vector<std::filesystem::path>& folders;
+        bool armed = true;
+        ~RemoveUnfinished()
+        {
+            std::error_code ec;
+            if (!armed)
+                return;
+            std::filesystem::remove(path, ec);
+            for (const auto& dir : folders)
+                if (std::filesystem::is_directory(dir, ec) && std::filesystem::is_empty(dir, ec) && !ec)
+                    std::filesystem::remove(dir, ec);
+        }
+    } unfinished{tmpPath, madeFolders};
     // PKWARE APPNOTE 6.3: a local header and the data of each file, then the central directory and its end
-    Target zip(zipName);
+    Target zip(tmpName, zipName);
     Bytes central;
     const std::time_t now = std::time(nullptr);
     std::tm tm{};
@@ -1518,5 +1884,10 @@ void writeZip(const std::string& zipName, const std::vector<std::pair<std::strin
     put16(end, 0);
     zip.write(end);
     zip.close();
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, fsName(place), ec);
+    if (ec)
+        throw OutputError("The file " + zipName + " cannot be written: " + ec.message());
+    unfinished.armed = false;
 }
 }  // namespace sample

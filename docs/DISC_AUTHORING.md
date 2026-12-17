@@ -16,11 +16,11 @@ jaminmc/tsMuxer. All of them are opt-in; the default behaviour is unchanged.
 | `--layer-break-guard=<MB>` | Zero-fill `<MB>` after each layer break (the start of the next layer, where discs are defect-prone), plus a proportional margin before it: one sixteenth of the after value (the 64:4 ratio of the original design), at least 4 MB. So 64 keeps the old 4 MB before, 288 gives 18 MB before. No file data lands on those sectors; the file that crosses the break (usually the movie) stays one logically contiguous UDF file, two extents around the gap, and plays through read-ahead without a pause. The zone is asymmetric on purpose: real-hardware testing showed the next-layer defect can reach about 35 MB while the tail of the previous layer is clean, so the budget goes where the defect is. Use `288` (the GUI default: covers the reported 35 to 258 MB defect zones and the shifted break of defect-managed discs). `0` aligns without filler. Off when not given. |
 | `--layer-break-guard-before=<MB>` | Optional. Size the zone BEFORE each break on its own, instead of the proportional default margin. The default is asymmetric because the measured defect sits at the start of the next layer, but some media are also weak just before the break, so this lets you pad both sides. Leave unset to keep the asymmetric default. |
 | `--layer-break-lbn=<sector[,sector...]>` | Set the layer break sector(s). One value for BD-R/RE DL, two for 100 GB BD-R XL, three for 128 GB BD-R XL (see below). |
-| `--inner-only` | Keep the data on the inner part of every layer and fill the outer edge of the disc with zeros. A MUXOPT option for an `.iso` output, together with `--disc-size`, and an option of `--bdmv-to-iso`, with `--disc-size` there too. Each layer holds an even share at the centre of the disc: only the layer changes at the outer edge (the first and the third) are padded, and the second, at the centre, is not. On a direct mux the disc is muxed into a folder `<name>.tsmuxer-inner-<number>` beside the image first, and the image is laid out from it as `--bdmv-to-iso --inner-only --3d-single-copy --original-order` lays it out, so the drive needs room for both. The folder is removed at the end, and kept as an ordinary Blu-ray folder only when the finished image does not fit the disc. It replaces `--layer-break-guard`, and a MUXOPT line that gives both is refused. A single-layer disc has nothing to pad. |
+| `--inner-only` | Keep the data on the inner part of every layer and fill the outer edge of the disc with zeros. A MUXOPT option for an `.iso` output, together with `--disc-size`, and an option of `--bdmv-to-iso`, with `--disc-size` there too. Each layer holds an even share at the centre of the disc: only the layer changes at the outer edge (the first and the third) are padded, and the second, at the centre, is not. On a direct mux the disc is muxed into a folder `<name>.tsmuxer-inner-<number>` beside the image first, and the image is laid out from it as `--bdmv-to-iso --inner-only --3d-single-copy --original-order` lays it out, so the drive needs room for both. The folder is removed at the end, and kept as an ordinary Blu-ray folder `<name>.tsmuxer-inner` only when the finished image does not fit the disc: one for each image, as a later run whose image does not fit either puts its disc in that place (where it cannot, it is kept in a folder of its own, which the run names), and a run that makes the image says that the kept disc is still there. It replaces `--layer-break-guard`, and a MUXOPT line that gives both is refused. A single-layer disc has nothing to pad. |
 | `--constant-iso-hdr` | Also an option of `--bdmv-to-iso`: an image header that does not depend on the program version or the time, as in a MUXOPT line, so two builds of one folder can be compared byte for byte. |
 | `--meta-dir=<folder\|none>` | The disc's title and the pictures a player such as the PS3 shows (BDMV/META/DL), from this folder: `bdmt_eng.xml` and the like, with the pictures they name. Without it, a disc muxed from a Blu-ray disc keeps that disc's own; `none` writes none. Also an option of `--bdmv-to-iso`, where it replaces the folder's own. |
 | `--disc-size=<size>` with `--bdmv-to-iso` | Optional. The disc, as above; with its total Free Sectors (`24438784s`) it lets the layer-fit placement check that moving a file wholly past a break still fits on the disc. Without it a conservative capacity is derived from the break spacing. The GUI passes this automatically. `--disc-capacity=<sectors>`, the older name of this option, is still read. |
-| `--original-order` | Optional, `--bdmv-to-iso` only. Write the files in their numeric (playback) order instead of largest first; for seamless-branching discs whose many segments should stay close to their playback order. |
+| `--original-order` | Optional, `--bdmv-to-iso` only. Write the stream files in their numeric (playback) order instead of largest first (the navigation files always come first); for seamless-branching discs whose many segments should stay close to their playback order. |
 | `--no-layer-fit` | Optional, `--bdmv-to-iso` only. Disable the layer-fit placement (see below) and always split whichever file crosses the guard zone. |
 | `--3d-single-copy` | Optional, `--bdmv-to-iso` only. Store a 3D disc's video once instead of twice (see below). Off by default: without it the image is byte for byte what it has always been. |
 | `--keep-extra-files` | Optional, `--bdmv-to-iso` only. Copy everything at the top of the source folder into the image, not just `BDMV`, `CERTIFICATE` and `AACS`. Without it anything else there is skipped, each with a "skipping ..." line in the log: helper folders of ripping tools, cover art, and also the folders some discs keep beside `BDMV` for their BD-J features. For a faithful image of such a disc, use it. |
@@ -31,12 +31,12 @@ jaminmc/tsMuxer. All of them are opt-in; the default behaviour is unchanged.
 tsMuxeR --bdmv-to-iso [--layer-break-guard=<MB>] [--layer-break-lbn=<sector[,sector...]>] <BDMV_folder> <out.iso>
 ```
 
-Wraps an existing, unprotected BDMV folder into a UDF 2.50 BD-ROM ISO byte-for-byte, with
+Wraps an existing, unencrypted BDMV folder into a UDF 2.50 BD-ROM ISO byte-for-byte, with
 no re-mux and no re-numbering. Every `.bdjo`, `.jar`, `.clpi`, `.mpls`, `index.bdmv`,
 `MovieObject.bdmv` and the `CERTIFICATE/` chain is copied unchanged, so BD-J menus and all
 clip and playlist references stay valid (the guard band only moves UDF extents, which the
-filesystem hides from the player). The largest `.m2ts` is written first so the main title
-straddles the layer break and receives the guard band (or use `--original-order`, see the
+filesystem hides from the player). The navigation files are written first, at the start of
+layer 0, then the largest `.m2ts`, so the main title straddles the layer break and receives the guard band (or use `--original-order`, see the
 options above). MakeMKV helper folders are skipped.
 
 Layer-fit placement (on by default): when the file that would cross a guard zone fits
@@ -92,8 +92,9 @@ tsMuxeR --bdmv-to-iso --layer-break-guard=64 --layer-break-lbn=<breaks> film.iso
 
 tsMuxeR writes a new guarded ISO in one pass, byte for byte, with no re-mux. The output must be
 another file than the image it is read from. An image mounted as a drive letter, or a disc
-folder, works as before. This only works with unencrypted material: an image that still
-carries AACS is not readable as plain files. You only need this step when you are
+folder, works as before. This only works with unencrypted material: tsMuxeR first tests
+every `.m2ts` and `.ssif` file, and refuses a folder or image whose stream files are still
+encrypted, before anything is written. You only need this step when you are
 burning to dual-layer or BD-R XL media and want the layer-break guard. A single-layer image
 that already plays can be burned directly.
 
@@ -165,8 +166,8 @@ The GUI exposes the same features with no command line. On the "BDMV folder -> I
   field accepts up to 9999). Tick **Also fill before the break (advanced)** to reveal a second
   field and pad the zone before the break as well, for media that are weak on both sides of the
   transition.
-- **Keep original file order (seamless branching).** Files are normally written largest first,
-  so the main movie sits on the layer break and receives the guard. Discs that use seamless
+- **Keep original file order (seamless branching).** Files are normally written largest first
+  (after the navigation files, which always come first), so the main movie sits on the layer break and receives the guard. Discs that use seamless
   branching store the movie as many segment files played in sequence; ticking this keeps the
   files in their numeric (playback) order so segments stay physically close to the order they
   play in, like on the original disc. In both modes, when the file that would cross the break

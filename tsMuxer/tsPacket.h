@@ -596,8 +596,8 @@ struct MPLSStreamInfo : M2TSStreamInfo
     MPLSStreamInfo(const MPLSStreamInfo& other);
     ~MPLSStreamInfo();
 
-    void parseStreamAttributes(BitStreamReader& reader);
-    void parseStreamEntry(BitStreamReader& reader);
+    void parseStreamAttributes(BitStreamReader& reader, int limit = -1);
+    void parseStreamEntry(BitStreamReader& reader, int limit = -1);
     void composeStreamAttributes(BitStreamWriter& writer);
     void composeStreamEntry(BitStreamWriter& writer, size_t entryNum, int subPathID = 0) const;
     void composePGS_SS_StreamEntry(BitStreamWriter& writer, size_t entryNum) const;
@@ -788,7 +788,7 @@ struct MPLSParser
     int m_m2tsOffset;
     bool isDependStreamExist;
     bool mvc_base_view_r;
-    int subPath_type;
+    std::vector<int> m_subPathTypes;  // the SubPath_type of each sub path, in the order they are written
 
     uint8_t number_of_primary_video_stream_entries;
     uint8_t number_of_primary_audio_stream_entries;

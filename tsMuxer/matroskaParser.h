@@ -224,6 +224,9 @@ static constexpr uint16_t MATROSKA_ID_SEEKPOSITION = 0x53AC;
 static constexpr uint8_t MATROSKA_ID_CLUSTERTIMECODE = 0xE7;
 static constexpr uint8_t MATROSKA_ID_BLOCKGROUP = 0xA0;
 static constexpr uint8_t MATROSKA_ID_SIMPLEBLOCK = 0xA3;
+static constexpr uint8_t MATROSKA_ID_CLUSTERPOSITION = 0xA7;
+static constexpr uint8_t MATROSKA_ID_CLUSTERPREVSIZE = 0xAB;
+static constexpr uint16_t MATROSKA_ID_SILENTTRACKS = 0x5854;
 
 /* IDs in the blockgroup master */
 static constexpr uint8_t MATROSKA_ID_BLOCK = 0xA1;
@@ -330,6 +333,8 @@ class ParsedH264TrackData : public ParsedTrackPrivData
     ~ParsedH264TrackData() override = default;
     void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
     void setStartCodeRule(const std::string& rule) override;
+    // Whether the block's first NAL unit fits in it, as every block of the track has it (nextNal)
+    [[nodiscard]] bool firstUnitFits(const uint8_t* buff, int size) const;
 
    protected:
     uint8_t m_nalSize;
@@ -346,6 +351,14 @@ class ParsedH264TrackData : public ParsedTrackPrivData
     int writeSPSPPS(uint8_t* dst) const;
     virtual bool spsppsExists(uint8_t* buff, int size);
     bool nextNal(const uint8_t* curPos, const uint8_t* end, uint32_t& elSize) const;
+    // The units of the CodecPrivate a first block that carries its own parameter sets still needs (HEVC: its prefix
+    // SEI, ParsedH265TrackData), and whether a unit type is a parameter set or a delimiter, which they come after
+    [[nodiscard]] virtual std::vector<const std::vector<uint8_t>*> privUnitsMissingFrom(const uint8_t* buff,
+                                                                                        int size) const
+    {
+        return {};
+    }
+    [[nodiscard]] virtual bool isSetOrDelimiter(int nalType) const { return false; }
 };
 
 class ParsedH265TrackData final : public ParsedH264TrackData
@@ -358,6 +371,9 @@ class ParsedH265TrackData final : public ParsedH264TrackData
 
    protected:
     [[nodiscard]] int nalTypeOf(const uint8_t* nal, int size) const override;
+    [[nodiscard]] std::vector<const std::vector<uint8_t>*> privUnitsMissingFrom(const uint8_t* buff,
+                                                                                int size) const override;
+    [[nodiscard]] bool isSetOrDelimiter(int nalType) const override;
 };
 
 class ParsedH266TrackData final : public ParsedH264TrackData
@@ -403,9 +419,32 @@ class ParsedAACTrackData final : public ParsedTrackPrivData
     ParsedAACTrackData(uint8_t* buff, int size, int sampleRate, int channels);
     void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedAACTrackData() override = default;
+    // Whether a block's frame can be one of the track: 1 or 0, -1 where the track's frames are not checked
+    [[nodiscard]] int frameFits(const uint8_t* buff, int size) const;
+    // Whether a block of this size goes into one ADTS frame with the header extractData puts in front of it
+    [[nodiscard]] bool fitsAdtsFrame(int size) const;
+    // The time of one frame of the track by its AudioSpecificConfig, in ns; 0 where not known
+    [[nodiscard]] int64_t frameNs() const { return m_frameNs; }
+    // Whether a block of this size cannot be a frame of the track: no ADTS frame can hold it, or (where frameFits
+    // checks the frames) no frame of the configuration is so large
+    [[nodiscard]] bool cannotBeFrame(const int size) const
+    {
+        return !fitsAdtsFrame(size) || (framesChecked() && size > 6144);
+    }
+    // Whether frameFits checks the frames of this track (else it answers -1)
+    [[nodiscard]] bool framesChecked() const
+    {
+        return (m_frameObject == 1 || m_frameObject == 2 || m_frameObject == 4) && m_frameChannels >= 1 &&
+               m_frameChannels <= 7;
+    }
 
    private:
     AACCodec m_aacRaw;
+    // of the AudioSpecificConfig, for frameFits: the object type of the frames (of the core, for HE-AAC) and the
+    // channel configuration
+    int m_frameObject = 0;
+    int m_frameChannels = 0;
+    int64_t m_frameNs = 0;
 };
 
 class ParsedLPCMTrackData final : public ParsedTrackPrivData
@@ -524,6 +563,8 @@ class ParsedOpusTrackData final : public ParsedTrackPrivData
     void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
     // The DiscardPadding of the block whose packet comes next, in nanoseconds: it goes with that packet (extractData)
     void setEndPadding(const int64_t nanoseconds) { m_endPaddingNs = nanoseconds; }
+    // Whether a block can be a packet of the track: 1 or 0, -1 where its OpusHead cannot be read
+    [[nodiscard]] int packetFits(const uint8_t* buff, int size) const;
 
    private:
     bool m_firstPacket;

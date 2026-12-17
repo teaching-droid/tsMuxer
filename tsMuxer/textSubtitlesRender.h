@@ -134,6 +134,8 @@ class TextSubtitlesRender
     virtual int getBaseline() = 0;
     virtual void drawText(const std::string& text, RECT* rect) = 0;
     virtual void flushRasterBuffer() = 0;
+    // Where the ink of a piece placed at x is drawn, as far as that depends on x: at x itself by default.
+    virtual int64_t drawnAt(const int64_t x) const { return x; }
     // void rescaleRGB(BitmapInfo* bmpDest, BitmapInfo* bmpRef);
     static void addBorder(int borderWidth, uint8_t* data, int width, int height);
 
@@ -143,6 +145,14 @@ class TextSubtitlesRender
 
    protected:
     Font m_font;
+    // How far the ink of the text last measured by getTextSize can end to the right of its width, at most (Windows:
+    // GDI+ lays the text out a little right of where it is drawn from; FreeType: the last glyph can reach past the
+    // width). A line whose ink could end right of the picture by this is drawn to see where it ends (textFits).
+    int m_inkOverhang = 0;
+    // Where the next piece of the line being drawn starts, and its style (rasterText sets them for drawText; no style
+    // after the last piece), so that a line under or through the text runs on into the next piece's.
+    int m_nextLeft = 0;
+    int m_nextOpts = 0;
 
     float m_borderWidth;
     std::vector<std::pair<Font, std::string>> processTxtLine(const std::string& line,
@@ -151,6 +161,19 @@ class TextSubtitlesRender
 
    private:
     Font m_initFont;
+    // One line of a subtitle, measured as it is drawn
+    struct TextLine
+    {
+        std::vector<std::pair<Font, std::string>> parts;
+        std::vector<int> xSize;         // how far each piece moves the next one on; the last one, its width
+        std::vector<int64_t> inkRight;  // how far right of its place the ink of each piece can end, at most
+        int64_t width = 0;              // the sum of xSize
+        int ySize = 0;
+    };
+    void measureLine(const std::string& line, std::vector<Font>& fontStack, TextLine& l);
+    void drawLine(const TextLine& l, int64_t xOffs, int lineY, int64_t from);
+    int64_t drawnInkEnd(const TextLine& l, int64_t left, int lineY);
+    int64_t placeLine(int column, const TextLine& l, int lineY, int64_t* inkEnd);
 };
 }  // namespace text_subtitles
 #endif

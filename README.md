@@ -25,10 +25,10 @@ Some of the major features include:
 * Ability to extract DTS core from DTS-HD
 * Ability to extract AC-3 core from E-AC3 (DD+) and TrueHD
 * Ability to join files
-* Output/Author to compliant Blu-ray Disc or AVCHD
+* Output/Author a Blu-ray Disc or AVCHD, as a folder or a disc image, with a warning where a track or its picture is not a format of the disc (codecs a disc has no form for, such as Opus, AV1 and FLAC, are refused)
 * Matroska (MKV/MKA) output, with track names and flags, chapters and ordered editions, attachments and tags, and splitting by size, duration or chapters
 * WebM output, for VP8, VP9 and AV1 video, Opus and Vorbis audio, and text subtitles as WebVTT
-* Subtitles from Matroska in SRT, ASS, SSA, WebVTT, DVD (VobSub) and DVB form, DVD subtitles from a DVD, its VOB files or an .idx/.sub pair, ASS and SSA from a file of their own, and from MP4 as timed text or WebVTT, kept in their own form in a Matroska output, or turned into PGS for a disc. ASS and SSA are drawn with libass, with their styles, positions and animations and the fonts attached to the file (the Windows packages include libass; on Linux and Mac it is the system's). DVB subtitles from a TS recording become PGS as well
+* Subtitles from Matroska in SRT, ASS, SSA, WebVTT, DVD (VobSub) and DVB form, DVD subtitles from a DVD, its VOB files or an .idx/.sub pair, ASS and SSA from a file of their own, and from MP4 as timed text or WebVTT, kept in their own form in a Matroska output, or turned into PGS for a disc. A WebVTT file (.vtt) is read as text subtitles; its cue settings are not used. ASS and SSA are drawn with libass, with their styles, positions and animations and the fonts attached to the file (the Windows packages include libass; on Linux and Mac it is the system's). DVB subtitles from a TS recording become PGS as well
 * Blu-ray text subtitles (TextST): as pictures on a disc or in a TS, and as SRT or as they are in a Matroska file
 * ARIB captions of ISDB recordings, carried as they are into a Matroska file
 * A remux of a Matroska file into a Matroska file keeps the tags about each track, the data stored beside each frame (BlockAdditions, such as HDR10+ metadata), and every edition and chapter of a single file that is not played as an ordered edition
@@ -41,7 +41,7 @@ Some of the major features include:
 
 Additions in this fork (see [DISC_AUTHORING.md](docs/DISC_AUTHORING.md) for details):
 
-* `--bdmv-to-iso`: wrap an existing unprotected BDMV folder into a burnable BD-ROM ISO byte-for-byte, keeping BD-J menus and all clip/playlist references intact
+* `--bdmv-to-iso`: wrap an existing unencrypted BDMV folder into a burnable BD-ROM ISO byte-for-byte, keeping BD-J menus and all clip/playlist references intact; a folder whose stream files are still encrypted is refused
 * `--layer-break-guard`: zero-fill the defect-prone sectors around each layer transition of BD-R/RE DL and BD-R XL media, so the movie plays across the break without a pause (checked on burnt discs in players)
 * `--layer-break-lbn`: set the layer break sector(s); takes a comma list for 100/128 GB BD-R XL (2 or 3 breaks)
 * `--disc-size` / `--allow-oversize`: abort (or warn) before muxing if the image will not fit the target disc

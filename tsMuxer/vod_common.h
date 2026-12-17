@@ -33,6 +33,10 @@ void note(const std::string& line);
 }  // namespace traceWarnings
 // With --report every line goes to the report as well, the ones not shown included (diagnosticReport.h). A file read
 // under a second name is named by its own name (nameAlias.h, nameAlias::shown).
+// ** A LINE IS WRITTEN IN ONE PIECE. ** Errors and warnings go to the error output, the other lines to the standard
+// output. A line was written as its text and then its line end, two writes, so where the two outputs reach one file
+// through pipes of their own, a line of the other output could come between them: the warning lost its line end and
+// the next line followed on the same line. Each line is now written in one piece.
 #define LTRACE(level, errIndex, msg)                                                      \
     do                                                                                    \
     {                                                                                     \
@@ -48,7 +52,8 @@ void note(const std::string& line);
                 diagReport::trace((level), (errIndex), ltraceText_);                      \
             else                                                                          \
             {                                                                             \
-                ((level) <= LT_WARN ? std::cerr : std::cout) << ltraceText_ << std::endl; \
+                std::ostream& ltraceStream_ = (level) <= LT_WARN ? std::cerr : std::cout; \
+                ltraceStream_ << ltraceText_ + '\n' << std::flush;                        \
                 sLastMsg = true;                                                          \
             }                                                                             \
         }                                                                                 \
@@ -227,6 +232,24 @@ constexpr int DEFAULT_GUARD_AFTER_MB = 288;
 // save-srt writes its file under a temporary name beside the name asked for, and the file takes that name only when the
 // job has succeeded. A job that failed after its first subtitle had written over a file of that name.
 std::string saveSrtTempName(const std::string& name);
+// The file save-srt writes: the name given, or the file its symbolic link points to
+std::string saveSrtWrittenName(const std::string& name);
+// The same, worked out now and kept for the rest of the run: called where the lock of the file is taken. The
+// temporary name, the written name and the end of the file then all go by this one place, whatever becomes of a
+// link in between. The one look at the link also says whether it is a link that is not written through (refused,
+// with why as saveSrtLinkRefused gives it): the place is then not kept, and the job ends.
+std::string saveSrtFixPlace(const std::string& name, bool& refused, std::string& why);
+// Whether name is a symbolic link that is not written through: the system does not follow it (why gets the system's
+// reason), or does not follow it to the place its text names (why stays empty), or follows it to something that is
+// no file: a device, a pipe, a socket or a folder (why begins with "no file: " and says which), or it could not be
+// asked where the link leads (why begins with "not asked: "). The job that writes such a name ends before it writes
+// anything, with the line below. The same for an output, the zip of a sample and a save-srt file.
+bool saveSrtLinkRefused(const std::string& name, std::string& why);
+// That line: what is "The output", "The zip" or "The save-srt file", shownName the link as the user gave it
+std::string saveSrtLinkRefusedLine(const std::string& what, const std::string& shownName, const std::string& why);
+// What a name is that is there and is no file: "a folder", "a pipe", "a socket", "a device"; empty for a file and for
+// a name that is not there. On Windows the system tells only a folder from a file, so only "a folder" comes there.
+std::string saveSrtNotAFile(const std::string& name);
 // Called where the job has succeeded, before the readers are closed
 void setSaveSrtJobSucceeded();
 bool saveSrtJobSucceeded();

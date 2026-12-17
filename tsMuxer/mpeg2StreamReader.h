@@ -31,6 +31,19 @@ class MPEG2StreamReader final : public MPEGStreamReader
     [[nodiscard]] unsigned getStreamHeight() const override { return m_sequence.height; }
     [[nodiscard]] int getStreamHDR() const override { return 0; }
     bool getInterlaced() override { return !m_sequence.progressive_sequence; }
+    // profile and level as the sequence extension codes them (Main 4; High 4, High 1440 6, Main 8); an escaped code
+    // (the 4:2:2 and multiview profiles) is given as profile 0
+    [[nodiscard]] VideoCoding getVideoCoding() const override
+    {
+        VideoCoding c;
+        if (!m_seqExtFound)
+            return c;
+        c.profile = m_sequence.profile_escape ? 0 : m_sequence.profile;
+        c.level = m_sequence.level;
+        c.bitDepth = 8;
+        c.chroma = m_sequence.chroma_format;
+        return c;
+    }
     // updateFPS runs on the sequence header, before its sequence extension is read: what that extension says
     // (m_nextProgressive), looked at ahead of it; without one, as interlacedBy
     bool interlacedForRate(void* curNalUnit) override
@@ -56,6 +69,8 @@ class MPEG2StreamReader final : public MPEGStreamReader
 
    public:
     void checkFileEnd(const std::string& fileName) override;
+    int readPacket(AVPacket& avPacket) override;
+    int flushPacket(AVPacket& avPacket) override;
 
    protected:
    private:
@@ -91,6 +106,17 @@ class MPEG2StreamReader final : public MPEGStreamReader
     int decodePicture(uint8_t* buff);
     int processExtStartCode(uint8_t* buff);
     int processSeqStartCode(uint8_t* buff);
+
+    // Sequence end codes (readPacket)
+    int m_lastUnitCode = -1;            // the code (after 00 00 01) of the last unit sent
+    int m_endCodesInside = 0;           // end codes of the source with more of the stream after them
+    bool m_joinHeader = false;          // a later file of a join begins with a sequence header, after no end code
+    std::vector<uint8_t> m_partBefore;  // the last sequence header of the file before, as it went out
+    bool m_heldFrame = false;           // m_held is sent next, after an end code written in front of it
+    AVPacket m_held;
+    int64_t m_lastPts = 0;  // the times of the last packet with data sent
+    int64_t m_lastDts = 0;
+    [[nodiscard]] static bool sameSequence(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);
 };
 
 #endif

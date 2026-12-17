@@ -27,8 +27,9 @@ class BlurayHelper final : public FileFactory
               const std::vector<int>& layerBreakLbns = {}, int layerBreakGuardBeforeMB = -1, int64_t discBytes = 0,
               bool defaultGuard = false);
     void createBluRayDirs() const;
-    bool writeBluRayFiles(const MuxerManager& muxer, bool usedBlankPL, int mplsNum, int blankNum,
-                          bool stereoMode) const;
+    // addTo: the disc folder the job adds its title to (--mplsOffset, --m2tsOffset), whose titles are kept
+    bool writeBluRayFiles(const MuxerManager& muxer, bool usedBlankPL, int mplsNum, int blankNum, bool stereoMode,
+                          const std::string& addTo = std::string()) const;
     bool createCLPIFile(TSMuxer* muxer, int clpiNum, bool doLog) const;
     // The disc's title and pictures into BDMV/META/DL (#30); nothing when meta is empty
     void writeDiscMeta(const DiscMeta& meta) const;

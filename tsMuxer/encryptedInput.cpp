@@ -95,7 +95,29 @@ Sampled sampleProgramStream(const File& file, const int64_t size)
     }
     return s;
 }
+
+// The units of a file read and how many of them are encrypted; opened = false when it cannot be opened
+Sampled sampleFile(const std::string& name, const bool m2ts, bool* opened)
+{
+    File file;
+    *opened = file.open(name.c_str(), File::ofRead | File::ofOpenExisting);
+    if (!*opened)
+        return {};
+    const int64_t size = file.size();
+    const Sampled s = m2ts ? sampleM2ts(file, size) : sampleProgramStream(file, size);
+    file.close();
+    return s;
+}
+
+// The file is refused when most of the units read are encrypted
+bool mostlyEncrypted(const Sampled& s) { return s.encrypted > 0 && s.encrypted * 2 >= s.tested; }
 }  // namespace
+
+bool isEncryptedInput(const std::string& fileName, const bool m2ts)
+{
+    bool opened = false;
+    return mostlyEncrypted(sampleFile(fileName, m2ts, &opened));
+}
 
 // ** THE VERDICT ON A FILE IS KEPT, NOT ONLY THAT IT WAS TESTED. ** A file is tested once a job, and the name was
 // noted before the test could stop the job. A quiet look at a file before its mux (the check of the codec of each file
@@ -128,14 +150,12 @@ void checkEncryptedInput(const std::string& fileName, const bool m2ts)
     }
     Verdict verdict;
     const std::string name = unquoteStr(fileName);
-    File file;
-    if (file.open(name.c_str(), File::ofRead | File::ofOpenExisting))  // else the reader says why it cannot be opened
+    bool opened = false;
+    const Sampled s = sampleFile(name, m2ts, &opened);
+    if (opened)  // else the reader says why it cannot be opened
     {
-        const int64_t size = file.size();
-        const Sampled s = m2ts ? sampleM2ts(file, size) : sampleProgramStream(file, size);
-        file.close();
         const std::string what = m2ts ? " units of 6144 bytes tested" : " sectors tested";
-        if (s.encrypted > 0 && s.encrypted * 2 >= s.tested)
+        if (mostlyEncrypted(s))
         {
             std::ostringstream text;
             text << "\"" << name << "\" is still encrypted: " << s.encrypted << " of the " << s.tested << what

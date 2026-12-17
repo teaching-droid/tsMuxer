@@ -3,9 +3,12 @@
 #ifndef LPCM_STREAM_READER_H_
 #define LPCM_STREAM_READER_H_
 
+#include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "abstractDemuxer.h"
 #include "avPacket.h"
 #include "simplePacketizerReader.h"
 
@@ -74,19 +77,31 @@ class LPCMStreamReader final : public SimplePacketizerReader
     const CodecInfo& getCodecInfo() override;
     const std::string getStreamInfo() override;
     void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
-    void setTestMode(const bool value) override { m_testMode = value; }
+    void setTestMode(const bool value) override
+    {
+        m_testMode = value;
+        m_testBeforeKnown = false;
+    }
+    void resetDecodeState() override { m_testBeforeKnown = false; }
+    [[nodiscard]] bool declaredByContainer() const override;
     int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     int readPacket(AVPacket& avPacket) override;
+    // the frames as the source holds them (readPacket hands them on as they are, or as 5 ms frames for a disc)
+    int readSourcePacket(AVPacket& avPacket);
+    int flushSourcePacket(AVPacket& avPacket);
     // LPCM times its blocks by samples (readPacket): the gap, as before
-    void addTimeJump(int64_t, int64_t, const int64_t atNs, const int64_t gapNs) override
+    void addTimeJump(const int64_t atByte, int64_t, const int64_t atNs, const int64_t gapNs) override
     {
         if (gapNs >= 0)  // a PES mark is no gap
             addTimeGap(atNs, gapNs);
+        else if (gapNs == AbstractDemuxer::HOLE_MARK)
+            m_holes.emplace_back(atByte, atNs);
     }
     int flushPacket(AVPacket& avPacket) override;
     void onSplitEvent() override { m_firstFrame = true; }
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
+    void afterWait() override { m_waitEnded = true; }
     // The samples as a demux and a Matroska output keep them: their size in bits, and whether they are floating point
     [[nodiscard]] int keptBits() const
     {
@@ -95,6 +110,41 @@ class LPCMStreamReader final : public SimplePacketizerReader
     [[nodiscard]] bool keptFloat() const { return m_srcFloat; }
 
    private:
+    // A frame of a disc's LPCM (the 4 byte header and its samples) that data lost from the track has damaged, and what
+    // follows it up to the next whole frame, are left out (readPacket): 0 where m_curPos is at a frame to read,
+    // NEED_MORE_DATA where more data is needed to tell
+    int skipDamagedFrames();
+    uint8_t m_lastHeader[4]{};  // the header of the last frame read
+    bool m_lastHeaderKnown = false;
+    // the check of a track for the listing (decodeFrame): the header of the frame read before in the chain
+    uint8_t m_testBefore[4]{};
+    bool m_testBeforeKnown = false;
+    // and the first header of its data, whose layout the next frame behind damage has (findFrame)
+    uint8_t m_testFirst[4]{};
+    bool m_testFirstKnown = false;
+    // decodeFrame reads the header and does not turn the samples into a WAV (readPacket)
+    bool m_lookOnly = false;
+    bool m_firstFrameCut = false;  // detectLPCMType: the data were one header and a part of its frame (readPacket)
+    int m_damagedSaid = 0;
+    // the frame last found whole, by its own header: the bytes of its samples and the bytes of a second of its sound
+    int m_m2tsPayload = 0;
+    // ** A DISC GETS LPCM IN FRAMES OF 5 MS. ** A transport stream can hold LPCM in frames of another length, as 240
+    // samples a frame at 96 or 192 kHz, and they went onto a disc as they were, which is no form a disc has. For a
+    // disc they are now laid into frames of 5 ms, each with the header of the source and the size of 5 ms; a time
+    // the samples do not go on at (a hole) and a change of layout close the frame being filled with silence, and so
+    // does the end of the track. Other outputs keep the frames of the source.
+    bool m_reframe = false;            // the track is laid into 5 ms frames
+    std::vector<uint8_t> m_rfSamples;  // the samples gathered for the next frame
+    uint8_t m_rfHeader[4] = {};        // the header of the source they came with
+    double m_rfPts = 0.0;              // the time of their first sample, as a packet has it
+    int64_t m_rfPerSecond = 0;         // their bytes in a second
+    std::vector<uint8_t> m_rfOut;      // the frame handed on last
+    bool m_rfHeld = false;             // m_rfHeldPacket waits to be gathered behind the frame handed on
+    std::vector<uint8_t> m_rfHeldData;
+    int64_t m_rfHeldPts = 0;
+    int reframedPacket(AVPacket& avPacket, bool fill);
+    bool gatherFrame(const AVPacket& frame);
+    int64_t m_m2tsPerSecond = 0;
     LPCMHeaderType m_headerType;
     bool m_useNewStyleAudioPES;
     bool m_testMode;
@@ -103,6 +153,28 @@ class LPCMStreamReader final : public SimplePacketizerReader
     // bool m_waveHeaderParsed;
     uint8_t m_tmpFrameBuffer[17280 + 4];  // max PCM frame size
     int32_t m_frameRest;
+    // ** THE PART OF A FRAME IN FRONT OF A LONG PAUSE IS NOT HELD OVER IT. ** PCM of a Matroska or MP4 file is cut
+    // into frames of 5 ms, and where the samples in front of a pause end inside a frame, that part waits for the
+    // samples behind the pause. Where the track waited for the other streams meanwhile (another track of the file
+    // filled the room of the demuxer), the frame went out with its old time after everything written in the wait:
+    // one sound packet lay up to minutes behind the pictures of its time, and a player can only drop it. Where the
+    // pause the container gives begins inside such a frame, its part in front of the pause (under 5 ms) is left out
+    // now, and the sound goes on behind the pause at its own time.
+    bool m_waitEnded = false;  // afterWait: the next setBuffer brings the first data behind a wait
+    int m_heldOverWait = 0;    // the bytes of a frame held over that wait (readPacket)
+    // ** THE PAUSE IS FOUND BY ITS BYTE AS WELL. ** A short pause of the samples is closed, and the clock of the track
+    // then runs behind that of the container by its length. A long pause after it began behind the frame held over the
+    // wait then, by the time, and that frame was filled with samples from behind the pause, timed the length of the
+    // pause early. Where samples are missing the container tells the byte (addTimeJump): the held part is in front of
+    // the pause as well where it ends at such a byte and the pause is taken at the next frame.
+    // ** THE HOLE IS THAT OF THE PAUSE, AND ONLY THE HOLES AHEAD ARE KEPT. ** A hole of a closed short pause just in
+    // front of a long one could end the held part, and the samples between them were timed behind the pause: the
+    // hole now counts only where the block behind it is the one behind the gap (its time is the gap's end). The
+    // holes behind the place read are dropped at every packet, not only after a wait: a track with many short
+    // pauses and no wait kept every one of them, and dropped them one by one from the front of a vector.
+    // the bytes samples are missing in front of, and the time of the block there (0: not told)
+    std::deque<std::pair<int64_t, int64_t>> m_holes;
+    bool m_heldOverSaid = false;
     bool m_needPCMHdr;
 
     uint16_t m_bitsPerSample;

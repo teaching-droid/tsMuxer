@@ -212,6 +212,12 @@ class Image
     std::shared_ptr<Node> m_root;
     std::set<uint64_t> m_folders;  // where the entry of each folder listed so far is
     std::mutex m_lock;             // the image file is read and the folders are filled in by one thread at a time
+    // The places of all files read from the image and the blocks of their lists followed, and at most how many (see
+    // loadNode): a disc of some thousand files has some hundred thousand places, a few blocks of lists
+    static constexpr uint64_t MAX_PLACES = 1u << 22;
+    static constexpr int MAX_LIST_BLOCKS = 16384;
+    mutable uint64_t m_places = 0;
+    mutable int m_listBlocks = 0;
 };
 
 Image::Image(const std::string& path) : m_path(path)
@@ -404,6 +410,13 @@ std::shared_ptr<Image::Node> Image::loadNode(const uint32_t lbn, const uint16_t 
         const size_t step = isLong ? 16 : 8;
         std::set<uint64_t> seen;
         int blocks = 0;
+        // ** THE PLACES OF ALL FILES OF AN IMAGE ARE LIMITED, NOT ONLY THOSE OF ONE FILE. ** One file follows at most
+        // 4096 blocks of its list, but a folder of 16 MB holds 400,000 entries, and every entry may name the same file
+        // entry with its long list: 400,000 times the blocks read again and their places held, some GB. All files read
+        // from one image now hold at most 4 million places (about 100 MB) and follow at most 16,384 blocks of lists
+        // (32 MB of reads); a file past that is one that cannot be read, as one whose list is damaged, and the rest of
+        // the image is read as before. A disc of some thousand files, even a recorder's with fragmented files, holds
+        // far fewer.
         std::function<void(const Bytes&, size_t, size_t)> descriptors =
             [&](const Bytes& b, const size_t at, const size_t len)
         {
@@ -423,6 +436,11 @@ std::shared_ptr<Image::Node> Image::loadNode(const uint32_t lbn, const uint16_t 
                         node->damaged = "its list of places goes round in a circle";
                         return;
                     }
+                    if (++m_listBlocks > MAX_LIST_BLOCKS)
+                    {
+                        node->damaged = "the files of the image have longer lists of places than tsMuxeR reads";
+                        return;
+                    }
                     const Bytes next = readAt(offset, m_block);
                     if (next.size() < 24 || u16(next, 0) != 258)
                     {
@@ -430,6 +448,11 @@ std::shared_ptr<Image::Node> Image::loadNode(const uint32_t lbn, const uint16_t 
                         return;
                     }
                     descriptors(next, 24, (std::min)(static_cast<size_t>(u32(next, 20)), next.size() - 24));
+                    return;
+                }
+                if (++m_places > MAX_PLACES)
+                {
+                    node->damaged = "the files of the image have more places than tsMuxeR reads";
                     return;
                 }
                 if (kind == 0)

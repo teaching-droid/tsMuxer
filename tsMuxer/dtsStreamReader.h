@@ -5,6 +5,7 @@
 
 #include <vector>
 
+#include "burstUnpacker.h"
 #include "simplePacketizerReader.h"
 
 class DTSStreamReader final : public SimplePacketizerReader
@@ -92,6 +93,23 @@ class DTSStreamReader final : public SimplePacketizerReader
     // end of the stream (last) also those, as far as they go.
     static void toBigEndian16(WordForm form, std::vector<uint8_t>& in, std::vector<uint8_t>& out, bool last);
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
+    // the marks in a container's PCM that holds bursts are placed on the frames first (BurstUnpacker::holdJump)
+    void addTimeJump(int64_t atByte, int64_t toNs, int64_t atNs, int64_t gapNs) override;
+    // frames taken out of bursts come at the time of the samples their burst begins at (BurstUnpacker::afterRead)
+    int readPacket(AVPacket& avPacket) override;
+    // the first blocks of the track are kept back until its form is told: it has no frame to show yet
+    [[nodiscard]] bool awaitsForm() const { return m_packed.waits(); }
+    // no frame of such sound reaches from one file of a join into the next
+    void onJoinedFileStart() override
+    {
+        SimplePacketizerReader::onJoinedFileStart();
+        m_packed.fileStarts();
+    }
+    void addJoinStart(const int64_t atByte) override
+    {
+        SimplePacketizerReader::addJoinStart(atByte);
+        m_packed.joinStartsAt(BurstUnpacker::sourceOf(m_containerType), atByte);
+    }
     // in bytes of the source, also for a stream turned into another word form: the progress and the check that the
     // whole source was read compare it with the file size
     int64_t getProcessedSize() override;
@@ -190,6 +208,11 @@ class DTSStreamReader final : public SimplePacketizerReader
     int64_t m_wordsIn = 0;      // the bytes of the source given to setBuffer
     int64_t m_wordsPassed = 0;  // the bytes handed on for them
     bool m_wordsSaid = false;
+    void setBufferWords(uint8_t* data, uint32_t dataLen, bool lastBlock);
+    // DTS packed for a digital output, in a WAV or in the PCM of a container, is taken out of its bursts (setBuffer);
+    // the other forms are turned into 16-bit big-endian words (setBufferWords)
+    BurstUnpacker m_packed{BurstUnpacker::Codec::dts};
+    int m_readDepth = 0;  // readPacket inside readPacket: the base reader reads on through it
 };
 
 #endif

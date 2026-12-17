@@ -78,6 +78,8 @@ void MuxForm::prepare(const QString& label)
     ui->okBtn->setText(QCoreApplication::translate("muxForm", "OK"));
     setReportFile(QString());
     ui->sampleBtn->setVisible(false);
+    m_aborted = false;
+    m_outputComplete = false;
 }
 
 void MuxForm::setReportFile(const QString& fileName)
@@ -115,6 +117,26 @@ bool showReportPreview(QWidget* parent, const QString& title, const QString& tex
     layout->addWidget(buttons);
     preview.resize(900, 600);
     return preview.exec() == QDialog::Accepted;
+}
+
+// ** A MUX STOPS WHEN THE WINDOW ENDS. ** The window names itself to each run of tsMuxeR it starts, as a batch names
+// itself to its jobs (TSMUXER_BATCH_PARENT), and a mux, a demux, an image or a sample then stops as on Ctrl+Break when
+// the window ends: it removes its unfinished output, and its target stays as it was, as when the window is closed and
+// its question answered with Yes. A window ended hard (a crash, the Task Manager) left a mux running unseen to its end
+// on Windows, where it replaced its target; on Linux and macOS the mux died at its next line, as the pipe of its
+// output had gone, and left its unfinished output: its lines go nowhere now instead (SIGPIPE ignored) until it has
+// stopped. A batch (the queue) is named too: it watches the window and stops its job when the window ends
+// (batchRunner.cpp, watchCaller), and names itself to its jobs in its place.
+void nameWindowTo(QProcess& process, const bool batch)
+{
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("TSMUXER_BATCH_PARENT"), QString::number(QCoreApplication::applicationPid()));
+    process.setProcessEnvironment(environment);
+#ifdef Q_OS_UNIX
+    // set at every start, as a QProcess is used again for the next run
+    process.setUnixProcessParameters(QProcess::UnixProcessFlags(QProcess::UnixProcessFlag::IgnoreSigPipe));
+#endif
+    Q_UNUSED(batch);  // a batch is named as a single run is (see above)
 }
 
 // Save report... shows the report first, as it will be attached: what it holds can be read before it leaves the
@@ -207,7 +229,8 @@ void MuxForm::muxFinished(int exitCode, const QString&, const bool scanEnded)
         c.movePosition(QTextCursor::End);
         ui->stderrText->setTextCursor(c);
     }
-    if (muxProcess && ui->abortBtn->isEnabled())
+    // not after Abort, unless the job had printed its end line (onAbort)
+    if (muxProcess && (ui->abortBtn->isEnabled() || m_outputComplete))
     {
         // A scan that printed warnings ends with 7 (ExitCode::ScanWarnings of tsMuxeR): it did what it was run for,
         // and is no error. The number is that of its summary; at least 1, as the code says there were some.
@@ -222,21 +245,36 @@ void MuxForm::muxFinished(int exitCode, const QString&, const bool scanEnded)
         ui->okBtn->setEnabled(true);
     }
     ui->reportBtn->setEnabled(!m_reportFile.isEmpty());
-    // a job that went wrong: a sample of its source may be what the problem report needs
-    ui->sampleBtn->setVisible(exitCode != 0 && !(exitCode == SCAN_WARNINGS && scanEnded) && m_sampleOffered);
+    // a job that went wrong: a sample of its source may be what the problem report needs. Not a job the user ended
+    // with Abort: it was offered then too, as if the source had made the job fail.
+    ui->sampleBtn->setVisible(exitCode != 0 && !(exitCode == SCAN_WARNINGS && scanEnded) && m_sampleOffered &&
+                              !m_aborted);
+    muxProcess = nullptr;  // the run has ended: Abort and a close of this window have nothing more to end
 }
 
 void MuxForm::onAbort()
 {
     // only a job that still runs: closing the dialog after the end must not take its output away
-    if (muxProcess == nullptr || muxProcess->state() == QProcess::NotRunning)
+    // its own pointer: the job's end (muxFinished) gives the process up while it is waited for here
+    QProcess* const process = muxProcess;
+    if (process == nullptr || process->state() == QProcess::NotRunning)
+        return;
+    // ** A JOB WHOSE OUTPUT IS COMPLETE IS LET END. ** After "Mux successful complete", "Demux complete." or
+    // "bdmv-to-iso complete -> " the output is in place, and the job only prints its last lines, finishes its report
+    // and removes its --inner-only folder: some milliseconds, up to a second and a half when the report lists a large
+    // source. Abort or the dialog closed in that moment ended it as unfinished, and the window removed the complete
+    // output with it. The job is given up to 3 seconds to end by itself now (the window then shows its end as usual);
+    // one that has not ended by then is ended, its output is kept, and its end is shown as the job's own
+    // (onProcessFinished). So is a job whose end line comes in only while it is ended.
+    if (m_outputComplete && process->waitForFinished(3000))
         return;
     ui->abortBtn->setEnabled(false);
     ui->okBtn->setEnabled(true);
+    m_aborted = true;  // before the kill: the job's end (muxFinished) comes while it is waited for
     setWindowTitle(QObject::tr("terminating tsMuxeR..."));
-    const qint64 pid = muxProcess->processId();
-    muxProcess->kill();
-    muxProcess->waitForFinished();
+    const qint64 pid = process->processId();
+    process->kill();
+    process->waitForFinished();
     // ** THE SOUND A STOPPED JOB CONVERTED IS REMOVED. ** tsMuxeR is ended at once and runs no code of its own: the
     // sound it converted (tsMuxeR_convert_<computer>_<process>_<n>, in the folder for temporary files) stayed, up to
     // gigabytes of LPCM for a film. Its ffmpeg ends with it.
@@ -269,6 +307,11 @@ void MuxForm::onAbort()
             QThread::msleep(100);
         }
     }
+    if (m_outputComplete)
+    {
+        m_aborted = false;
+        return;  // its end was shown as the job's own while it was waited for (muxFinished)
+    }
     setWindowTitle(QObject::tr("tsMuxeR is terminated"));
     muxProcess = nullptr;
     ui->reportBtn->setEnabled(!m_reportFile.isEmpty());  // the lines up to the stop are in it
@@ -282,6 +325,21 @@ void MuxForm::showStopped(const QString& label, const QString& outputLine)
     ui->muxLabel->setText(label);
     ui->progressLabel->setText(outputLine);
     ui->okBtn->setText(QObject::tr("Close"));
+}
+
+// ** A JOB THAT COULD NOT START ENDS HERE TOO. ** When tsMuxeR could not be started (missing, or found but not allowed
+// to run), only a box said so: this window stayed "in progress" with Abort doing nothing and OK greyed, and it still
+// held the process, so closing it later ended the next file being examined. It gives the process up now and shows the
+// box's words, and OK closes it. Nothing ran: no progress is shown, and no report is offered.
+void MuxForm::startFailed(const QString& text)
+{
+    muxProcess = nullptr;
+    setWindowTitle(text);
+    ui->muxLabel->setText(text);
+    ui->progressLabel->clear();
+    setReportFile(QString());
+    ui->abortBtn->setEnabled(false);
+    ui->okBtn->setEnabled(true);
 }
 
 void MuxForm::setProcess(QProcess* proc) { muxProcess = proc; }

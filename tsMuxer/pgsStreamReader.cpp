@@ -188,17 +188,17 @@ void PGSStreamReader::yuvToRgb(const int minY) const
 // the picture's width, so an object placed to reach past the right or the bottom edge of the picture, or one whose
 // lines hold more pixels than its stated width, was written past the end of the picture buffer. Each pixel now has its
 // own column and line, and what lies outside the picture is left out. The lengths in the data are checked against its
-// end the same way. An object inside the picture is drawn as before.
-void PGSStreamReader::decodeRleData(const std::vector<uint8_t>& rle, uint8_t* dst, const int dstWidth,
-                                    const int dstHeight, const int xOffset, const int yOffset) const
+// end the same way. An object inside the picture is drawn as before. The data of an object is read into its runs
+// here, and composeDisplaySet writes the runs into the picture; a run that begins at or right of `columns` is not kept,
+// as nothing of it is drawn.
+void PGSStreamReader::readRuns(const std::vector<uint8_t>& rle, const int lines, const int columns, PgsRuns& out)
 {
-    if (rle.empty())
-        return;
+    out.runs.clear();
+    out.lines.assign(1, 0);
     const uint8_t* src = rle.data();
     const uint8_t* srcEnd = src + rle.size();
 
     int x = 0;
-    int y = 0;
     // ** A RUN IS WRITTEN AS FAR AS IT LIES IN THE PICTURE, AND THE COLUMN STOPS COUNTING. ** Each pixel of a run was
     // stepped on its own, inside the picture or not, and the column was an int that only an end of line set back: data
     // without an end of line, as damaged or made-up data has, counted it past the range of an int, where it turned
@@ -207,17 +207,14 @@ void PGSStreamReader::decodeRleData(const std::vector<uint8_t>& rle, uint8_t* ds
     static constexpr int WIDEST = 1 << 16;
     const auto put = [&](const uint8_t color, const int count)
     {
-        const int px = xOffset + x;
-        const int py = yOffset + y;
-        if (px < dstWidth && py < dstHeight)
-            memset(dst + static_cast<size_t>(py) * dstWidth + px, color,
-                   static_cast<size_t>((std::min)(count, dstWidth - px)));
+        if (count > 0 && x < WIDEST && x < columns)
+            out.runs.push_back({static_cast<uint32_t>(x), static_cast<uint16_t>(count), color});
         x = (std::min)(x + count, WIDEST);
     };
     while (src < srcEnd)
     {
-        if (yOffset + y >= dstHeight)
-            break;  // below the picture: nothing more of the object is drawn
+        if (static_cast<int>(out.lines.size()) > lines)
+            break;  // below the lines asked for: nothing more of the object is drawn
         if (*src != 0)
         {
             put(*src++, 1);
@@ -229,7 +226,7 @@ void PGSStreamReader::decodeRleData(const std::vector<uint8_t>& rle, uint8_t* ds
         {  // end of line
             src++;
             x = 0;
-            y++;
+            out.lines.push_back(static_cast<uint32_t>(out.runs.size()));
             continue;
         }
         const bool hasColor = *src & 0x80;
@@ -252,6 +249,7 @@ void PGSStreamReader::decodeRleData(const std::vector<uint8_t>& rle, uint8_t* ds
         }
         put(color, runLength);
     }
+    out.lines.push_back(static_cast<uint32_t>(out.runs.size()));
 }
 
 static constexpr int Y_THRESHOLD = 33;
@@ -280,8 +278,11 @@ void PGSStreamReader::readObjectDef(const uint8_t* pos, const uint8_t* end)
         object = PgsObject();
         object.width = AV_RB16(pos + 3);
         object.height = AV_RB16(pos + 5);
-        // not the 16 MB an object can claim, for each of 65536 ids: the data makes its own room as it comes
-        object.rle.reserve((std::min)(AV_RB24(pos), 1u << 20));
+        // ** AN OBJECT TAKES THE ROOM OF ITS DATA, NOT OF ITS CLAIM. ** Not the 16 MB an object can claim: 1 MB was
+        // taken for each object that claimed it, but there are 65536 ids, and a file of 1.5 MB with a short segment
+        // for each asked for 64 GB. Room is now taken for no more than the segment brings; an object of several
+        // segments makes its own room as the rest comes.
+        object.rle.reserve((std::min)(static_cast<size_t>(AV_RB24(pos)), static_cast<size_t>(end - (pos + 7))));
         pos += 7;  // object data length, width and height
     }
     object.rle.insert(object.rle.end(), pos, end);
@@ -292,10 +293,37 @@ void PGSStreamReader::readObjectDef(const uint8_t* pos, const uint8_t* end)
 // part the PCS gives (the cropping was not read, and the whole object was drawn). False when it shows none.
 bool PGSStreamReader::composeDisplaySet(const int which)
 {
-    bool drawn = false;
-    std::vector<uint8_t> whole;
-    for (const PgsPlacedObject& placed : m_dsObjects)
+    // ** AN OBJECT IS DRAWN ONCE FOR EACH PLACE, AND NOT WHERE IT LIES OUTSIDE THE PICTURE. ** A composition can name
+    // 255 objects, each drawn whole, so one object of 16 MB named 255 times at one place was decoded 255 times for a
+    // set of 2 KB. Of the same object at the same place with the same crop only the last is drawn: it writes the same
+    // pixels as each one before it, over whatever came between, so the picture is the same. An object placed right of
+    // or below the picture writes no pixel and is not decoded; it still counts as shown, as before.
+    const auto sameLater = [&](const size_t i)
     {
+        const PgsPlacedObject& a = m_dsObjects[i];
+        for (size_t k = i + 1; k < m_dsObjects.size(); ++k)
+        {
+            const PgsPlacedObject& b = m_dsObjects[k];
+            if (a.id == b.id && a.x == b.x && a.y == b.y && a.forced == b.forced && a.cropped == b.cropped &&
+                a.cropX == b.cropX && a.cropY == b.cropY && a.cropWidth == b.cropWidth && a.cropHeight == b.cropHeight)
+                return true;
+        }
+        return false;
+    };
+    // where a place writes: the object's first column and line in the picture (shifted by a crop), and the part of the
+    // picture it writes, x0, y0, x1, y1 (to x1 and y1, not with them)
+    struct Place
+    {
+        uint16_t id;
+        int x, y;
+        bool cropped;
+        int clip[4];
+    };
+    std::vector<Place> places;
+    bool drawn = false;
+    for (size_t i = 0; i < m_dsObjects.size(); ++i)
+    {
+        const PgsPlacedObject& placed = m_dsObjects[i];
         if ((which == 1 && !placed.forced) || (which == 2 && placed.forced))
             continue;
         const auto found = m_objects.find(placed.id);
@@ -303,36 +331,117 @@ bool PGSStreamReader::composeDisplaySet(const int which)
             continue;
         const PgsObject& object = found->second;
         drawn = true;
+        if (placed.x >= m_video_width || placed.y >= m_video_height || sameLater(i))
+            continue;
         if (!placed.cropped)
         {
-            decodeRleData(object.rle, m_imgBuffer, m_video_width, m_video_height, placed.x, placed.y);
+            places.push_back(
+                {placed.id, placed.x, placed.y, false, {placed.x, placed.y, m_video_width, m_video_height}});
             continue;
         }
-        // The object is drawn whole first, at the size its segment gives. A damaged one can give 65535x65535, 4 GB
-        // for each place it is shown at: no more of it is drawn than the crop and the picture can show.
-        const int objectWidth = (std::min)({static_cast<int>(object.width), placed.cropX + placed.cropWidth,
-                                            placed.cropX + static_cast<int>(m_video_width)});
-        const int objectHeight = (std::min)({static_cast<int>(object.height), placed.cropY + placed.cropHeight,
-                                             placed.cropY + static_cast<int>(m_video_height)});
-        if (objectWidth <= 0 || objectHeight <= 0)
+        // ** THE CROP IS DRAWN, NOT THE WHOLE OBJECT. ** The object was drawn whole first, at the size its segment
+        // gives, and the crop copied from it: a segment that says 65535x65535 with a crop that starts at 60000 took 3.8
+        // GB, for each place it is shown at, from 420 bytes of a file (#71). The object is drawn straight into the
+        // picture, shifted by the crop, and only within the crop window, the object and the picture. That window takes
+        // the transparent colour first, as the copy of the whole object gave it where the object has no data.
+        const int cropRight = (std::min)(placed.cropX + placed.cropWidth, static_cast<int>(object.width));
+        const int cropBottom = (std::min)(placed.cropY + placed.cropHeight, static_cast<int>(object.height));
+        const int clip[4] = {placed.x, placed.y,
+                             (std::min)(placed.x + cropRight - placed.cropX, static_cast<int>(m_video_width)),
+                             (std::min)(placed.y + cropBottom - placed.cropY, static_cast<int>(m_video_height))};
+        if (cropRight <= placed.cropX || cropBottom <= placed.cropY || clip[2] <= clip[0] || clip[3] <= clip[1])
             continue;
-        whole.assign(static_cast<size_t>(objectWidth) * objectHeight, 0xff);
-        decodeRleData(object.rle, whole.data(), objectWidth, objectHeight, 0, 0);
-        const int right = (std::min)(placed.cropX + placed.cropWidth, objectWidth);
-        const int bottom = (std::min)(placed.cropY + placed.cropHeight, objectHeight);
-        for (int y = placed.cropY; y < bottom; ++y)
+        places.push_back(
+            {placed.id, placed.x - placed.cropX, placed.y - placed.cropY, true, {clip[0], clip[1], clip[2], clip[3]}});
+    }
+    // ** EACH OBJECT IS READ ONCE, AND THE PLACES ARE PAINTED FROM THE LAST. ** Each of up to 255 different places of
+    // an object read all of its data again, as far down as the picture goes, and wrote it over the places before:
+    // a set of 2 KB that shows an object of 2 MB at 255 places read 510 MB, and the data of an object has no limit.
+    // Each object is now read once for the set, into its runs, as far down and as far right as a place of it is drawn,
+    // and the places are painted from the last one back, each only where no place after it writes: every pixel of the
+    // picture is written once at most, with what the last place over it gives, as before.
+    std::map<uint16_t, PgsRuns> runsOf;
+    {
+        std::map<uint16_t, std::pair<int, int>> reach;  // of each object: the lines and columns drawn
+        for (const Place& place : places)
         {
-            const int py = placed.y + y - placed.cropY;
-            if (py >= m_video_height)
-                break;
-            for (int x = placed.cropX; x < right; ++x)
+            auto& [lines, columns] = reach[place.id];
+            lines = (std::max)(lines, place.clip[3] - place.y);
+            columns = (std::max)(columns, place.clip[2] - place.x);
+        }
+        for (const auto& [id, extent] : reach) readRuns(m_objects[id].rle, extent.first, extent.second, runsOf[id]);
+    }
+    // the parts of each line of the picture a place painted already writes, in order, where there is more than one
+    std::vector<std::vector<std::pair<int, int>>> written(places.size() > 1 ? m_video_height : 0);
+    for (auto place = places.rbegin(); place != places.rend(); ++place)
+    {
+        const PgsRuns& runs = runsOf[place->id];
+        const int lines = static_cast<int>(runs.lines.size()) - 1;
+        for (int py = place->clip[1]; py < place->clip[3]; ++py)
+        {
+            // what the place writes on this line: all of the crop window, the transparent colour where the object has
+            // no data, or the object's line as far as its runs go
+            const int line = py - place->y;
+            const uint32_t first = line < lines ? runs.lines[line] : 0;
+            const uint32_t last = line < lines ? runs.lines[line + 1] : 0;
+            int to = place->clip[2];
+            if (!place->cropped)
             {
-                const int px = placed.x + x - placed.cropX;
-                if (px >= m_video_width)
-                    break;
-                m_imgBuffer[static_cast<size_t>(py) * m_video_width + px] =
-                    whole[static_cast<size_t>(y) * objectWidth + x];
+                if (first == last)
+                    continue;
+                to = (std::min)(to, place->x + static_cast<int>(runs.runs[last - 1].x) + runs.runs[last - 1].count);
             }
+            const int from = place->clip[0];
+            if (from >= to)
+                continue;
+            uint8_t* row = m_imgBuffer + static_cast<size_t>(py) * m_video_width;
+            const auto paint = [&](const int x0, const int x1)
+            {
+                if (place->cropped)
+                    memset(row + x0, 0xff, static_cast<size_t>(x1 - x0));
+                // the first run that reaches into [x0, x1), and those after it that begin in it
+                const int column = x0 - place->x;
+                auto run =
+                    std::partition_point(runs.runs.begin() + first, runs.runs.begin() + last,
+                                         [&](const PgsRun& r) { return static_cast<int>(r.x) + r.count <= column; });
+                for (; run != runs.runs.begin() + last && place->x + static_cast<int>(run->x) < x1; ++run)
+                {
+                    const int a = (std::max)(x0, place->x + static_cast<int>(run->x));
+                    const int b = (std::min)(x1, place->x + static_cast<int>(run->x) + run->count);
+                    if (a < b)
+                        memset(row + a, run->colour, static_cast<size_t>(b - a));
+                }
+            };
+            if (written.empty())
+            {
+                paint(from, to);
+                continue;
+            }
+            // only where no place painted before, that is no later one, writes
+            std::vector<std::pair<int, int>>& done = written[py];
+            auto at = std::partition_point(done.begin(), done.end(),
+                                           [&](const std::pair<int, int>& part) { return part.second < from; });
+            int x = from;
+            for (auto part = at; x < to; ++part)
+            {
+                const int gapEnd = part == done.end() ? to : (std::min)(to, part->first);
+                if (x < gapEnd)
+                    paint(x, gapEnd);
+                if (part == done.end())
+                    break;
+                x = (std::max)(x, part->second);
+            }
+            // [from, to) joins the parts it touches
+            auto past = at;
+            int joinedFrom = from, joinedTo = to;
+            while (past != done.end() && past->first <= to)
+            {
+                joinedFrom = (std::min)(joinedFrom, past->first);
+                joinedTo = (std::max)(joinedTo, past->second);
+                ++past;
+            }
+            at = done.erase(at, past);
+            done.insert(at, {joinedFrom, joinedTo});
         }
     }
     return drawn;
@@ -359,7 +468,16 @@ void PGSStreamReader::renderDisplaySet()
         memset(m_scaledRgbBuffer, 0x00, static_cast<size_t>(m_scaled_width) * m_scaled_height * 4);
         return composeDisplaySet(part);
     };
-    m_dsDrawn = draw(which);
+    // ** A SET WITH NOTHING TO DRAW CLEARS NO PICTURE. ** The three pictures were cleared for every display set, also
+    // for one that shows no object with data: for a stream that says 4096x4096, 92 MB for a set of 37 bytes, minutes
+    // for each MB of such sets. Where composeDisplaySet would draw nothing, the set is now taken as drawn empty without
+    // clearing them: every drawing clears them first, and a clear (renderTextHide) does not read them.
+    bool anything = false;
+    for (const PgsPlacedObject& placed : m_dsObjects)
+        if (!((which == 1 && !placed.forced) || (which == 2 && placed.forced)))
+            if (const auto found = m_objects.find(placed.id); found != m_objects.end() && !found->second.rle.empty())
+                anything = true;
+    m_dsDrawn = anything && draw(which);
     if (m_dsDrawn)
     {
         // the same picture in the same colours, shown again without object data: it stays on the screen as it is.
@@ -523,15 +641,35 @@ bool PGSStreamReader::renderTwoObjects(const int64_t inTime)
     curPos += rLen;
     m_render->givePacked(packed[0], a.width);
     rLen = m_render->composeObjectDefinition(curPos, firstDone, dts, 0, a.height - 1, m_demuxMode, 0);
-    m_renderedBlocks.emplace_back(firstDone, dts, rLen, curPos);
+    addObjectBlocks(firstDone, dts, rLen, curPos);
     curPos += rLen;
     m_render->givePacked(packed[1], b.width);
     rLen = m_render->composeObjectDefinition(curPos, bothDone, firstDone, 0, b.height - 1, m_demuxMode, 1);
-    m_renderedBlocks.emplace_back(bothDone, firstDone, rLen, curPos);
+    addObjectBlocks(bothDone, firstDone, rLen, curPos);
     curPos += rLen;
     rLen = m_render->composeEnd(curPos, bothDone, bothDone, m_demuxMode);
     m_renderedBlocks.emplace_back(bothDone, bothDone, rLen, curPos);
     return true;
+}
+
+// ** A LARGE DRAWN PICTURE GOES INTO SEVERAL PES PACKETS. ** An object of more than about 64 KB is composed as several
+// object segments, each of which fits a PES packet of a transport stream. They were handed on as one block, so they
+// all went into one PES packet, longer than the 65535 bytes its length can say, and a large picture drawn at another
+// size, such as a DVD subtitle drawn at 1920x1080, stopped the mux of a TS or a disc. Each segment is now a block of
+// its own and goes into a PES packet of its own. An object of one segment is one block, as before.
+void PGSStreamReader::addObjectBlocks(const int64_t pts, const int64_t dts, const int len, uint8_t* data)
+{
+    const int header = m_demuxMode ? 10 : 0;  // the "PG" header in front of each segment of a demux
+    int left = len;
+    while (left > 0)
+    {
+        int segment = left;
+        if (left >= header + 3)
+            segment = FFMIN(left, header + 3 + AV_RB16(data + header + 1));
+        m_renderedBlocks.emplace_back(pts, dts, segment, data);
+        data += segment;
+        left -= segment;
+    }
 }
 
 // The time of a display set on the frame grid of the video, in 90 kHz ticks: rounded to the nearest frame as
@@ -692,7 +830,7 @@ void PGSStreamReader::renderTextShow(int64_t inTime)
     m_renderedBlocks.emplace_back(dts, dts, rLen, curPos);
     curPos += rLen;
     rLen = m_render->composeObjectDefinition(curPos, odfPTS, dts, 0, m_objectWindowHeight - 1, m_demuxMode);
-    m_renderedBlocks.emplace_back(odfPTS, dts, rLen, curPos);
+    addObjectBlocks(odfPTS, dts, rLen, curPos);
     curPos += rLen;
     rLen = m_render->composeEnd(curPos, odfPTS, odfPTS, m_demuxMode);
     m_renderedBlocks.emplace_back(odfPTS, odfPTS, rLen, curPos);
@@ -785,6 +923,55 @@ void PGSStreamReader::warnSupDamage()
                "Warning: PGS stream (track " << m_streamIndex
                                              << "): a damaged segment in the .sup file was skipped. Reading goes on "
                                                 "at the next segment.");
+}
+
+static bool knownSegmentType(const uint8_t type)
+{
+    return type == PALETTE_DEF_SEGMENT || type == OBJECT_DEF_SEGMENT || type == PCS_DEF_SEGMENT ||
+           type == WINDOWS_DEF_SEGMENT || type == END_DEF_SEGMENT;
+}
+
+// What may follow a whole segment of a transport stream: the next PES, or another segment of the same PES whose own
+// length ends at one of the two, in the data. Where the data ends at the segment's end, nothing can be told, and the
+// segment is taken as it is; a segment after it that runs past the data is not seen to be one: a palette is full of
+// the byte 0x80, the code of the end segment, and such a byte with the next two as its "length" let a segment that
+// had lost bytes through.
+bool PGSStreamReader::plausibleAfterSegment(const uint8_t* p, const int depth) const
+{
+    if (m_bufEnd - p < 4)
+        return depth == 0;
+    if (p[0] == 0 && p[1] == 0 && p[2] == 1 && p[3] == 0xBD)
+        return true;
+    if (!knownSegmentType(p[0]))
+        return false;
+    return depth > 0 || plausibleAfterSegment(p + 3 + AV_RB16(p + 1), depth + 1);
+}
+
+// The next PES header of a PGS stream in [from, to): private stream 1, the marker bits of its header, a time (each
+// PES of PGS has one) and, after the header, a known segment type, all of it in the data: the bytes 00 00 01 BD can
+// stand in the picture data of an object. Nothing when there is none.
+uint8_t* PGSStreamReader::findPesStart(uint8_t* from, const uint8_t* to) const
+{
+    for (uint8_t* p = from; p < to && p + 9 <= m_bufEnd; ++p)
+    {
+        if (p[0] != 0 || p[1] != 0 || p[2] != 1 || p[3] != 0xBD || (p[6] & 0xC0) != 0x80 || !(p[7] & 0x80) || p[8] < 5)
+            continue;
+        const uint8_t* segment = p + 9 + p[8];
+        if (segment < m_bufEnd && knownSegmentType(*segment))
+            return p;
+    }
+    return nullptr;
+}
+
+void PGSStreamReader::warnPesDamage()
+{
+    if (m_pesDamagedSegments++ == 0)
+        LTRACE(LT_WARN, 2,
+               "Warning: PGS stream (track "
+                   << m_streamIndex << "): data of a segment at "
+                   << floatToTime(static_cast<double>(m_lastPTS) / INTERNAL_PTS_FREQ, '.')
+                   << " was lost in the source, and the segment was left out, so the subtitle picture there may be "
+                      "missing. Reading goes on at the next segment; a later damaged one is left out as well.");
 }
 
 // ** forced-pictures: THE FORCED PICTURES ALONE. ** The packets of the source carry its segments, one to a packet, a
@@ -900,9 +1087,17 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         if (m_containerType == ContainerType::ctSUP && m_bufEnd - from >= 2)
             if (uint8_t* next = findSupMarker(from))
                 from = next;
-        intDecodeStream(from, m_bufEnd - from);
+        uint8_t* composition = intDecodeStream(
+            from, m_bufEnd - from, m_containerType == ContainerType::ctM2TS || m_containerType == ContainerType::ctTS);
         if (m_video_height == 0)
             return NEED_MORE_DATA;
+        // found by its PES header: the bytes before it are what is left of a damaged start, and are passed over, as
+        // the data in which no composition is found is
+        if (composition)
+        {
+            m_processedSize += composition - m_curPos;
+            m_curPos = composition;
+        }
         // Random bytes on an S_HDMV/PGS line hold a "PG" and a segment code 0x16 by chance, and their "size" of
         // 15162:26915 at frame rate 0 was scaled to 1920:1080 and muxed as subtitles, at exit 0
         if (m_badDescriptor)
@@ -1067,7 +1262,10 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
     {
         m_supExpectMarker = false;
         m_supStarted = true;
-        if (m_bufEnd - m_curPos < 10)
+        // (a composition segment is read whole: whether it clears the screen, below)
+        if (m_bufEnd - m_curPos < 10 ||
+            (!m_joinStartsNs.empty() &&
+             (m_bufEnd - m_curPos < 11 || (m_curPos[10] == 0x16 && m_bufEnd - m_curPos < 24))))
         {
             m_tmpBufferLen = m_bufEnd - m_curPos;
             memmove(m_tmpBuffer.data(), m_curPos, static_cast<size_t>(m_tmpBufferLen));
@@ -1079,6 +1277,8 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         if (m_joinPending)
         {
             m_joinPending = false;
+            m_joinClearing = false;
+            m_joinShownPts = INT64_MIN;
             ++m_joinFile;
             if (m_joinFile < m_joinStartsNs.size())
                 m_joinShift = m_joinStartsNs[m_joinFile] * (INTERNAL_PTS_FREQ / 1000000) / 1000;
@@ -1089,6 +1289,33 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
             m_lastDTS = m_lastPTS;
         m_lastPTS += m_joinShift;
         m_lastDTS += m_joinShift;
+        // ** A .SUP OF A JOIN ENDS WHERE THE NEXT FILE'S SUBTITLES BEGIN. ** A demuxed .sup ends with a display set
+        // that clears the screen some seconds after its last subtitle, past the end of its file: it came among the
+        // subtitles of the next file, out of the order of their times. A display set that only clears the screen (a
+        // composition without objects, and the segments after it), past the first display set of the next file, is
+        // moved to just before that set is decoded: the last subtitle of the file stays on the screen up to there, as
+        // the TS's own track shows it, and the decoding times keep their order. Not in front of a subtitle of its own
+        // file (a subtitle sent ahead of its time, so that it lies past the joint), and not where the next file is
+        // placed by its video only.
+        if (!m_joinStartsNs.empty() && m_curPos[10] == 0x16)
+        {
+            m_joinClearing = m_bufEnd - m_curPos >= 24 && m_curPos[23] == 0;
+            if (!m_joinClearing)
+                m_joinShownPts = m_lastPTS;
+        }
+        if (m_joinClearing && m_joinFile + 1 < m_joinStartsNs.size() && m_joinFile + 1 < m_joinFirstSets.size() &&
+            m_joinFirstSets[m_joinFile + 1] >= 0)
+        {
+            // (a tick of the 90 kHz clock before it, so that the two sets keep their order)
+            const int64_t next =
+                static_cast<int64_t>(static_cast<double>(getTimeValueNano(m_joinFirstSets[m_joinFile + 1])) * m_scale) +
+                m_joinStartsNs[m_joinFile + 1] * (INTERNAL_PTS_FREQ / 1000000) / 1000 - INTERNAL_PTS_FREQ / 90000;
+            if (m_lastPTS > next && next > m_joinShownPts)
+            {
+                m_lastPTS = next;
+                m_lastDTS = FFMIN(m_lastDTS, next);
+            }
+        }
         m_maxPTS = FFMAX(m_maxPTS, m_lastPTS);
         m_curPos += 10;
         m_processedSize += 10;
@@ -1105,6 +1332,28 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         return 0;
     }
 
+    // After a segment that lost data and no PES header yet (skipLostSegment): the next one is looked for before
+    // anything is read. The bytes kept for it were read as a segment, and one with a known first byte went through.
+    if (m_seekPes)
+    {
+        if (uint8_t* next = findPesStart(m_curPos, m_bufEnd))
+        {
+            m_seekPes = false;
+            m_processedSize += next - m_curPos;
+            m_curPos = next;
+        }
+        else
+        {
+            if (m_bufEnd - m_curPos > 24)  // a PES header of PGS and the first byte after it fit in the bytes kept
+            {
+                m_processedSize += m_bufEnd - 24 - m_curPos;
+                m_curPos = m_bufEnd - 24;
+            }
+            m_tmpBufferLen = m_bufEnd - m_curPos;
+            memmove(m_tmpBuffer.data(), m_curPos, static_cast<size_t>(m_tmpBufferLen));
+            return NEED_MORE_DATA;
+        }
+    }
     const bool pesStartCode = m_curPos[0] == 0 && m_curPos[1] == 0 && m_curPos[2] == 01;
 
     if (pesStartCode)
@@ -1138,6 +1387,8 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         m_curPos += pesHeaderLen;
         m_processedSize += pesHeaderLen;
         m_state = State::stParsePGS;
+        // a PES of a transport stream (a .sup has none; bytes 00 00 01 at a segment start in a damaged one are none)
+        m_pesFramed = m_containerType != ContainerType::ctSUP;
 
         avPacket.pts = m_lastPTS;
         avPacket.dts = m_lastDTS;
@@ -1160,11 +1411,39 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
     }
     const uint8_t segment_type = *m_curPos;
     const auto segment_len = AV_RB16(m_curPos + 1);
+    // ** A SEGMENT OF A TRANSPORT STREAM THAT LOST DATA IS LEFT OUT. ** After a lost TS packet inside a segment, its
+    // length ran on into the PES after it, and the reader went on in the middle of the data: one lost packet stopped
+    // the mux of a whole M2TS ("A packet of 77380 bytes ... does not fit in one PES packet"), and a demux to .sup ended
+    // with "Demux complete" and 11 of 38 subtitle pictures. A segment that is no segment, or whose length does not end
+    // at the next PES or segment, is left out, with a warning, and reading goes on at the next PES header.
+    if (m_pesFramed && !knownSegmentType(segment_type))
+    {
+        if (uint8_t* next = findPesStart(m_curPos + 1, m_bufEnd))
+        {
+            warnPesDamage();
+            m_processedSize += next - m_curPos;
+            m_curPos = next;
+            return readSourcePacket(avPacket);
+        }
+        warnPesDamage();
+        m_seekPes = true;  // the next PES header is looked for in the data that comes (see m_seekPes)
+        return readSourcePacket(avPacket);
+    }
     if (m_bufEnd - m_curPos < 3ll + segment_len)
     {
         m_tmpBufferLen = m_bufEnd - m_curPos;
         memmove(m_tmpBuffer.data(), m_curPos, static_cast<size_t>(m_tmpBufferLen));
         return NEED_MORE_DATA;
+    }
+    if (m_pesFramed && !plausibleAfterSegment(m_curPos + 3 + segment_len))
+    {
+        if (uint8_t* next = findPesStart(m_curPos + 3, m_curPos + 3 + segment_len))
+        {
+            warnPesDamage();
+            m_processedSize += next - m_curPos;
+            m_curPos = next;
+            return readSourcePacket(avPacket);
+        }
     }
     if (m_containerType == ContainerType::ctSUP)
     {
@@ -1181,7 +1460,9 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
                 m_processedSize += next - m_curPos;
                 m_curPos = next;
                 m_supExpectMarker = false;
-                return readPacket(avPacket);
+                // the segment at the marker as it is: readPacket hands segments to the forced filter, which then had
+                // the next one twice, and the first forced picture after the damage came out in two pieces (#73)
+                return readSourcePacket(avPacket);
             }
         }
         m_supExpectMarker = true;
@@ -1397,7 +1678,7 @@ CheckStreamRez PGSStreamReader::checkStream(uint8_t* buffer, int len, ContainerT
             buffer = first;
         }
     }
-    intDecodeStream(buffer, len);
+    intDecodeStream(buffer, len, containerType == ContainerType::ctM2TS || containerType == ContainerType::ctTS);
     if (m_video_height != 0)
     {
         std::ostringstream ostr;
@@ -1407,14 +1688,42 @@ CheckStreamRez PGSStreamReader::checkStream(uint8_t* buffer, int len, ContainerT
     return rez;
 }
 
-void PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len)
+uint8_t* PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len, const bool pesFramed)
 {
     const uint8_t* bufEnd = buffer + len;
     uint8_t* curPos = buffer;
+    // ** THE FIRST COMPOSITION OF A TRANSPORT STREAM IS FOUND BY ITS PES HEADER. ** The segments were followed by their
+    // lengths from the first byte. Where the data began inside a segment, or a packet of a segment before the first
+    // composition was lost, the lengths led into the middle of the data and past every composition, and the listing
+    // gave the track no picture size and no frame rate. Where they lead to bytes that are no segment, or to none, the
+    // first PES header followed by a composition is taken now, as the reader of the segments finds its way back after
+    // lost data.
+    bool searched = false;  // once: where none is found, the lengths are followed on as before
+    const auto byPesHeader = [&]() -> uint8_t*
+    {
+        if (!pesFramed || searched)
+            return nullptr;
+        searched = true;
+        for (uint8_t* p = buffer; p + 9 <= bufEnd; ++p)
+        {
+            if (p[0] != 0 || p[1] != 0 || p[2] != 1 || p[3] != 0xBD || (p[6] & 0xC0) != 0x80 || !(p[7] & 0x80) ||
+                p[8] < 5)
+                continue;
+            uint8_t* segment = p + 9 + p[8];
+            if (bufEnd - segment < 8 || segment[0] != PCS_DEF_SEGMENT || AV_RB16(segment + 1) < 5 ||
+                bufEnd - segment < 3ll + AV_RB16(segment + 1))
+                continue;
+            BitStreamReader bitReader{};
+            bitReader.setBuffer(segment + 3, bufEnd);
+            video_descriptor(bitReader);
+            return p;
+        }
+        return nullptr;
+    };
     while (curPos < bufEnd)
     {
         if (bufEnd - curPos < 10)
-            return;
+            return byPesHeader();
         if (curPos[0] == 'P' && curPos[1] == 'G')
             curPos += 10;
         else if (curPos[0] == 0 && curPos[1] == 0 && curPos[2] == 1)
@@ -1422,15 +1731,18 @@ void PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len)
             const auto pesPacket = reinterpret_cast<PESPacket*>(curPos);
             curPos += pesPacket->getHeaderLength();
             if (curPos >= bufEnd)
-                return;
+                return byPesHeader();
         }
 
         if (bufEnd - curPos < 3)
-            return;
+            return byPesHeader();
         const uint8_t segment_type = *curPos;
         const auto segment_len = AV_RB16(curPos + 1);
+        if (!knownSegmentType(segment_type))
+            if (uint8_t* pes = byPesHeader())
+                return pes;
         if (bufEnd - curPos < 3ll + segment_len)
-            return;
+            return byPesHeader();
 
         curPos += 3;
         if (segment_type == 0x16)
@@ -1438,10 +1750,11 @@ void PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len)
             BitStreamReader bitReader{};
             bitReader.setBuffer(curPos, bufEnd);
             video_descriptor(bitReader);
-            return;
+            return nullptr;
         }
         curPos += segment_len;
     }
+    return byPesHeader();
 }
 
 int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,

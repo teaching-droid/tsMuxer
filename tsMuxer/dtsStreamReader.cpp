@@ -1119,7 +1119,13 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         m_frameDuration = static_cast<double>(pi_frame_length) * INTERNAL_PTS_FREQ / pi_sample_rate;
 
         afterFrameData = buff + i_frame_size;
-        if (afterFrameData > end - 4)
+        // ** THE FRAME OF A BURST IS WHOLE WHEN ITS LENGTH IS THERE. ** A core frame waits for four bytes behind it,
+        // which tell whether an extension follows. A frame taken out of a burst has none behind it: such a burst holds
+        // a core frame alone, and the frames come one by one as their bursts are read. In front of samples without
+        // bursts nothing follows the last frame: waiting for it would keep that frame in the reader while the time
+        // of the track goes on, and write it late by the length of those samples.
+        const bool burstFrame = m_packed.state() == BurstUnpacker::State::yes && afterFrameData <= end;
+        if (afterFrameData > end - 4 && !burstFrame)
             return NOT_ENOUGH_BUFFER;
 
         // ** A CORE FRAME THAT RUNS INTO THE NEXT FRAME IS NOT A FRAME. ** DTS has no CRC, and the length of a frame
@@ -1159,7 +1165,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         }
     }
 
-    if (loadUnaligned<uint32_t>(afterFrameData) == my_htonl(DTS_HD_PREFIX))
+    if (end - afterFrameData >= 4 && loadUnaligned<uint32_t>(afterFrameData) == my_htonl(DTS_HD_PREFIX))
     {
         m_dts_hd_mode = true;
 
@@ -1597,7 +1603,70 @@ void DTSStreamReader::toBigEndian16(const WordForm form, std::vector<uint8_t>& i
     in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(pos));
 }
 
+void DTSStreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs, const int64_t gapNs)
+{
+    if (!m_packed.holdJump(BurstUnpacker::sourceOf(m_containerType), {atByte, toNs, atNs, gapNs}))
+        SimplePacketizerReader::addTimeJump(atByte, toNs, atNs, gapNs);
+}
+
+// ** DTS PACKED FOR A DIGITAL OUTPUT IS MUXED AS THE DTS IT IS. ** DTS made to be played over S/PDIF or HDMI comes in
+// bursts in 16-bit stereo samples, and a capture of such an output holds them as the samples of a WAV, as the PCM of a
+// Matroska or MP4 file, or as the LPCM track of an M2TS. It was muxed as PCM, which plays as noise: only AC-3 was
+// taken out of bursts, and only from a WAV. The frames are taken out now (BurstUnpacker), in 16-bit big-endian words,
+// the form a disc carries. Sound without bursts goes on as it came (setBufferWords).
 void DTSStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bool lastBlock)
+{
+    const BurstUnpacker::Source source = BurstUnpacker::sourceOf(m_containerType);
+    const BurstUnpacker::Hand hand =
+        m_packed.take(data ? data + MAX_AV_PACKET_SIZE : nullptr, dataLen, lastBlock, source);
+    // the marks of the container that are placed now, at the frames
+    for (const auto& jump : m_packed.takeJumps())
+        SimplePacketizerReader::addTimeJump(jump[0], jump[1], jump[2], jump[3]);
+    if (hand == BurstUnpacker::Hand::asGiven)
+    {
+        setBufferWords(data, dataLen, lastBlock);
+        return;
+    }
+    std::vector<uint8_t>& out = m_packed.out();
+    if (hand == BurstUnpacker::Hand::nothing)
+    {
+        SimplePacketizerReader::setBuffer(out.data(), 0, false);  // more of the file first
+        return;
+    }
+    const auto size = static_cast<uint32_t>(out.size() - MAX_AV_PACKET_SIZE);
+    if (hand == BurstUnpacker::Hand::kept)
+    {
+        setBufferWords(out.data(), size, lastBlock);
+        return;
+    }
+    m_words = WordForm::be16;
+    m_packed.say(getCodecInfo().displayName, m_streamIndex, source, lastBlock, m_testMode);
+    SimplePacketizerReader::setBuffer(out.data(), size, lastBlock);
+}
+
+// ** THE READER SAYS HOW FAR ITS SAMPLES HAVE GOT. ** As the AC-3 reader does (AC3StreamReader::readPacket): the frame
+// behind a passage without bursts waits for the other streams, and while no frame comes, the packet without data
+// carries the time the samples read stand for.
+int DTSStreamReader::readPacket(AVPacket& avPacket)
+{
+    // the gaps by time of a packed track are placed by its samples (BurstUnpacker::keepGaps)
+    if (m_packed.state() == BurstUnpacker::State::yes)
+        m_packed.keepGaps(m_timeGaps);
+    const int64_t gapsBefore = BurstUnpacker::sumGaps(m_timeGaps);
+    int rez;
+    {
+        const BurstUnpacker::Depth depth(m_readDepth);
+        rez = SimplePacketizerReader::readPacket(avPacket);
+    }
+    // once for a packet: where the base reader leaves a frame out, it reads the next one through this function again
+    if (m_packed.state() == BurstUnpacker::State::yes && m_readDepth == 0)
+        m_packed.afterRead(rez, avPacket, m_readBytes - (m_bufEnd - m_curPos),
+                           {m_curPts, m_markGap, m_stretch, m_timeOffset}, m_streamIndex, m_testMode,
+                           gapsBefore - BurstUnpacker::sumGaps(m_timeGaps));
+    return rez;
+}
+
+void DTSStreamReader::setBufferWords(uint8_t* data, const uint32_t dataLen, const bool lastBlock)
 {
     // the other forms come in a file of their own or a WAV; a container's frames, each with its own time, are passed on
     // as they come
@@ -1656,10 +1725,13 @@ void DTSStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
 int64_t DTSStreamReader::getProcessedSize()
 {
     const int64_t processed = SimplePacketizerReader::getProcessedSize();
-    if (m_words == WordForm::be16 || m_words == WordForm::unknown || m_wordsPassed <= 0)
+    // frames taken out of bursts stand for the bytes of the samples that held them
+    const bool packed = m_packed.state() == BurstUnpacker::State::yes;
+    const int64_t in = packed ? m_packed.sourceBytes() : m_wordsIn;
+    const int64_t passed = packed ? m_packed.passedBytes() : m_wordsPassed;
+    if ((!packed && (m_words == WordForm::be16 || m_words == WordForm::unknown)) || passed <= 0)
         return processed;
-    return static_cast<int64_t>(static_cast<double>(processed) * static_cast<double>(m_wordsIn) /
-                                static_cast<double>(m_wordsPassed));
+    return static_cast<int64_t>(static_cast<double>(processed) * static_cast<double>(in) / static_cast<double>(passed));
 }
 
 double DTSStreamReader::getFrameDuration()

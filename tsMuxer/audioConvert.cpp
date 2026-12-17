@@ -650,6 +650,17 @@ std::string run(const std::string& ffmpeg, const Source& source, const Spec& spe
         return "the folder for temporary files (" + textOf(out.parent_path()) +
                ") is full: the converted sound is written there first. Make room, or point TEMP (TMPDIR) to a "
                "drive with room";
+    // ** FFMPEG THAT CANNOT ENCODE THE AC-3 SAYS SO. ** ffmpeg's encoder runs out of bits at a low rate for more
+    // than two channels, and only for some sound: 5.1 at 32 kbit/s, and loud, dense 5.1 at 64, where quiet 5.1 at 64
+    // is made. The job ended with "ffmpeg ended with exit code -22 and made no sound file" alone, after the whole track
+    // had been read. Every rate of AC-3 is still tried; such an end below the usual rates says that ffmpeg could not
+    // encode the channels at that rate (the line names both), and which rates are usual.
+    if (const int kbps = spec.kbps > 0 ? spec.kbps : suggestedKbps(source, spec.stereo);
+        exitCode != 0 && ac3 && channels > 2 && kbps < 384)
+        return "ffmpeg could not encode it (" + source.map + " of " + source.file + "): it ended with exit code " +
+               std::to_string(exitCode) + " and made no sound file. At " + std::to_string(kbps) +
+               " kbit/s its AC-3 encoder can run out of bits for " + channelText(channels) +
+               ": usual are 384 to 640 kbit/s";
     if (exitCode != 0 || !std::filesystem::is_regular_file(out, ec) || std::filesystem::file_size(out, ec) == 0)
         return "ffmpeg ended with exit code " + std::to_string(exitCode) + " and made no sound file (" + source.map +
                " of " + source.file + ")";

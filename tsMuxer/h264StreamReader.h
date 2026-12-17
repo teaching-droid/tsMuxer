@@ -82,6 +82,9 @@ class H264StreamReader final : public MPEGStreamReader
         return curNalUnit ? !static_cast<SPSUnit*>(curNalUnit)->frame_mbs_only_flag : getInterlaced();
     }
     bool codesFramesOnly(void* curNalUnit) override;
+    // With insertSEI or forceSEI, and where pulldown is taken out, the reader writes a timing of its own at one rate
+    // into the stream (an HRD, fixed_frame_rate_flag, picture timing SEI), which a hole kept would break: it is closed
+    [[nodiscard]] bool keepsHoles() const override { return !m_needSeiCorrection; }
     // Of a packet that holds the two fields of a frame (a field pair goes out as one packet, see processSliceNal):
     // where the access unit of the second field begins, the first unit after the last slice of the first field; -1 for
     // a packet of one picture, or one whose slices cannot be read.
@@ -104,6 +107,54 @@ class H264StreamReader final : public MPEGStreamReader
     [[nodiscard]] int getStreamHDR() const override { return 0; }
     [[nodiscard]] bool getColourDesc(uint8_t& primaries, uint8_t& transfer, uint8_t& matrix) const override;
     bool getInterlaced() override;
+    // Of a single view stream, or of the first view of a 3D stream, its first SPS that is not of the views
+    [[nodiscard]] VideoCoding getVideoCoding() const override { return videoCodingOf(false); }
+
+   public:
+    // Of the second view of a 3D stream (secondView), its first subset SPS of the views; where the stream has no SPS of
+    // the kind asked for, its first SPS
+    [[nodiscard]] VideoCoding videoCodingOf(const bool secondView) const
+    {
+        VideoCoding c;
+        const SPSUnit* sps = nullptr;
+        for (const auto& [id, s] : m_spsMap)
+            if ((s->profile_idc == 118 || s->profile_idc == 128) == secondView)
+            {
+                sps = s;
+                break;
+            }
+        if (sps == nullptr && !m_spsMap.empty())
+            sps = m_spsMap.begin()->second;
+        if (sps == nullptr)
+            return c;
+        c.profile = sps->profile_idc;
+        c.level = sps->level_idc;
+        c.bitDepth = static_cast<int>(sps->bit_depth_luma_minus8) + 8;
+        c.chroma = static_cast<int>(sps->chroma_format_idc);
+        c.constrained = sps->m_nalBuffer && sps->m_nalBufferLen > 2 && (sps->m_nalBuffer[2] & 0x40) != 0;
+        return c;
+    }
+
+    // Whether the block read so far holds the second view of 3D video alone: the parameter sets of the views (a subset
+    // SPS), and neither an SPS nor a slice of a first view before or after them. A track of both views has those.
+    [[nodiscard]] bool secondViewAlone() const
+    {
+        if (m_buffer == nullptr)
+            return false;
+        bool views = false;
+        for (uint8_t* nal = NALUnit::findNextNAL(m_buffer, m_bufEnd); nal < m_bufEnd - 4;
+             nal = NALUnit::findNextNAL(nal, m_bufEnd))
+        {
+            const auto type = static_cast<NALUnit::NALType>(*nal & 0x1f);
+            if (type == NALUnit::NALType::nuSPS || type == NALUnit::NALType::nuSliceIDR ||
+                type == NALUnit::NALType::nuSliceNonIDR)
+                return false;
+            views = views || type == NALUnit::NALType::nuSubSPS;
+        }
+        return views;
+    }
+
+   protected:
     bool isIFrame() override { return m_lastIFrame; }
     // virtual bool isIFrame() { return m_lastSliceIDR; }
 

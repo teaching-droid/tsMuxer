@@ -348,6 +348,10 @@ double VVCStreamReader::getStreamFPS(void* curNalUnit)
 
 bool VVCStreamReader::skipNal(uint8_t* nal)
 {
+    // every unit of a picture before the first parameter sets, as in the HEVC reader
+    if (m_auLeftOut)
+        return true;
+
     const auto nalType = static_cast<VvcUnit::NalType>(nal[1] >> 3);
 
     if (nalType == VvcUnit::NalType::FD)
@@ -406,8 +410,39 @@ bool VVCStreamReader::isSuffix(const VvcUnit::NalType nalType) const
     }
 }
 
+// ** A PICTURE BEFORE THE FIRST PARAMETER SETS IS LEFT OUT, AS IN HEVC. ** A stream that begins before its first SPS
+// and PPS (a recording cut inside a group) has pictures nothing can read. They were written: each as a picture of its
+// own in a TS and a demux, where the check of the first buffer had read the sets that come after them, and else all
+// in one access unit with the first picture that can be decoded (25 pictures in one cut). Such a picture is
+// now an access unit of its own, as its picture header or a delimiter begins it, and is left out as in the HEVC
+// reader: counted, and its time passes; it is not written, nor counted in "Processed N video frames". (From a
+// transport stream the demuxer leaves out such PES already, TSDemuxer::skipsLeadingPes, which keeps the sound in step.)
+void VVCStreamReader::passPictureLeftOut()
+{
+    frameLeftOut();
+    ++m_picturesLeftOutBeforeSets;
+    if (m_totalFrameNum++ > 0)
+        m_curDts += m_pcrIncPerFrame;
+    m_curPts = m_curDts;
+    m_frameNum++;
+    m_firstFrame = false;
+}
+
 void VVCStreamReader::incTimings()
 {
+    if (m_auLeftOut)
+    {
+        passPictureLeftOut();
+        return;
+    }
+    if (m_picturesLeftOutBeforeSets > 0)
+    {
+        LTRACE(LT_INFO, 2,
+               "VVC: " << m_picturesLeftOutBeforeSets
+                       << (m_picturesLeftOutBeforeSets == 1 ? " picture comes" : " pictures come")
+                       << " before the first parameter sets of the stream and cannot be decoded. Left out.");
+        m_picturesLeftOutBeforeSets = 0;
+    }
     if (m_totalFrameNum++ > 0)
         m_curDts += m_pcrIncPerFrame;
     const int delta = m_frameNum - m_fullPicOrder;
@@ -417,6 +452,34 @@ void VVCStreamReader::incTimings()
     if (m_fullPicOrder < 0)
         ++m_shownBeforeStart;
     m_firstFrame = false;
+    // ** THE PICTURE AFTER LOST DATA GOES ON AT ITS OWN TIME, AS IN HEVC. ** (MPEGStreamReader::lossMove) After lost
+    // packets of a transport stream every picture came early by the pictures lost, to the end. The pictures after a
+    // loss up to the next IRAP picture give no depth: their count can be one that wrapped past what can be told across
+    // the loss, and none is shown before it is decoded. At the IRAP picture the clock goes on at its PES time, and the
+    // pictures after it with it, by whole pictures.
+    const bool afterLoss = lossBefore(m_pictureByte);
+    if (afterLoss && delta > m_frameDepth)
+        m_curPts = m_curDts - m_frameDepth * m_pcrIncPerFrame;
+    int64_t dtsMove = 0;
+    if (const int64_t move = lossMove(m_pictureByte, m_pictureIrap, m_curPts, m_curDts, &dtsMove); move > 0)
+    {
+        const int pictures = static_cast<int>(move / m_pcrIncPerFrame);
+        m_curDts += move;
+        m_curPts += move;
+        m_frameNum += pictures;
+        m_fullPicOrder += pictures;
+        m_picOrderBase += pictures;
+        m_maxFullPicOrder = (std::max)(m_maxFullPicOrder, m_fullPicOrder);
+    }
+    // the decoding times alone, where the order count kept the presentation times through the loss: the pictures
+    // lost are counted, so the times shown stay as they are
+    if (dtsMove > 0)
+    {
+        m_curDts += dtsMove;
+        m_frameNum += static_cast<int>(dtsMove / m_pcrIncPerFrame);
+    }
+    if (afterLoss)
+        return;
 
     if (delta > m_frameDepth)
     {
@@ -656,7 +719,12 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
     int rez;
     bool sliceFound = false;
     m_spsPpsFound = false;
+    // The access unit carries its parameter sets only when it carries its SPS and PPS, and its VPS where the stream
+    // has one, as for HEVC (hevcStreamReader.cpp, intDecodeNAL): any one of them counted for all. VPS 1, SPS 2, PPS 4.
+    unsigned setsInAu = 0;
+    const auto allSets = [&]() { return (setsInAu & 6) == 6 && ((setsInAu & 1) || m_vpsBuffer.isEmpty()); };
     m_lastIFrame = false;
+    m_auLeftOut = false;  // the access unit is read from its start again where the call is repeated
 
     bool phInAu = false;  // this access unit has a picture header unit
     const uint8_t* prevPos = nullptr;
@@ -672,8 +740,39 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
         // from the first byte, so most units were taken for something else and pictures were split or merged: 11 of
         // 15 test streams came out with the wrong number of pictures, and a two-layer stream with none at all.
         const auto nalType = static_cast<VvcUnit::NalType>(curPos[1] >> 3);
+        // A picture before the first parameter sets (passPictureLeftOut): its slices and the units after them that
+        // belong to it are told by their type alone, as isSlice and isSuffix tell them once the sets are there.
+        const bool noSets = (m_setsRead & 6) != 6 || !m_sps || !m_pps;
+        const bool vclWithoutSets =
+            noSets && (nalType == VvcUnit::NalType::TRAIL || nalType == VvcUnit::NalType::STSA ||
+                       nalType == VvcUnit::NalType::RADL || nalType == VvcUnit::NalType::RASL ||
+                       nalType == VvcUnit::NalType::IDR_W_RADL || nalType == VvcUnit::NalType::IDR_N_LP ||
+                       nalType == VvcUnit::NalType::CRA || nalType == VvcUnit::NalType::GDR);
+        const bool suffixWithoutSets =
+            noSets && sliceFound &&
+            (nalType == VvcUnit::NalType::SUFFIX_APS || nalType == VvcUnit::NalType::SUFFIX_SEI ||
+             nalType == VvcUnit::NalType::EOS || nalType == VvcUnit::NalType::EOB || nalType == VvcUnit::NalType::FD ||
+             nalType == VvcUnit::NalType::RSV_NVCL_27 || nalType == VvcUnit::NalType::UNSPEC_30 ||
+             nalType == VvcUnit::NalType::UNSPEC_31);
         if ((curPos[0] & 0x3f) != 0)
             ;  // a unit of a layer above the base layer belongs to the access unit around it
+        else if (vclWithoutSets)
+        {
+            // as a slice with the sets: one that carries its picture header begins the next picture
+            if (sliceFound && (curPos[2] & 0x80))
+            {
+                m_lastDecodedPos = prevPos;
+                incTimings();
+                return 0;
+            }
+            if (!sliceFound)
+                m_auLeftOut = true;
+            sliceFound = true;
+        }
+        else if (suffixWithoutSets)
+        {
+            // stays with the picture before
+        }
         else if (isSlice(nalType))
         {
             // A picture begins at its picture header. When the slice carries it (the first bit of the slice header),
@@ -696,6 +795,8 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 m_slice->decodeBuffer(curPos, FFMIN(curPos + MAX_SLICE_HEADER, sliceEnd));
                 rez = m_slice->deserialize(m_sps, m_pps);
                 const bool irap = nalType >= VvcUnit::NalType::IDR_W_RADL && nalType <= VvcUnit::NalType::CRA;
+                m_pictureByte = byteOf(curPos);
+                m_pictureIrap = irap;
                 // A damaged picture header, as for HEVC, keeps its picture, as it came, and gives it an order.
                 // That includes the first slice of an access unit with no picture header at all, neither its own
                 // unit nor in the slice: the flag that said it carries one was lost with the rest of its header.
@@ -756,6 +857,19 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                         }
                         m_joinPos = nullptr;
                     }
+                    // ** AND SO DOES A GROUP AFTER LOST DATA. ** (MPEGStreamReader::lossBefore) The first CRA
+                    // picture after a loss starts the count again, as the decoder does there, after its leading
+                    // pictures, and the clock goes on at its PES time from there (incTimings). Its period is not read
+                    // ahead for a depth, as in the HEVC reader: the depth stays that of the stream.
+                    const bool lossStart = !joinStart && !m_joinRestart && m_picOrderStarted &&
+                                           nalType == VvcUnit::NalType::CRA && lossBefore(m_pictureByte);
+                    if (lossStart)
+                    {
+                        const int places = placesOfLeadingPictures(curPos, m_bufEnd);
+                        if (places == -1)
+                            return NOT_ENOUGH_BUFFER;
+                        m_restartLeading = places;
+                    }
                     // kept where the call is repeated with more data (depthOfPeriod below), until toFullPicOrder
                     if (joinStart)
                         m_joinRestart = true;
@@ -784,6 +898,8 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                             deepenAfterOutput(depthBefore);
                         }
                     }
+                    if (lossStart)
+                        m_joinRestart = true;
                     m_fullPicOrder = toFullPicOrder(m_slice, m_sps->log2_max_pic_order_cnt_lsb);
                 }
                 notePicOrder(nalType);
@@ -815,7 +931,7 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 }
                 if (rez)
                     return rez;
-                m_spsPpsFound = true;
+                setsInAu |= 1;
                 m_vpsCounter++;
                 m_vpsSizeDiff = 0;
                 if (m_vps->m_vps_hrd.num_units_in_tick)
@@ -824,6 +940,7 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 // prevention bytes. The copy kept for repeating the unit has to end where the unit now ends.
                 nextNal += m_vpsSizeDiff;
                 storeBuffer(m_vpsBuffer, curPos, nextNalWithStartCode + m_vpsSizeDiff);
+                m_spsPpsFound = allSets();
                 break;
             case VvcUnit::NalType::SPS:
                 if (!m_sps)
@@ -837,7 +954,9 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 }
                 if (rez)
                     return rez;
-                m_spsPpsFound = true;
+                setsInAu |= 2;
+                m_setsRead |= 2;
+                m_spsPpsFound = allSets();
                 m_vpsSizeDiff = 0;  // named for the VPS, it carries the size change of whichever unit was rewritten
                 updateFPS(m_sps, curPos, nextNalWithStartCode, 0);
                 nextNal += m_vpsSizeDiff;
@@ -855,7 +974,9 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 }
                 if (rez)
                     return rez;
-                m_spsPpsFound = true;
+                setsInAu |= 4;
+                m_setsRead |= 4;
+                m_spsPpsFound = allSets();
                 storeBuffer(m_ppsBuffer, curPos, nextNalWithStartCode);
                 break;
             case VvcUnit::NalType::PH:

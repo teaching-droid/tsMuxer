@@ -3,6 +3,7 @@
 #include "textSubtitlesRenderWin32.h"
 
 #include <gdiplus.h>
+#include <algorithm>
 #include <cmath>
 
 #include <fs/systemlog.h>
@@ -131,6 +132,57 @@ const wchar_t* TextSubtitlesRenderWin32::family()
 }
 #endif
 
+#ifndef OLD_WIN32_RENDERER
+// ** A LINE TOO LONG FOR GDI+ IS LAID OUT IN PIECES. ** GraphicsPath::AddString fails for a line of about 32767 letters
+// or more (GenericError, at any size) and leaves the path empty: such a line was measured 0 wide, so it counted as
+// fitting the picture, and nothing of it was drawn, so it was left out. It is laid out in pieces of 8192 letters now,
+// each where the one before ends (by its advance, measured with a bar after it, as getTextAdvance measures), so it is
+// measured and drawn as on Linux and macOS. A line that GDI+ lays out in one piece is laid out as before.
+static Status addText(GraphicsPath& path, const std::vector<wchar_t>& wide, const FontFamily* family, const int style,
+                      const float size, const Point& origin, const StringFormat* format)
+{
+    const int length = static_cast<int>(wide.size()) - 1;  // without the closing 0
+    const Status whole = path.AddString(wide.data(), length, family, style, size, origin, format);
+    constexpr int piece = 8192;
+    if (whole == Ok || length <= piece)
+        return whole;
+    path.Reset();
+    const auto rightEdge = [&](const wchar_t* text, const int n)
+    {
+        GraphicsPath one;
+        RectF rect;
+        if (one.AddString(text, n, family, style, size, PointF(0, 0), format) != Ok)
+            return 0.0;
+        one.GetBounds(&rect);
+        return static_cast<double>(rect.X) + rect.Width;
+    };
+    const wchar_t bar = L'|';
+    const double barEdge = rightEdge(&bar, 1);
+    double x = origin.X;
+    std::vector<wchar_t> withBar;
+    for (int at = 0; at < length;)
+    {
+        int n = (std::min)(piece, length - at);
+        if (at + n < length && IS_HIGH_SURROGATE(wide[at + n - 1]))
+            --n;  // a letter written with two UTF-16 units stays whole
+        const Status status = path.AddString(wide.data() + at, n, family, style, size,
+                                             PointF(static_cast<REAL>(x), static_cast<REAL>(origin.Y)), format);
+        if (status != Ok)
+            return status;
+        withBar.assign(wide.begin() + at, wide.begin() + at + n);
+        withBar.push_back(bar);
+        x += rightEdge(withBar.data(), n + 1) - barEdge;
+        at += n;
+    }
+    return Ok;
+}
+#endif
+
+// ** A WIDTH PAST WHAT AN INT HOLDS IS TOO WIDE. ** A crafted line (some 140,000 letters at a size of 16,384) is wider
+// than 2^31 pixels; through the cast to an int it came out negative and counted as fitting. Such a width is kept at
+// 2^24 pixels, wider than any picture and small enough for the sums of a line.
+static int widthOf(const double width) { return width < (1 << 24) ? static_cast<int>(width) : 1 << 24; }
+
 void TextSubtitlesRenderWin32::drawText(const std::string& text, RECT* rect)
 {
 #ifdef OLD_WIN32_RENDERER
@@ -145,8 +197,8 @@ void TextSubtitlesRenderWin32::drawText(const std::string& text, RECT* rect)
     GraphicsPath path;
 
     const auto text_wide = toWide(text);
-    path.AddString(text_wide.data(), static_cast<int>(text_wide.size()) - 1, &fontFamily, m_font.m_opts & 0xf,
-                   static_cast<float>(m_font.m_size), Point(rect->left, rect->top), &strformat);
+    addText(path, text_wide, &fontFamily, m_font.m_opts & 0xf, static_cast<float>(m_font.m_size),
+            Point(rect->left, rect->top), &strformat);
 
     // GDI+ draws a pen of width 0 one pixel wide, so font-border=0 still gave the text a black hairline, and a
     // half-transparent colour laid over it came out more opaque than asked (alpha 181 for 0x80) at every edge.
@@ -185,14 +237,19 @@ void TextSubtitlesRenderWin32::getTextSize(const std::string& text, SIZE* mSize)
     const StringFormat strformat;
     GraphicsPath path;
     const auto text_wide = toWide(text);
-    path.AddString(text_wide.data(), static_cast<int>(text_wide.size()) - 1, &fontFamily, opts,
-                   static_cast<float>(m_font.m_size), Point(0, 0), &strformat);
+    addText(path, text_wide, &fontFamily, opts, static_cast<float>(m_font.m_size), Point(0, 0), &strformat);
     RectF rect;
     Pen pen(Color(0x30, 0, 0, 0), m_font.m_borderWidth * 2.0f);
     pen.SetLineJoin(LineJoinRound);
     path.GetBounds(&rect, nullptr, &pen);
-    mSize->cx = static_cast<int>(rect.Width);
+    mSize->cx = widthOf(rect.Width);
     mSize->cy = lineSpacingPixel;
+    // The width is that of the ink, and the ink starts at rect.X, right of the point the text is drawn from (about an
+    // eighth of the font size: 11 pixels at font-size=65), so it ends that much further right than the width says.
+    // The bounds with the pen reach a pixel or so past the ink: where that is past the picture's edge, the line is
+    // drawn to see where its ink ends (textFits).
+    m_inkOverhang =
+        mSize->cx < (1 << 24) ? static_cast<int>(std::ceil(static_cast<double>(rect.X) + rect.Width)) - mSize->cx : 0;
 #endif
 }
 
@@ -212,13 +269,23 @@ int TextSubtitlesRenderWin32::getTextAdvance(const std::string& text)
     {
         GraphicsPath path;
         const auto wide = toWide(s);
-        path.AddString(wide.data(), static_cast<int>(wide.size()) - 1, &fontFamily, opts,
-                       static_cast<float>(m_font.m_size), Point(0, 0), &strformat);
+        addText(path, wide, &fontFamily, opts, static_cast<float>(m_font.m_size), Point(0, 0), &strformat);
         RectF rect;
         path.GetBounds(&rect);
         return static_cast<double>(rect.X) + rect.Width;
     };
-    return static_cast<int>(lround(rightEdge(text + "|") - rightEdge("|")));
+    // The bar alone, kept for the font's name, size and style (m_barEdges). A search for the size that fits tries new
+    // sizes for each subtitle: the kept edges are let go now and then, so that they cannot grow without end.
+    const auto key = std::make_tuple(m_font.m_name, m_font.m_size, opts);
+    auto bar = m_barEdges.find(key);
+    if (bar == m_barEdges.end())
+    {
+        if (m_barEdges.size() >= 256)
+            m_barEdges.clear();
+        bar = m_barEdges.emplace(key, rightEdge("|")).first;
+    }
+    const double advance = rightEdge(text + "|") - bar->second;
+    return advance < (1 << 24) ? static_cast<int>(lround(advance)) : 1 << 24;
 #endif
 }
 

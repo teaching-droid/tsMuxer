@@ -3,6 +3,7 @@
 #include "aacStreamReader.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "nalUnits.h"
 #include "vodCoreException.h"
@@ -157,6 +158,36 @@ int AACStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
     if (AACCodec::decodeFrame(buff, end))
         return getFrameSize(buff);
     return 0;
+}
+
+// ** THE LAYOUT GOES INTO EVERY FRAME. ** With channel configuration 0 the layout is in a program config element, and
+// ffmpeg writes that in the first frame only. A cut, a later part of a split, and a player that starts in the middle
+// of the stream had no layout at all. A frame that lacks one gets the stream's (inBandPce) after its header, as a frame
+// from Matroska or MP4 always has; it ends on a byte, so what follows stays where it was against the byte. Only a
+// frame of one raw block without a CRC, which is what ffmpeg writes: the others name where their blocks begin, or are
+// checked over their bytes. Not for Matroska, which keeps the layout in CodecPrivate.
+void AACStreamReader::adjustFrame(AVPacket& avPacket)
+{
+    const auto& pce = inBandPce();
+    const uint8_t* f = avPacket.data;
+    if (m_matroskaOut || pce.empty() || f == nullptr || avPacket.size <= AAC_HEADER_LEN || f[0] != 0xFF ||
+        (f[1] & 0xF6) != 0xF0 || !(f[1] & 0x01))
+        return;
+    const int channelConfig = (f[2] & 0x01) << 2 | f[3] >> 6;
+    if (channelConfig != 0 || (f[6] & 0x03) != 0 || f[7] >> 5 == 5)  // ID_PCE: the frame has its own
+        return;
+    const int size = avPacket.size + static_cast<int>(pce.size());
+    if (size > 0x1FFF || getFrameSize(f) != avPacket.size)
+        return;
+    m_pceFrame.resize(size);
+    memcpy(m_pceFrame.data(), f, AAC_HEADER_LEN);
+    m_pceFrame[3] = static_cast<uint8_t>((m_pceFrame[3] & 0xFC) | (size >> 11 & 0x03));  // aac_frame_length
+    m_pceFrame[4] = static_cast<uint8_t>(size >> 3 & 0xFF);
+    m_pceFrame[5] = static_cast<uint8_t>((m_pceFrame[5] & 0x1F) | (size & 0x07) << 5);
+    memcpy(m_pceFrame.data() + AAC_HEADER_LEN, pce.data(), pce.size());
+    memcpy(m_pceFrame.data() + AAC_HEADER_LEN + pce.size(), f + AAC_HEADER_LEN, avPacket.size - AAC_HEADER_LEN);
+    avPacket.data = m_pceFrame.data();
+    avPacket.size = size;
 }
 
 // The ADTS header gives aac_frame_length, header included, in its bytes 3 to 5. A tail shorter than that which begins

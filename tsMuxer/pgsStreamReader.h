@@ -56,6 +56,9 @@ class PGSStreamReader final : public AbstractStreamReader
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     // A join of .sup files: where each file starts in the output, in ns, the first file at 0 (see SRTStreamReader)
     void setJoinStarts(std::vector<int64_t> ns) { m_joinStartsNs = std::move(ns); }
+    // and the decoding time of the first display set of each file, in 90 kHz as in the file; -1: none, or the file is
+    // placed by its video only (its clearing set at the end of the file before is not moved)
+    void setJoinFirstSets(std::vector<int64_t> pts) { m_joinFirstSets = std::move(pts); }
     void onJoinedFileStart() override { m_joinPending = true; }
     int64_t getProcessedSize() override;
     CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
@@ -133,6 +136,10 @@ class PGSStreamReader final : public AbstractStreamReader
     bool m_joinPending = false;           // onJoinedFileStart: the next block begins a later file
     size_t m_joinFile = 0;                // the file of the join whose segments are read
     int64_t m_joinShift = 0;              // its start, on the internal clock
+    bool m_joinClearing = false;          // the display set being read only clears the screen (a join)
+
+    std::vector<int64_t> m_joinFirstSets;  // setJoinFirstSets
+    int64_t m_joinShownPts = INT64_MIN;    // the latest display set with objects of the file being read
     int64_t m_maxPTS;
     int64_t m_lastDTS;
     int64_t m_processedSize;
@@ -211,6 +218,8 @@ class PGSStreamReader final : public AbstractStreamReader
     bool renderTwoObjects(int64_t inTime);
     void scaleDrawn();
     int64_t gridTime(int64_t internalTime) const;
+    // the object segments composed at data, one rendered block each (in a TS, each goes into a PES packet of its own)
+    void addObjectBlocks(int64_t pts, int64_t dts, int len, uint8_t* data);
 
     // A PGS stream drawn at another size: the display set being read, from its PCS to its END
     bool m_dsOpen = false;           // a PCS was read, its display set is not drawn yet
@@ -228,13 +237,29 @@ class PGSStreamReader final : public AbstractStreamReader
     static void pgs_window(BitStreamReader& bitReader);
     void readPalette(const uint8_t* pos, const uint8_t* end);
     void readObjectDef(const uint8_t* pos, const uint8_t* end);
-    void decodeRleData(const std::vector<uint8_t>& rle, uint8_t* dst, int dstWidth, int dstHeight, int xOffset,
-                       int yOffset) const;
+    // An object read into runs, each one colour over columns of a line of the object; the runs of a line follow one
+    // another from its first column on
+    struct PgsRun
+    {
+        uint32_t x;
+        uint16_t count;
+        uint8_t colour;
+    };
+    struct PgsRuns
+    {
+        std::vector<PgsRun> runs;
+        std::vector<uint32_t> lines;  // where the runs of each line begin, and after the last line where they end
+    };
+    // the runs of the first `lines` lines of an object's data that begin left of `columns`
+    static void readRuns(const std::vector<uint8_t>& rle, int lines, int columns, PgsRuns& out);
     // which: 0 every object of the set, 1 the forced ones alone, 2 the others alone
     bool composeDisplaySet(int which = 0);
     void yuvToRgb(int minY) const;
     static void rescaleRGB(const BitmapInfo* bmpDest, const BitmapInfo* bmpRef);
-    void intDecodeStream(uint8_t* buffer, size_t len);
+    // The picture size and frame rate of the first composition in the data. In the PES of a transport stream
+    // (pesFramed), where the segments from its first byte on do not lead to one, that of the first PES header followed
+    // by a composition, and that PES header is returned; else nothing.
+    uint8_t* intDecodeStream(uint8_t* buffer, size_t len, bool pesFramed);
 
     int m_palleteID;
     int m_paletteVersion;
@@ -268,6 +293,15 @@ class PGSStreamReader final : public AbstractStreamReader
     int m_supDamagedSegments = 0;
     [[nodiscard]] uint8_t* findSupMarker(uint8_t* from) const;
     void warnSupDamage();
+
+    // A transport stream: the segments come in PES, whose headers are in the data, and the next PES header is how the
+    // reader finds its way back after a segment that lost bytes (skipLostSegment)
+    bool m_pesFramed = false;  // a PES header of a transport stream has been read
+    bool m_seekPes = false;    // after lost data: the next PES header is looked for before anything is read
+    int m_pesDamagedSegments = 0;
+    [[nodiscard]] bool plausibleAfterSegment(const uint8_t* p, int depth = 0) const;
+    [[nodiscard]] uint8_t* findPesStart(uint8_t* from, const uint8_t* to) const;
+    void warnPesDamage();
 };
 
 #endif

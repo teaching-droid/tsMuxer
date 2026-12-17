@@ -33,6 +33,9 @@ class AV1StreamReader final : public MPEGStreamReader
     // The last sequence header OBU of the stream as a file stores it: with its size field, without emulation
     // prevention. Empty before one was found.
     [[nodiscard]] std::vector<uint8_t> sequenceHeaderObu() const;
+    // The PES times around a loss (MPEGStreamReader::addTimeJump), placed by the data handed on: taken where the data
+    // is read as it comes (start codes, as a transport stream carries AV1), not where it is converted first
+    void addTimeJump(int64_t atByte, int64_t toNs, int64_t atNs, int64_t gapNs) override;
 
    protected:
     const CodecInfo& getCodecInfo() override;
@@ -55,6 +58,7 @@ class AV1StreamReader final : public MPEGStreamReader
 
    private:
     void incTimings();
+    [[nodiscard]] std::string emptyTrackReason() const override;
     void setHdrWcgIdc();  // m_hdrWcgIdc from m_seqHdr
     uint8_t* writeNalPrefix(uint8_t* curPos) const;
     uint8_t* writeBuffer(MemoryBlock& srcData, uint8_t* dstBuffer, const uint8_t* dstEnd) const;
@@ -109,13 +113,31 @@ class AV1StreamReader final : public MPEGStreamReader
     bool m_notAv1 = false;       // checkStream saw data that does not begin as AV1
     bool m_declaredAv1 = false;  // see setDeclaredAv1
     uint32_t m_leadSkip = 0;     // bytes before the first whole OBU of a cut low overhead stream, left out
-    bool m_bareTrack = false;    // see setBareTrack
+    // a container track in the low overhead format: its OBUs before its first sequence header are left out
+    // (convertPending), and how many were
+    bool m_beforeSeq = false;
+    int64_t m_leftBeforeSeq = 0;
+    int64_t m_unitsBeforeSeq = 0;    // the shown frames among them: the first unit kept comes that many frames later
+    std::vector<uint8_t> m_seqLead;  // the delimiter, metadata and padding after the last frame left out, as read
+    int64_t m_framesWithoutSeq = 0;  // the frames of a track that ended before any sequence header (emptyTrackReason)
+    bool m_bareTrack = false;        // see setBareTrack
     // A stream without temporal delimiters, which a temporal unit must begin with: -1 until its first frame is read,
     // then 1 when no delimiter came before it. Its temporal units are then found by their frames (intDecodeNAL), and
     // each gets a delimiter on output (writeAdditionData, prepareDemuxPacket).
     int m_noTd = -1;
     bool m_tdSeen = false;  // a temporal delimiter was read
     int m_frameNum;
+    // the temporal unit being read: where it begins in the data given, and whether it shows a key frame (for
+    // lossMove, at incTimings)
+    int64_t m_unitByte = -1;
+    bool m_unitKey = false;
+    struct Jump
+    {
+        int64_t atByte;
+        int64_t toNs;
+        int64_t atNs;
+    };
+    std::vector<Jump> m_marksBeforeFraming;  // PES marks given before the framing was known (addTimeJump)
 
     MemoryBlock m_seqHdrBuffer;
 

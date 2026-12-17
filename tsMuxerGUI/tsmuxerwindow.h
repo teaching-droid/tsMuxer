@@ -5,6 +5,7 @@
 
 #include <QHeaderView>
 #include <QLineEdit>
+#include <QLockFile>
 #include <QProcess>
 #include <QSet>
 #include <QTimer>
@@ -12,6 +13,7 @@
 #include <QWidget>
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -27,6 +29,7 @@
 
 class QTableWidgetItem;
 class QListWidgetItem;
+class QShortcut;
 class QComboBox;
 class QLabel;
 class QCheckBox;
@@ -46,9 +49,22 @@ class QSettings;
 
 typedef QList<double> ChapterList;
 
-// The tsMuxerGUI.ini that makes the window portable: in the program's own folder. While it exists every setting is kept
-// in it and the registry is not written at all.
+// The tsMuxerGUI.ini that makes the window portable: in the program's own folder. While it exists every setting of the
+// window is kept in it, and the window writes none of its settings to the registry (Qt's own file dialog still keeps
+// its state under HKEY_CURRENT_USER/Software/QtProject).
 QString tsMuxerGuiIniName();
+// Whether settings under this company name may be there. On Windows: whether the CURRENT USER's own key of that name
+// exists (HKEY_CURRENT_USER/Software/<company>/tsMuxeR); the other places the settings class would also read (the
+// user's OrganizationDefaults and the machine-wide keys) are not asked. A settings object on the name makes that key at
+// its first read, so it is asked here first. Elsewhere always true: a read there makes no file.
+bool settingsKeyExists(const QString& company);
+// Removes a lock file tsMuxeR holds while it writes an output (<output>.tsmuxer-lock) when no run holds it any more and
+// its name still is the file locked: the one a run ended by force left. On Windows true when a later try could still
+// remove it: another program has it open for a moment, or, with justEnded, a run holds its lock (the one ended a moment
+// ago, whose lock Windows may free a little later, cannot be told from another one); false when it is gone, removed,
+// held by a run (without justEnded), or cannot be opened. On Linux and macOS always false: the lock of a run is gone
+// once the run has ended, and one held by a run is rightly kept.
+bool removeFreeLock(const QString& path, bool justEnded = false);
 
 enum MplsType
 {
@@ -74,6 +90,7 @@ class TsMuxerWindow : public QWidget
    private:
     template <typename F>
     void showAddFilesDialog(QString&& windowTitle, F&& windowOkFn);
+    void takeInputDir(const QList<QUrl>& files);
     void onAddBtnClick();
     void readFromStdout();
     void readFromStderr();
@@ -81,6 +98,7 @@ class TsMuxerWindow : public QWidget
     void onProcessError(QProcess::ProcessError error);
     void showProbeRefusal();
     void setProbeBusy(bool busy);
+    void updateWindowTitle();
     void trackLVItemSelectionChanged();
     void inputFilesLVChanged();
     void noteRunOutput(const QString& output, bool discFolder);
@@ -304,8 +322,20 @@ class TsMuxerWindow : public QWidget
     bool m_runDiscFolder = false;
     QStringList m_runDirBefore;       // the entries of the folder that holds the output
     QStringList m_runOutputBefore;    // the entries of an output folder that was there
+    QSet<QString> m_runDiscBefore;    // of a disc folder that was there: all in its BDMV and CERTIFICATE (discEntry)
+    bool m_runAddsTitle = false;      // the job adds a title to the disc folder (--mplsOffset, --m2tsOffset)
     QStringList m_runMissingFolders;  // the folders above the output that were not there, the deepest first
     qint64 m_runPid = 0;
+    bool m_runImage = false;  // the run is the image of the BDMV folder -> ISO tab (--bdmv-to-iso)
+    bool m_runScan = false;   // the run is a scan (--scan)
+    // the numbers of the title the job adds: its first playlist and clip, and its blank playlist (-1: none)
+    struct TitleNumbers
+    {
+        int firstPlaylist;
+        int firstClip;
+        int blank;
+    };
+    TitleNumbers m_runTitleNumbers = {0, 0, -1};
     Ui::TsMuxerWindow* ui;
     int disableUpdatesCnt;
     bool processFinished;
@@ -364,10 +394,20 @@ class TsMuxerWindow : public QWidget
     bool m_askNonDiscCodec = true;  // the question about a codec a Blu-ray does not have; off until the window closes
     bool m_scanRunning = false;     // the run in the progress window is a scan
     bool m_queueRun = false;        // the run in the progress window is the queue
+    bool m_lastRunQueue = false;    // the run that ended last was the queue (onMuxStopped comes after its end)
     QSet<int> m_queueDone;          // the jobs of that run that ended well, counted from 1
+    QSet<int> m_queueTaken;         // those of them whose line has left jobs.txt
+    QStringList m_queueJobs;        // the jobs of that run as the batch counts them (queueJobLines)
+    std::unique_ptr<QLockFile> m_queueLock;  // held while this window runs the queue
+    std::function<void()> m_queueShown;      // the open queue dialog reads the queue again
     [[nodiscard]] QString queueDir() const;
     [[nodiscard]] QStringList queueLines() const;
-    void writeQueueLines(const QStringList& lines);
+    [[nodiscard]] QStringList queueJobLines() const;
+    [[nodiscard]] bool queueRunsElsewhere() const;
+    void takeDoneJob(int job);
+    // reads jobs.txt, lets change() change its lines and writes them when it returns true; true when written
+    bool changeQueue(const std::function<bool(QStringList&)>& change);
+    bool writeQueueLines(const QStringList& lines);
     void removeQueueMeta(const QString& line) const;
     void updateQueueButton();
     void showQueue();
@@ -388,6 +428,9 @@ class TsMuxerWindow : public QWidget
     // The step that takes the next file of addFileList (addFile or appendFile), so that a file that is refused, or
     // already in the list, does not end the adding of the files chosen after it.
     void (TsMuxerWindow::*m_addNextFile)() = nullptr;
+    // The entry of the input list a file being joined goes under: the one current when its examination began
+    // (continueAppendFile). Null when there is none, or when it has been taken out of the list.
+    const QListWidgetItem* m_joinTarget = nullptr;
     QList<QtvCodecInfo> codecList;
     ChapterList chapters;
     double fileDuration;
@@ -396,9 +439,17 @@ class TsMuxerWindow : public QWidget
     // The listing's "Video start" and "Video end": where a join puts the file after this one. 0 when not listed.
     double videoStart = 0.0;
     double videoEnd = 0.0;
-    bool runInMuxMode;
+    // A playlist's listing: where its first play item starts in its clip as muxed ("start-time", 45 kHz), and whether
+    // its clips are cut to the parts played. -1 and false when not listed.
+    qint64 listedClipStart = -1;
+    bool listedPartsCut = false;
+    bool runInMuxMode = false;
     // The busy cursor of a track listing is shown (setProbeBusy).
     bool m_probeBusy = false;
+    // Esc, which stops the examination of a file; live only while one runs
+    QShortcut* m_stopShortcut = nullptr;
+    // The examination was stopped with Esc: its end is told as that, not as a fault
+    bool m_probeStopped = false;
     QString lastInputDir;
     QString lastOutputDir;
     // Retranslation hooks for hand-built (non-designer) widgets; run from changeEvent(LanguageChange).

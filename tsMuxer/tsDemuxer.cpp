@@ -7,11 +7,16 @@
 
 #include "textstParser.h"
 
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,6 +30,7 @@
 #include "crc32.h"
 #include "encryptedInput.h"
 #include "matroskaParser.h"
+#include "mpegStreamReader.h"
 #include "nalUnits.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -354,9 +360,9 @@ void TSDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
         }
         uint8_t* lastFrameAddr = data + readedBytes - TS_FRAME_SIZE;
 
-        if (m_firstCall && !m_m2tsMode)
+        if (m_firstCall)
         {
-            m_m2tsMode = checkForRealM2ts(data, lastFrameAddr);
+            m_m2tsMode = checkForRealM2ts(data, lastFrameAddr, m_m2tsMode);
             m_firstCall = false;
         }
 
@@ -708,9 +714,160 @@ static int mpeg2SequenceFirst(const uint8_t* p, const uint8_t* end)
     return -1;
 }
 
-static int parameterSetsFirst(const StreamType type, const uint8_t* p, const uint8_t* end)
+// The same for HEVC: a VPS or SPS (NAL unit types 32, 33) before the first picture (a slice, types 0 to 31); and for
+// VVC, whose unit type is in the second byte of the header: a VPS or SPS (14, 15) before the first picture (0 to 11)
+static int hevcSetsFirst(const uint8_t* p, const uint8_t* end, const bool vvc)
 {
+    for (; end - p >= 5; ++p)
+        if (p[0] == 0 && p[1] == 0 && p[2] == 1 && (p[3] & 0x80) == 0)
+        {
+            const int type = vvc ? p[4] >> 3 : p[3] >> 1 & 0x3F;
+            if (type == (vvc ? 14 : 32) || type == (vvc ? 15 : 33))
+                return 1;
+            if (type <= (vvc ? 11 : 31))
+                return 0;
+        }
+    return -1;
+}
+
+// The same for AV1: a sequence header (OBU type 1) before the first frame (a frame, frame header or tile group, OBU
+// types 6, 3 and 4). The PES of a transport stream begins with a temporal unit, in one of two forms: with start codes
+// in front of its OBUs, as tsMuxeR writes it, or as a chain of OBUs that carry their sizes, the low overhead format, as
+// other muxers write it under stream type 0x06 without a descriptor. A PES that begins as neither is not judged here:
+// 1, so that the track is read whole, as before. lowOverhead: whether the second form is taken (a track without the
+// "AV01" descriptor is taken in that form only, as data in start codes says nothing of AV1 there).
+static int av1SequenceFirst(const uint8_t* p, const uint8_t* end, const bool startCodes, const bool lowOverhead)
+{
+    const auto judge = [](const uint8_t header)
+    {
+        if (header & 0x80)
+            return 2;  // the forbidden bit: no OBU
+        switch ((header >> 3) & 0x0F)
+        {
+        case 1:
+            return 1;  // OBU_SEQUENCE_HEADER
+        case 3:
+        case 4:
+        case 6:
+            return 0;  // OBU_FRAME_HEADER, OBU_TILE_GROUP, OBU_FRAME
+        case 2:
+        case 5:
+        case 15:
+            return -1;  // OBU_TEMPORAL_DELIMITER, OBU_METADATA, OBU_PADDING: on to the next
+        default:
+            return 2;  // a type no temporal unit begins with
+        }
+    };
+    const bool startCode =
+        end - p >= 3 && p[0] == 0 && p[1] == 0 && (p[2] == 1 || (end - p >= 4 && p[2] == 0 && p[3] == 1));
+    if (startCode)
+    {
+        if (!startCodes)
+            return 1;
+        for (; end - p >= 4; ++p)
+            if (p[0] == 0 && p[1] == 0 && p[2] == 1)
+            {
+                const int r = judge(p[3]);
+                if (r == 0 || r == 1)
+                    return r;
+            }
+        return -1;
+    }
+    if (!lowOverhead)
+        return 1;
+    while (p < end)
+    {
+        const uint8_t header = *p;
+        if ((header & 0x02) == 0)
+            return 1;  // obu_has_size_field: the low overhead format has it on every OBU
+        const int r = judge(header);
+        if (r != -1)
+            return r == 2 ? 1 : r;
+        p += 1 + ((header >> 2) & 1);  // the header, and its extension
+        uint64_t size = 0;
+        int i = 0;
+        for (; i < 8; ++i)
+        {
+            if (p + i >= end)
+                return -1;
+            size |= static_cast<uint64_t>(p[i] & 0x7F) << (7 * i);
+            if ((p[i] & 0x80) == 0)
+                break;
+        }
+        if (i == 8)
+            return 1;  // a size of more than 8 bytes: no OBU
+        p += i + 1;
+        if (size > static_cast<uint64_t>(end - p))
+            return -1;
+        p += size;
+    }
+    return -1;
+}
+
+// Whether the data begins as AV1 in the low overhead format: OBUs with their sizes, each header valid and each size
+// landing on the next, three in a row or two that end where the data ends (the start of a PES, one temporal unit); or
+// a temporal delimiter or a sequence header followed by a valid header, whose OBU may run past the data looked at (a
+// key frame larger than the start of its PES)
+static bool lowOverheadStart(const uint8_t* p, const uint8_t* end)
+{
+    const bool opens = end - p >= 2 && ((p[0] == 0x12 && p[1] == 0x00) || p[0] == 0x0A);
+    int obus = 0;
+    while (p < end && obus < 3)
+    {
+        const uint8_t header = *p;
+        const int type = (header >> 3) & 0x0F;
+        if ((header & 0x80) || !(header & 0x02) || type == 0 || (type > 8 && type != 15))
+            return false;
+        p += 1 + ((header >> 2) & 1);
+        uint64_t size = 0;
+        int i = 0;
+        for (; i < 8; ++i)
+        {
+            if (p + i >= end)
+                return false;
+            size |= static_cast<uint64_t>(p[i] & 0x7F) << (7 * i);
+            if ((p[i] & 0x80) == 0)
+                break;
+        }
+        if (i == 8)
+            return false;
+        p += i + 1;
+        if (size > static_cast<uint64_t>(end - p))
+            return opens && obus >= 1;
+        p += size;
+        ++obus;
+    }
+    return obus >= 3 || (obus >= 2 && p == end);
+}
+
+// av1: 2 a track with the "AV01" descriptor, 1 one without any descriptor (av1Lead). A file of PES alone has no stream
+// types, and a video PES there that begins with no start code is a cut of MPEG-2 as well: it is read as AV1 only where
+// it begins as a chain of OBUs, else as before (the hold of MPEG-2 ended at a PES without a sequence header, and the
+// sound was late by the pictures before it again).
+static int parameterSetsFirst(const StreamType type, const int av1, const uint8_t* p, const uint8_t* end)
+{
+    if (av1 == 2 || (av1 == 1 && (type == StreamType::PRIVATE_DATA || lowOverheadStart(p, end))))
+        return av1SequenceFirst(p, end, av1 == 2, true);
+    if (type == StreamType::VIDEO_H265 || type == StreamType::VIDEO_H266)
+        return hevcSetsFirst(p, end, type == StreamType::VIDEO_H266);
     return type == StreamType::VIDEO_H264 ? h264SpsFirst(p, end) : mpeg2SequenceFirst(p, end);
+}
+
+// Whether the track is AV1 for skipsLeadingPes: 2 a track with the registration descriptor "AV01", 1 one of stream type
+// 0x06 without any descriptor (which some muxers write AV1 as, in the low overhead format) whose PES carry a video
+// stream ID, 0 neither. Such a track can be sound as well (the AC-3 of #48 is written so), with a private stream ID:
+// its PES are not searched for a sequence header. A file of PES alone has no stream types: there a video PES whose data
+// begins with no start code is bare as well (getTrackList), under the stream type of MPEG-2 video.
+// Not in the clips of a playlist: no disc carries AV1, and the clips time it by the rules of a sound track
+// (keptInPart).
+int TSDemuxer::av1Lead(const int pid) const
+{
+    const auto info = m_pmt.pidList.find(pid);
+    if (info == m_pmt.pidList.end() || !m_clipParts.empty())
+        return 0;
+    if (info->second.m_streamType == StreamType::PRIVATE_DATA && info->second.m_av1Registration)
+        return 2;
+    return info->second.m_bare && m_leadVideoId[pid] ? 1 : 0;
 }
 
 std::vector<uint8_t> TSDemuxer::pesStart(const uint8_t* pkt, const int pid, const uint8_t* payload, const size_t limit,
@@ -789,13 +946,27 @@ TSDemuxer::LeadPes TSDemuxer::skipsLeadingPes(const int pid, const StreamType ty
     // later access unit of the PES, and the pictures before them cannot be decoded. A PES that goes on past the end
     // of the block, with no answer in its part in the block, is held and decided where the next PES begins, from its
     // packets held (resolveLeadPes).
-    if ((type == StreamType::VIDEO_H264 || type == StreamType::VIDEO_MPEG2 || type == StreamType::VIDEO_MPEG1) &&
+    // ** AND SO DOES ONE OF AV1 (#57). ** A cut of AV1 begins with the temporal units left of a group of pictures,
+    // which cannot be decoded without the sequence header and key frame before them. In the low overhead format,
+    // without temporal delimiters, the reader could not even tell them apart before the first sequence header: they
+    // went into one unit with the key frame, flagged as a key frame, and a decoder dropped that unit whole, so the cut
+    // lost its first group of pictures (2 s), and a cut that held one key frame gave no picture at all, at exit 0. The
+    // PES before the first one that opens with a sequence header are left out, and the video starts with it.
+    // ** AND SO DOES ONE OF HEVC OR VVC. ** A cut of either begins with the pictures left of a group, before its first
+    // parameter sets. They were muxed: those of HEVC joined into one PES ahead of the first key picture, whose decoding
+    // time then went back before it, those of VVC each as a picture; the picture of one HEVC cut stood 0.38 s early
+    // against its sound. The PES before the first one with a VPS or SPS before its first picture are left
+    // out, as for H.264, and the video starts with it, in step with the sound. (The readers leave such pictures out
+    // too, for a stream without PES, HEVCStreamReader::passPictureLeftOut.)
+    const int av1 = av1Lead(pid);
+    if ((type == StreamType::VIDEO_H264 || type == StreamType::VIDEO_MPEG2 || type == StreamType::VIDEO_MPEG1 ||
+         type == StreamType::VIDEO_H265 || type == StreamType::VIDEO_H266 || av1 != 0) &&
         m_holdLeadVideo)
     {
         bool complete = true;
         const std::vector<uint8_t> start = pkt != nullptr ? pesStart(pkt, pid, payload, 16384, &complete)
                                                           : std::vector<uint8_t>(payload < end ? payload : end, end);
-        const int first = parameterSetsFirst(type, start.data(), start.data() + start.size());
+        const int first = parameterSetsFirst(type, av1, start.data(), start.data() + start.size());
         // a PES not decided (it runs past the block) is held also where it reaches the count: decided where the next
         // PES begins (resolveLeadPes), which gives the held ones back if it holds no parameter sets either
         if (first != 1 && (++m_leadPes[pid] <= LEAD_VIDEO_PES_MAX || (first == -1 && !complete)))
@@ -886,8 +1057,52 @@ int64_t TSDemuxer::videoReference(const int32_t pid, const bool first) const
         // leftover PES left aside
         if (ofFile != -1 && !programHasVideo && own != m_firstPtsTime.end())
             return fileStartReference(pid);
+        // ** NOR A PROGRAM WHOSE VIDEO HAS NOT COME YET. ** In a multiplex whose programs run on clocks hours apart,
+        // the video of a program can come later in the file than that of another one. Its sound was then measured
+        // against the first video of the file, that of another program, and placed hours away from its picture. Its
+        // start is not known until a picture of its own program is read.
+        if (programHasVideo)
+            return -1;
     }
     return first ? m_firstSeenVideoPTS : m_firstVideoPTS;
+}
+
+int64_t TSDemuxer::programVideoPesRead(const int32_t pid) const
+{
+    const auto stream = m_pmt.pidList.find(pid);
+    if (stream == m_pmt.pidList.end() || stream->second.m_programNumber < 0)
+        return m_videoPesRead;
+    // a program the map gives no video (a radio service) is measured against its own sound, as the listing measures
+    // it (videoReference), once the file's video is read
+    bool programHasVideo = false;
+    for (const auto& [otherPid, info] : m_pmt.pidList)
+        programHasVideo |= info.m_programNumber == stream->second.m_programNumber && isVideoPID(info.m_streamType);
+    if (!programHasVideo)
+        return m_videoPesRead;
+    int64_t read = 0;
+    for (const auto& [videoPid, pes] : m_videoPesOfPid)
+        if (const auto info = m_pmt.pidList.find(videoPid);
+            info != m_pmt.pidList.end() && info->second.m_programNumber == stream->second.m_programNumber)
+            read += pes;
+    return read;
+}
+
+int TSDemuxer::programVideoPid(const int32_t pid) const
+{
+    const auto stream = m_pmt.pidList.find(pid);
+    if (stream == m_pmt.pidList.end() || stream->second.m_programNumber < 0)
+        return m_firstVideoPid;
+    const auto first = m_pmt.pidList.find(m_firstVideoPid);
+    if (first != m_pmt.pidList.end() && first->second.m_programNumber == stream->second.m_programNumber)
+        return m_firstVideoPid;
+    // the first one read of its program (pictureOf), not one that depends on it on a lower PID
+    if (const auto own = m_programVideoPid.find(stream->second.m_programNumber); own != m_programVideoPid.end())
+        return own->second;
+    for (const auto& [videoPid, pes] : m_videoPesOfPid)
+        if (const auto info = m_pmt.pidList.find(videoPid);
+            pes > 0 && info != m_pmt.pidList.end() && info->second.m_programNumber == stream->second.m_programNumber)
+            return videoPid;
+    return -1;
 }
 
 int64_t TSDemuxer::startFix(const int32_t pid) const
@@ -984,6 +1199,18 @@ bool TSDemuxer::isSoundTrack(const PMTStreamInfo& info)
            info.m_pesSound;
 }
 
+bool TSDemuxer::trackTimes(const int32_t pid, int64_t& first, int64_t& last) const
+{
+    const auto start = m_firstPtsTime.find(pid);
+    const auto end = m_lastPesPts.find(pid);
+    if (start == m_firstPtsTime.end() || end == m_lastPesPts.end())
+        return false;
+    static constexpr int64_t CLOCK_WRAP = 1LL << 33;
+    first = ((start->second + startFix(pid)) % CLOCK_WRAP + CLOCK_WRAP) % CLOCK_WRAP;
+    last = (end->second % CLOCK_WRAP + CLOCK_WRAP) % CLOCK_WRAP;
+    return true;
+}
+
 bool TSDemuxer::getTrackStartInFile(const int32_t pid, int64_t& ticks, bool* farOff) const
 {
     if (farOff)
@@ -1002,7 +1229,25 @@ bool TSDemuxer::getTrackStartInFile(const int32_t pid, int64_t& ticks, bool* far
     // lies there, a lone leftover PES. Nor is one an hour or more after it. Such a track stays at the start, in the
     // listing and the mux alike, and the mux says so. A track that starts some seconds after the others (a language
     // that comes in late) keeps its place.
-    if (ticks < -10 * 90000 || ticks >= 3600LL * 90000)
+    // ** AND THE TIME LEFT OUT AT THE START OF AN AV1 PICTURE. ** Where the program is timed against its AV1 picture,
+    // the picture starts at its first sequence header (skipsLeadingPes, #57): the sound of a cut inside a long group of
+    // pictures came ahead of it by more than 10 s, was taken for a leftover and put at the start of the picture, 10 s
+    // out of step. The span of the PES left out is allowed for.
+    int64_t leftOut = 0;
+    const auto stream = m_pmt.pidList.find(pid);
+    for (const auto& [otherPid, info] : m_pmt.pidList)
+        if (const auto held = m_leadHeldFirstPts.find(otherPid); held != m_leadHeldFirstPts.end() &&
+                                                                 stream != m_pmt.pidList.end() &&
+                                                                 info.m_programNumber == stream->second.m_programNumber)
+            if (const auto kept = m_firstPtsTime.find(otherPid); kept != m_firstPtsTime.end())
+            {
+                int64_t span = (kept->second - held->second) % CLOCK_WRAP;
+                if (span < 0)
+                    span += CLOCK_WRAP;
+                if (span < CLOCK_WRAP / 2)
+                    leftOut = (std::max)(leftOut, span);
+            }
+    if (ticks < -10 * 90000 - leftOut || ticks >= 3600LL * 90000)
     {
         if (farOff)
             *farOff = true;
@@ -1037,6 +1282,241 @@ void TSDemuxer::adoptPesTracks()
 
 bool TSDemuxer::isJoinOfFiles() const { return m_joinFiles.size() > 1 && m_mplsInfo.empty() && m_clipParts.empty(); }
 
+// ** AN EMPTY FILE IN A JOIN WAS COUNTED AS A FILE READ. ** The reader steps over an empty file of a join and gives
+// the next file with the same mark, so the demuxer, counting marks, took the empty file for the one being read: the
+// warning of a cut file named the empty one, and the file after it was looked up in the empty one, so a recording
+// split into files lost the clock of its subtitles at that joint. The file of a join read from index from on: the
+// first one that is not empty, as the reader takes it; from itself where none follows.
+// ** A PIPE IS NO EMPTY FILE, AND IS NOT READ AHEAD. ** A pipe or a device (a FIFO, /dev/stdin; on Windows a named
+// pipe) has the size 0 by its status, to open it waits for a writer or takes a connection of a named pipe, and what is
+// read from it is gone for the reader: a join that began with one was taken to begin with an empty file, or waited for
+// ever at its first joint, and a named pipe as a later file of a join lost its data to a look at its size. Such a file
+// of a join is read by the reader only: it is not opened to see whether it is empty, nor read ahead for the time of its
+// first picture at the joint before it. On Windows by its name: a named pipe, \\host\pipe\name on any host (also as
+// \\?\UNC\host\pipe\ or through \\?\GLOBALROOT\Device\NamedPipe\ or \Mup\), and a device of the device namespace with
+// no path after it (\\.\COM1, \\.\PhysicalDrive0), whose reading can wait as well; a file under a device there (a drive
+// \\.\D:\, a volume \\?\Volume{...}\ or \\?\HarddiskVolume3\, a shadow copy under GLOBALROOT) is a file. Elsewhere a
+// FIFO, a socket and a character device; a block device, or anything else that is not a regular file, is not opened to
+// see whether it is empty (notRegular), and is read ahead as a file. Rarer names of a pipe or a device on Windows (the
+// NT names under ?? or DosDevices, a path through a Mup redirector, a device of GLOBALROOT with no path after it) are
+// not told apart, and count as files.
+#ifdef _WIN32
+// of kernel32 (windows.h does not go with the headers of this file)
+extern "C"
+    __declspec(dllimport) unsigned long __stdcall GetFullPathNameW(const wchar_t*, unsigned long, wchar_t*, wchar_t**);
+extern "C" __declspec(dllimport) unsigned long __stdcall QueryDosDeviceW(const wchar_t*, wchar_t*, unsigned long);
+#endif
+
+bool TSDemuxer::isStreamFile(const std::string& name, bool* const notRegular)
+{
+#ifdef _WIN32
+    const auto slash = [](const std::string& s, const size_t i)
+    { return i < s.size() && (s[i] == '\\' || s[i] == '/'); };
+    const auto lower = [](std::string s)
+    {
+        for (char& c : s) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        for (char& c : s) c = c == '/' ? '\\' : c;
+        return s;
+    };
+    // \\host\pipe\...
+    const auto namedPipe = [&](const std::string& s)
+    {
+        if (!slash(s, 0) || !slash(s, 1))
+            return false;
+        const size_t host = s.find_first_of("\\/", 2);
+        return host != std::string::npos && host > 2 && slash(s, host + 5) && lower(s.substr(host + 1, 4)) == "pipe";
+    };
+    bool stream = namedPipe(name);
+    // ** A DOS DEVICE BY ITS NAME IS A DEVICE. ** CON or CONIN$ on a meta line read the console and waited for ever
+    // (4.0.0 too). Which names are DOS devices is for the running Windows to say: Windows 11 opens D:\x\CON and
+    // CON.ts as files, Windows 7 opens the console for both. It is asked for the full name, which it gives as \\.\CON
+    // for a DOS device (CONIN$ and CONOUT$ not on Windows 7: see below); nothing is opened to ask. A name under a \\?\
+    // or \\.\ head is taken as written, below.
+    const auto dosDevice = [](const std::string& s)
+    {
+        const std::vector<wchar_t> wide = toWide(s);
+        const unsigned long needed = GetFullPathNameW(wide.data(), 0, nullptr, nullptr);
+        if (needed < 5)
+            return false;
+        std::vector<wchar_t> full(needed);
+        const unsigned long len = GetFullPathNameW(wide.data(), needed, full.data(), nullptr);
+        return len >= 4 && len < needed && full[0] == L'\\' && full[1] == L'\\' && full[2] == L'.' && full[3] == L'\\';
+    };
+    const bool deviceHead =
+        name.size() >= 4 && slash(name, 0) && slash(name, 1) && (name[2] == '.' || name[2] == '?') && slash(name, 3);
+    // CONIN$ and CONOUT$ as the whole name are the console on every Windows, though Windows 7 does not give them the
+    // device form; with anything added (a dot, a colon, a folder) Windows 7 opens a file, and so they are not matched
+    const std::string whole = lower(name);
+    if (!stream && !deviceHead && (dosDevice(name) || whole == "conin$" || whole == "conout$"))
+        stream = true;
+    if (!stream && name.size() > 4 && slash(name, 0) && slash(name, 1) && (name[2] == '.' || name[2] == '?') &&
+        slash(name, 3))
+    {
+        const std::string rest = lower(name.substr(4));
+        static const std::string mup = "globalroot\\device\\mup\\";
+        const size_t sep = rest.find('\\');
+        if (rest.rfind("unc\\", 0) == 0)
+            stream = namedPipe("\\\\" + name.substr(8));
+        else if (rest.rfind(mup, 0) == 0)
+            stream = namedPipe("\\\\" + name.substr(4 + mup.size()));
+        else if (rest.rfind("globalroot\\", 0) == 0)
+            stream = rest.rfind("globalroot\\device\\namedpipe\\", 0) == 0;
+        else
+        {
+            // ** THE ROOT OF A DRIVE OR A VOLUME IN THE DEVICE SPACE IS NO DEVICE. ** \\.\R:\ or \\?\Volume{...}\ (a
+            // Blu-ray folder at the root of a drive or of a volume) has no path after its device name, and was
+            // refused as a pipe or a device. A drive (X:) and a volume (Volume{...}) are files, their roots too, and
+            // the drive or volume itself (\\.\D:, read as a disc image) is not opened to see whether it is empty, as a
+            // block device elsewhere (notRegular)
+            const std::string head = rest.substr(0, sep);
+            const bool drive = head.size() == 2 && head[0] >= 'a' && head[0] <= 'z' && head[1] == ':';
+            const bool volume = head.size() > 8 && head.rfind("volume{", 0) == 0 && head.back() == '}';
+            if (drive || volume)
+            {
+                if (notRegular)
+                    *notRegular = sep == std::string::npos;
+                return false;
+            }
+            // ** A DEVICE THAT IS NOT THERE IS NO DEVICE. ** \\.\Console or \\.\COM10\, with no such device, were
+            // refused as a pipe or a device, where 4.0.0 said that it does not exist. The name is looked up in the
+            // device space (nothing is opened), and one with nothing there is left to the open, which says so. A DOS
+            // device (CON, CONIN$ ...) is a device as it stands.
+            const bool dos = dosDevice(head);
+            std::vector<wchar_t> target(32768);
+            if (!dos && QueryDosDeviceW(toWide(name.substr(4, sep)).data(), target.data(), 32768) == 0)
+            {
+                if (notRegular)
+                    *notRegular = false;
+                return false;
+            }
+            // ** A ROOT THAT IS A FOLDER IS A FOLDER. ** The root of a volume by its device name (\\?\HarddiskVolume3\,
+            // \\.\CdRom0\) was refused as a device, where 4.0.0 opened it as a folder. A root that the system reports
+            // as a folder is one; a DOS device or a port (CON, NUL, COM1 ...) is not asked (to ask opens it). A drive
+            // with no disc in it (not ready) is left to the open too, which says that it cannot be opened, as 4.0.0.
+            if (sep != std::string::npos && sep + 1 == rest.size() && !dos && head.rfind("com", 0) != 0 &&
+                head.rfind("lpt", 0) != 0)
+            {
+                std::error_code ec;
+                if (std::filesystem::is_directory(std::filesystem::path(toWide(name).data()), ec) ||
+                    (ec.category() == std::system_category() && ec.value() == 21))
+                {
+                    if (notRegular)
+                        *notRegular = true;
+                    return false;
+                }
+            }
+            stream = sep == std::string::npos || sep + 1 == rest.size();  // a device with no path after it
+        }
+    }
+    if (notRegular)
+        *notRegular = stream;
+    return stream;
+#else
+    struct stat status
+    {
+    };
+    const bool found = stat(nameAlias::resolve(name).c_str(), &status) == 0;
+    if (notRegular)
+        *notRegular = found && !S_ISREG(status.st_mode);
+    return found && (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) || S_ISCHR(status.st_mode));
+#endif
+}
+
+size_t TSDemuxer::nextJoinFile(const size_t from) const
+{
+    if (!isJoinOfFiles())
+        return from;
+    for (size_t i = from; i < m_joinFiles.size(); ++i)
+    {
+        if (!isEmptyJoinFile(unquoteStr(m_joinFiles[i])))
+            return i;
+    }
+    return from;
+}
+
+bool TSDemuxer::isEmptyJoinFile(const std::string& name)
+{
+    // empty where it opens as the reader opens it and has no bytes: a file that cannot be opened ends the join in the
+    // reader; a pipe or a device is read (isStreamFile)
+    if (bool notRegular = false; isStreamFile(name, &notRegular) || notRegular)
+        return false;
+    File file;
+    int64_t size = 0;
+    return file.open(name.c_str(), File::ofRead) && file.size(&size) && size == 0;
+}
+
+int TSDemuxer::fieldOfPes(uint8_t* p, uint8_t* end, bool& intra, bool& pocType2)
+{
+    intra = false;
+    pocType2 = false;
+    // the NAL units of the start of the PES, up to its first slice: an SPS and a PPS are noted for it
+    uint8_t* nal = NALUnit::findNextNAL(p, end);
+    while (nal < end)
+    {
+        uint8_t* const next = NALUnit::findNALWithStartCode(nal, end, true);
+        const int type = *nal & 0x1f;
+        if (type == 7)
+        {
+            auto sps = std::make_shared<SPSUnit>();
+            sps->decodeBuffer(nal, next);
+            if (sps->deserialize() == 0)
+                m_fieldSps[sps->seq_parameter_set_id] = sps;
+        }
+        else if (type == 8 || type == 1 || type == 5)
+        {
+            uint8_t rbsp[64]{};
+            const int len = NALUnit::decodeNAL(nal + 1, (std::min)(next, nal + 48), rbsp, sizeof rbsp);
+            if (len <= 0)
+                return -1;
+            if (type == 8)
+            {
+                try
+                {
+                    BitStreamReader reader{};
+                    reader.setBuffer(rbsp, rbsp + len);
+                    const unsigned ppsId = NALUnit::extractUEGolombCode(reader);
+                    const unsigned spsId = NALUnit::extractUEGolombCode(reader);
+                    if (ppsId < 256 && spsId < 32)
+                        m_fieldPps[ppsId] = spsId;
+                }
+                catch (BitStreamException&)
+                {
+                }
+            }
+            else
+            {
+                SliceUnit::FieldHeader head;
+                const auto spsOf = [this](const unsigned ppsId) -> const SPSUnit*
+                {
+                    const auto pps = m_fieldPps.find(ppsId);
+                    if (pps == m_fieldPps.end())
+                        return nullptr;
+                    const auto sps = m_fieldSps.find(pps->second);
+                    return sps == m_fieldSps.end() ? nullptr : sps->second.get();
+                };
+                if (!SliceUnit::readFieldHeader(rbsp, rbsp + len, spsOf, head))
+                    return -1;
+                if (const SPSUnit* sps = spsOf(head.ppsId); sps != nullptr)
+                    pocType2 = sps->pic_order_cnt_type == 2;
+                try
+                {
+                    BitStreamReader reader{};
+                    reader.setBuffer(rbsp, rbsp + len);
+                    NALUnit::extractUEGolombCode(reader);  // first_mb_in_slice
+                    const unsigned sliceType = NALUnit::extractUEGolombCode(reader) % 5;
+                    intra = sliceType == 2 || sliceType == 4;  // I or SI
+                }
+                catch (BitStreamException&)
+                {
+                }
+                return head.field ? 1 + (head.bottom ? 1 : 0) : 0;
+            }
+        }
+        nal = NALUnit::findNextNAL(next, end);
+    }
+    return -1;
+}
+
 // The decoding time of the first picture of a video stream of a file, from the PES headers; -1 where it is not found.
 int64_t TSDemuxer::fileVideoStart(const std::string& fileName, const int videoPid) const
 {
@@ -1047,6 +1527,13 @@ int64_t TSDemuxer::fileVideoStart(const std::string& fileName, const int videoPi
     // the first picture with parameter sets as the start: the next file was taken for one on another clock, and its
     // sound was placed against that later start, up to 0.8 s early at each joint of a split broadcast recording.
     probe.m_holdLeadVideo = false;
+    // and from its first whole picture, as the join takes it (m_joinFieldFirst)
+    probe.m_laterJoinProbe = true;
+    probe.m_joinFieldFirst = m_joinFieldFirst;
+    probe.m_joinOpenField = m_joinOpenField;
+    probe.m_joinFieldRuleShared = m_joinFieldRuleShared;
+    probe.m_fieldSps = m_fieldSps;
+    probe.m_fieldPps = m_fieldPps;
     probe.openFile(fileName);
     std::map<int32_t, TrackInfo> tracks;
     probe.getTrackList(tracks);
@@ -1069,10 +1556,11 @@ int64_t TSDemuxer::fileVideoStart(const std::string& fileName, const int videoPi
 // How long the first video stream of a file lasts on the timeline of a join, as the join lays its files (endJoinFile):
 // from its first decoding time to its last, and one step more; in ns, -1 where it is not found. The whole file is read.
 int64_t TSDemuxer::fileVideoLengthNs(const BufferedReaderManager& readManager, const std::string& fileName,
-                                     const bool firstFile)
+                                     const bool firstFile, const int videoPid)
 {
     TSDemuxer probe(readManager, "");
     probe.m_holdLeadVideo = firstFile;  // as the join reads the file (fileVideoStart)
+    probe.m_noteVideoOfPid = videoPid >= 0;
     probe.openFile(fileName);
     std::map<int32_t, TrackInfo> tracks;
     probe.getTrackList(tracks);
@@ -1085,10 +1573,100 @@ int64_t TSDemuxer::fileVideoLengthNs(const BufferedReaderManager& readManager, c
     for (int64_t blocks = 0; blocks < INT64_C(1) << 40; ++blocks)
         if (probe.simpleDemuxBlock(demuxedData, none, discardedSize) == BufferedReader::DATA_EOF)
             break;
+    // ** OF THE VIDEO OF THE JOB'S OWN PROGRAM. ** In a multiplex, the first video of the file can be of another
+    // program, and the step after its first picture was taken between pictures of two programs, on clocks that can
+    // be hours apart: the subtitle files joined beside such a join came at the wrong places. The job's video track
+    // is measured where the file has video of more than one program.
+    if (const auto own = probe.m_joinVideoOfPid.find(videoPid);
+        videoPid >= 0 && probe.m_firstVideoPtsOfProgram.size() > 1 && own != probe.m_joinVideoOfPid.end() &&
+        own->second.fileDts.first != -1 && own->second.step > 0)
+        return (own->second.fileDts.second - own->second.fileDts.first + own->second.step) * 100000 / 9;
     if (probe.m_videoSpanDts.first == -1 || probe.m_videoDtsGap <= 0)
         return -1;
     const int64_t ticks = probe.m_videoSpanDts.second - probe.m_videoSpanDts.first + probe.m_videoDtsGap;
     return ticks * 100000 / 9;
+}
+
+int64_t TSDemuxer::fileFirstPictureLeadNs(const BufferedReaderManager& readManager, const std::string& fileName,
+                                          const bool firstFile, const int videoPid)
+{
+    static constexpr int64_t READ_LIMIT = 64LL * 1024 * 1024;
+    int64_t shown = -1;    // the first picture of the file read alone
+    int64_t decoded = -1;  // the first decoding time of its video as the join reads it
+    for (int alone = firstFile ? 1 : 0; alone < 2; ++alone)
+    {
+        TSDemuxer probe(readManager, "");
+        probe.m_holdLeadVideo = alone == 1;
+        probe.openFile(fileName);
+        std::map<int32_t, TrackInfo> tracks;
+        probe.getTrackList(tracks);
+        if (probe.getFileBlockSize() == 0)
+            return -1;
+        DemuxedData demuxedData;
+        const PIDSet none;
+        int64_t discardedSize = 0;
+        // ** UNTIL THE START OF ITS OWN VIDEO IS SETTLED. ** The start of the first video track of a multiplex that
+        // settled was taken: the own program's first picture with its parameter sets had not come yet, and the lead
+        // was taken against the picture of another program on another clock, hours, or before the pictures shown
+        // ahead of the own first one had come, 80 ms. The video of the job is read until its own first 32 PES came
+        // and none is held.
+        const auto pidOf = [&] { return videoPid >= 0 ? videoPid : probe.m_firstVideoPid; };
+        const auto ownSettled = [&]
+        {
+            const auto pes = probe.m_videoPesOfPid.find(pidOf());
+            return pes != probe.m_videoPesOfPid.end() && pes->second >= 32 &&
+                   probe.m_leadHeld.find(pidOf()) == probe.m_leadHeld.end();
+        };
+        for (int64_t read = 0; read < READ_LIMIT && !ownSettled(); read += probe.getFileBlockSize())
+            if (probe.simpleDemuxBlock(demuxedData, none, discardedSize) == BufferedReader::DATA_EOF)
+                break;
+        const int pid = pidOf();
+        // the decoding time as the join reads the file: a later file read on without holding, the first one as read
+        // alone
+        if (const auto first = probe.m_fileFirstDts.find(pid);
+            (alone == 0 || firstFile) && first != probe.m_fileFirstDts.end())
+            decoded = first->second;
+        if (alone == 1)
+        {
+            shown = probe.m_firstVideoPTS;
+            // the video of the job's own program, wherever the track has one; not found: none
+            const auto stream = probe.m_pmt.pidList.find(pid);
+            if (stream != probe.m_pmt.pidList.end() && stream->second.m_programNumber >= 0 &&
+                !probe.m_firstVideoPtsOfProgram.empty())
+            {
+                const auto own = probe.m_firstVideoPtsOfProgram.find(stream->second.m_programNumber);
+                shown = own != probe.m_firstVideoPtsOfProgram.end() ? own->second : -1;
+            }
+        }
+    }
+    if (shown == -1 || decoded == -1)
+        return -1;
+    const int64_t lead = clockDelta(shown, decoded);
+    return lead >= -10 * 90000 && lead <= 10 * 90000 ? lead * 100000 / 9 : -1;
+}
+
+// The video a join of a multiplex is laid by: the first video track read of the program of the video muxed, else of
+// the first track muxed of a program; -1 (the first video of the file) where the file has video of one program only.
+int TSDemuxer::joinVideoPid() const
+{
+    if (m_firstVideoPtsOfProgram.size() < 2)
+        return -1;
+    int program = -1;
+    for (const auto& [pid, info] : m_pmt.pidList)
+        if (pid >= 0 && pid < 8192 && m_acceptedPidCache[pid] && info.m_programNumber >= 0 &&
+            (program == -1 || isVideoPID(info.m_streamType)))
+        {
+            program = info.m_programNumber;
+            if (isVideoPID(info.m_streamType))
+                break;
+        }
+    if (program < 0 || m_firstVideoPtsOfProgram.find(program) == m_firstVideoPtsOfProgram.end())
+        return -1;
+    if (const auto first = m_pmt.pidList.find(m_firstVideoPid);
+        first != m_pmt.pidList.end() && first->second.m_programNumber == program)
+        return m_firstVideoPid;
+    const auto own = m_programVideoPid.find(program);
+    return own != m_programVideoPid.end() ? own->second : -1;
 }
 
 // A file of a join ends: where the last PES of the sound of each track handed on so far is on the timeline of the join,
@@ -1101,14 +1679,47 @@ int64_t TSDemuxer::fileVideoLengthNs(const BufferedReaderManager& readManager, c
 // shown before the last ones of a file are decoded in the next file: the times of both are then taken as they are.
 void TSDemuxer::endJoinFile()
 {
-    const bool known = m_joinFileDts.first != -1 && (m_curFileNum > 0 || m_firstVideoPTS != -1);
-    if (known && m_curFileNum == 0)
-        m_joinBase = m_joinFileDts.first - m_firstVideoPTS;
+    if (m_joinVideoPid == -2)
+    {
+        m_joinVideoPid = joinVideoPid();  // decided by the first file, for the whole join
+        m_joinLaidPid = m_joinVideoPid;
+    }
+    // laid by that video where the file has it, else by the first video of the file, as before
+    const auto own = m_joinVideoOfPid.find(m_joinLaidPid);
+    const bool byOwn = m_joinLaidPid >= 0 && own != m_joinVideoOfPid.end() && own->second.fileDts.first != -1;
+    const std::pair<int64_t, int64_t> fileDts = byOwn ? own->second.fileDts : m_joinFileDts;
+    int64_t firstPicture = m_firstVideoPTS;
+    int ownProgram = -1;
+    if (const auto stream = m_pmt.pidList.find(m_joinLaidPid); byOwn && stream != m_pmt.pidList.end())
+        ownProgram = stream->second.m_programNumber;
+    if (const auto first = m_firstVideoPtsOfProgram.find(ownProgram);
+        ownProgram >= 0 && first != m_firstVideoPtsOfProgram.end())
+        firstPicture = first->second;
+    // the span of the file by that video (m_prevFileLen)
+    m_joinOwnSpan = -1;
+    if (const auto last = m_joinLastPtsOfProgram.find(ownProgram);
+        ownProgram >= 0 && firstPicture != -1 && last != m_joinLastPtsOfProgram.end())
+        m_joinOwnSpan = joinedFileSpan(last->second + (std::max)(own->second.step, int64_t{0}), firstPicture,
+                                       m_joinClockBaseProgram < 0 || m_joinClockBaseProgram == ownProgram);
+    const bool known = fileDts.first != -1 && (m_curFileNum > m_joinFirstFile || firstPicture != -1);
+    if (known && m_curFileNum == m_joinFirstFile)
+        m_joinBase = fileDts.first - firstPicture;
+    // ** A FIRST FILE WITHOUT PICTURE OR SOUND DOES NOT LAY THE JOIN. ** Empty files at the start were stepped over,
+    // and the first file with data laid the timeline of the join. A first file with data but with neither a picture
+    // nor sound handed on (the subtitles of a recording alone) laid nothing, and the join lost its timeline there: a
+    // track that begins in a later file was put at the start of that file and not at its own time, as the sound of a
+    // recording whose next file has its picture but not yet its sound, 0.76 to 0.86 s late. The next file with data is
+    // the first file of the join then (m_joinFirstFile), as an empty one is stepped over.
+    bool soundHandedOn = false;
+    for (const auto& [pid, sound] : m_joinSound) soundHandedOn = soundHandedOn || sound.lastPts != -1;
+    m_joinFirstNext = m_curFileNum == m_joinFirstFile && m_firstVideoPTS == -1 && fileDts.first == -1 && !soundHandedOn;
+    if (m_joinFirstNext)
+        m_joinVideoPid = -2;  // decided by the next file
     for (auto& [pid, sound] : m_joinSound)
     {
         if (sound.lastPts != -1 && known && m_joinBaseKnown)
         {
-            const int64_t onTimeline = m_joinBase - m_joinFileDts.first;
+            const int64_t onTimeline = m_joinBase - fileDts.first;
             if (sound.origin == -1)
                 sound.origin = sound.firstPts + onTimeline;
             sound.lastPes = sound.lastPts + onTimeline + sound.shift;
@@ -1121,28 +1732,221 @@ void TSDemuxer::endJoinFile()
         sound.firstPts = sound.lastPts = sound.prevPts = -1;
         sound.onTimeline = INT64_MIN;
     }
-    // each file has its own clock: a pause of the sound is looked for in each file on its own (soundPause)
-    m_soundGap.clear();
+    // each file has its own clock: a pause of the sound is looked for in each file on its own (soundPause), unless
+    // its sound runs on from this one (soundGapRunsOn)
+    m_soundGapBefore.clear();
+    m_soundGapBefore.swap(m_soundGap);
+    // and a loss of the picture (noteVideoLoss), unless the picture runs on into the next file (below)
+    std::map<int, VideoLoss> videoLossBefore;
+    videoLossBefore.swap(m_videoLoss);
+    m_programPicture.clear();
+    m_programVideoPid.clear();
     m_gapVideoPrev = -1;
     memset(m_joinDrop, 0, sizeof(m_joinDrop));
     m_joinSkip.clear();
+    m_joinSkipTime.clear();
     // the sound of the next file may come before its first picture in the file: that picture is looked up first
     m_joinVideoStart = -1;
-    if (known && m_joinBaseKnown && !m_joinSound.empty() && m_curFileNum + 1 < m_joinFiles.size())
-        m_joinVideoStart = fileVideoStart(unquoteStr(m_joinFiles[m_curFileNum + 1]), m_firstVideoPid);
-    const int64_t step = (std::max)(m_videoDtsGap, int64_t{0});
-    const int64_t runOn = m_joinVideoStart - m_joinFileDts.second;
+    m_joinLaidPid = m_joinVideoPid;
+    const size_t nextFile = nextJoinFile(m_curFileNum + 1);
+    if (known && m_joinBaseKnown && !m_joinSound.empty() && nextFile < m_joinFiles.size() &&
+        !isStreamFile(unquoteStr(m_joinFiles[nextFile])))
+    {
+        const std::string next = unquoteStr(m_joinFiles[nextFile]);
+        m_joinVideoStart = fileVideoStart(next, m_joinVideoPid >= 0 ? m_joinVideoPid : m_firstVideoPid);
+        // a next file without that video track is laid by the first video of the file
+        if (m_joinVideoStart == -1 && m_joinVideoPid >= 0 && m_joinVideoPid != m_firstVideoPid)
+        {
+            m_joinVideoStart = fileVideoStart(next, m_firstVideoPid);
+            m_joinLaidPid = -1;
+        }
+    }
+    const int64_t step = (std::max)(byOwn ? own->second.step : m_videoDtsGap, int64_t{0});
+    // (across a wrap of the clock at the joint, as the later times are compared everywhere at a joint)
+    const int64_t runOn = clockDelta(m_joinVideoStart, fileDts.second);
     m_joinOneClock = false;
-    if (!known || !m_joinBaseKnown)
+    if ((!known || !m_joinBaseKnown) && !m_joinFirstNext)  // (else laid by the next file, from its own start)
         m_joinBaseKnown = false;
     else if (m_joinVideoStart != -1 && step > 0 && runOn > step / 2 && runOn < step + step / 2)
     {
-        m_joinBase += m_joinVideoStart - m_joinFileDts.first;  // one clock
+        m_joinBase += runOn + fileDts.second - fileDts.first;  // one clock
         m_joinOneClock = true;
     }
     else
-        m_joinBase += m_joinFileDts.second - m_joinFileDts.first + step;
+        m_joinBase += fileDts.second - fileDts.first + step;
+    // ** THE SUBTITLES OF THE NEXT FILE ON THE CLOCK OF THIS ONE. ** Where a recording was split into files inside a
+    // group of pictures, the next file begins with pictures shown before the last ones of this file. Its subtitles
+    // were timed from its own lowest picture time, after this file's length up to its last picture: they came later
+    // than their picture by the pictures between (80 or 120 ms), and a last one could fall past the end. Where the
+    // decoding times of the next file run on from those of this one, its subtitles go on from this file's clock
+    // (joinClockBaseFor), and so does a track that begins in the next file (m_clipStartOfPid).
+    m_joinClockNext = -1;
+    bool pictureRunsOn = m_joinOneClock;  // the picture of the next file runs on from this one
+    if (known && m_joinBaseKnown && nextFile < m_joinFiles.size() && step > 0)
+    {
+        int64_t nextStart = m_joinVideoStart;
+        if (nextStart == -1 && m_joinSound.empty() && !isStreamFile(unquoteStr(m_joinFiles[nextFile])))
+            nextStart = fileVideoStart(unquoteStr(m_joinFiles[nextFile]), byOwn ? own->first : m_firstVideoPid);
+        const int64_t run = clockDelta(nextStart, fileDts.second);
+        int64_t last = m_lastVideoPTS;
+        if (byOwn)
+        {
+            const auto ownLast = m_joinLastPtsOfProgram.find(ownProgram);
+            last = ownLast != m_joinLastPtsOfProgram.end() ? ownLast->second : -1;
+        }
+        const bool runsOn = nextStart != -1 && run > step / 2 && run < step + step / 2;
+        pictureRunsOn = pictureRunsOn || runsOn;
+        if (runsOn && last != -1)
+        {
+            m_joinClockNext = last + step;  // the span of this file is counted to there (joinedFileSpan)
+            m_joinClockProgram = byOwn ? ownProgram : -1;
+        }
+    }
+    // ** THE GAP STATE OF THE SOUND GOES ON ONLY WHERE THE PICTURE DOES. ** (soundGapRunsOn) Where the next file
+    // begins later than this one ends, as where data was lost at the split or a short piece was cut out, the join
+    // lays the picture of the next file end to end with this one and closes the jump, and the sound with it: its
+    // PES times, which jump on as well, are measured anew there, as at the start of any file. Carried on, the jump of
+    // the sound's PES times was taken for its own step, and the sound of the next file stayed late by the jump.
+    if (!pictureRunsOn)
+        m_soundGapBefore.clear();
+    // ** AND SO DOES A LOSS OF THE PICTURE. ** After a loss the picture goes on at its own time from its next key
+    // picture (noteVideoLoss marks the PES after the loss for 10 s). Where that key picture lay in the next file of a
+    // recording split into files, the marks ended at the joint: the picture stayed early by the loss to the end, while
+    // its sound went on at its own time, a second late against it. Where the picture runs on from this file, the loss
+    // goes on into the next one.
+    else
+        m_videoLoss.swap(videoLossBefore);
     m_joinFileDts = {-1, -1};
+    for (auto& [pid, video] : m_joinVideoOfPid) video.fileDts = {-1, -1};
+    m_joinLastPtsOfProgram.clear();
+}
+
+// ** A FILE ON THE CLOCK OF THE ONE BEFORE IS COUNTED FROM THAT CLOCK. ** The length of each file of a join, which
+// the subtitles of the files after it are placed by (m_prevFileLen), was counted from its own first picture to its
+// end. A file of a recording split inside a group of pictures begins with pictures shown before the end of the
+// file before, and its subtitles go on from the clock of that file (m_joinClockBase): its length counted those
+// pictures once more, and the subtitles of a file after it that is not on that clock came late by them, 120 ms
+// for each such joint before it. Such a file is counted from the clock it was given.
+int64_t TSDemuxer::joinedFileSpan(const int64_t end, const int64_t firstPicture, const bool sameProgram) const
+{
+    // (the span in the file as it is, and the step to its own first picture from the clock it was given across a wrap)
+    if (m_joinClockBase != -1 && sameProgram && isJoinOfFiles())
+        return end - firstPicture + clockDelta(firstPicture, m_joinClockBase);
+    return end - firstPicture;
+}
+
+// a - b on the 33 bit clock, across a wrap
+int64_t TSDemuxer::clockDelta(const int64_t a, const int64_t b)
+{
+    static constexpr int64_t CLOCK_WRAP = 1LL << 33;
+    int64_t d = (a - b) % CLOCK_WRAP;
+    if (d >= CLOCK_WRAP / 2)
+        d -= CLOCK_WRAP;
+    else if (d < -CLOCK_WRAP / 2)
+        d += CLOCK_WRAP;
+    return d;
+}
+
+bool TSDemuxer::onJoinClock(const int pid, const int clockProgram) const
+{
+    const auto stream = m_pmt.pidList.find(pid);
+    if (clockProgram >= 0)
+        return stream != m_pmt.pidList.end() && stream->second.m_programNumber == clockProgram;
+    const auto video = m_pmt.pidList.find(m_firstVideoPid);
+    return stream == m_pmt.pidList.end() || video == m_pmt.pidList.end() || stream->second.m_programNumber < 0 ||
+           video->second.m_programNumber < 0 || stream->second.m_programNumber == video->second.m_programNumber;
+}
+
+int64_t TSDemuxer::joinClockBaseFor(const int pid) const
+{
+    if (m_joinClockBase == -1 || !isSubtitlePid(pid))
+        return -1;
+    int64_t anchor = m_firstVideoPTS;  // the clock of this file, across a wrap
+    if (!onJoinClock(pid, m_joinClockProgram))
+        return -1;  // a subtitle of another program than the one the clock was taken from: its own
+    if (m_joinClockProgram >= 0)
+    {
+        const auto own = m_firstVideoPtsOfProgram.find(m_joinClockProgram);
+        anchor = own != m_firstVideoPtsOfProgram.end() ? own->second : -1;
+    }
+    return anchor == -1 ? m_joinClockBase : anchor + clockDelta(m_joinClockBase, anchor);
+}
+
+// The size of the MPEG audio frame of layer II or III that begins at p, where every frame of the stream has it (no
+// padding bit set, a constant bit rate); 0 where none begins there
+static int mpegAudioFrameSize(const uint8_t* p, const uint8_t* end)
+{
+    if (p == nullptr || end - p < 4 || p[0] != 0xFF || (p[1] & 0xE0) != 0xE0)
+        return 0;
+    const int version = (p[1] >> 3) & 3;  // 3: MPEG-1, 2: MPEG-2, 0: MPEG-2.5
+    const int layer = (p[1] >> 1) & 3;    // 2: layer II, 1: layer III
+    const int rateIndex = p[2] >> 4;
+    const int sampleIndex = (p[2] >> 2) & 3;
+    if (version == 1 || (layer != 1 && layer != 2) || rateIndex == 0 || rateIndex == 15 || sampleIndex == 3 ||
+        (p[2] & 2) != 0)
+        return 0;
+    static constexpr int RATES1[2][15] = {{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},
+                                          {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384}};
+    static constexpr int RATES2[15] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
+    static constexpr int SAMPLES[3] = {44100, 48000, 32000};
+    const int sampleRate = SAMPLES[sampleIndex] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
+    const int kbps = version == 3 ? RATES1[layer == 2 ? 1 : 0][rateIndex] : RATES2[rateIndex];
+    // layer III of MPEG-2 and 2.5 has 576 samples a frame, the others 1152
+    const int samples = layer == 1 && version != 3 ? 576 : 1152;
+    return samples / 8 * kbps * 1000 / sampleRate;
+}
+
+// The length of the whole AAC frames in ADTS at the start of data, in 90 kHz ticks, as an AAC reader counts them (1024
+// samples a raw data block); 0 where the data does not begin with one.
+static int64_t adtsLength(const std::vector<uint8_t>& data)
+{
+    static constexpr int RATES[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                      22050, 16000, 12000, 11025, 8000,  7350};
+    size_t at = 0;
+    int rate = 0;
+    int64_t samples = 0;
+    while (at + 7 <= data.size() && data[at] == 0xFF && (data[at + 1] & 0xF6) == 0xF0)
+    {
+        const int rateIndex = (data[at + 2] >> 2) & 0x0F;
+        const size_t length = static_cast<size_t>(data[at + 3] & 3) << 11 | static_cast<size_t>(data[at + 4]) << 3 |
+                              static_cast<size_t>(data[at + 5]) >> 5;
+        if (rateIndex > 12 || (rate != 0 && RATES[rateIndex] != rate) || length < 7 || at + length > data.size())
+            break;
+        rate = RATES[rateIndex];
+        samples += INT64_C(1024) * ((data[at + 6] & 3) + 1);
+        at += length;
+    }
+    return rate != 0 ? samples * 90000 / rate : 0;
+}
+
+// ** THE REST OF A PES ONLY WHERE IT IS THE REST. ** A later file of a join that begins inside a PES of a sound track
+// handed those bytes on as the rest of the PES the file before ends in, as the next file of a recording split by its
+// recorder carries it. Where the files do not follow on, as where data was lost between them or a piece was cut out,
+// they are the end of another PES, whose start and time are gone: with the frame cut at the end of the file before
+// they made one frame of both, and their whole frames came before the first PES of the file, so its sound came late by
+// them (64 ms on a broadcast recording with AAC in PES of up to 12 frames, joined across a cut). They are handed on
+// only where they go on from that PES: it was read short of the length it declares, or declares none, and the
+// continuity counter of the track follows on from the file before, or the next file goes on from the clock of this one
+// (m_joinOneClock: a recorder that splits a recording may start the counter of each file anew). Else they are left out
+// up to the first PES of the track in the file, as at the start of the first file (m_joinDrop). Of each packet with
+// payload.
+void TSDemuxer::checkPesRest(const int pid, const bool pesStart, const int counter)
+{
+    JoinSound& sound = m_joinSound[pid];
+    // a PES start counts anew: what it declares is taken where its time is (keepJoinSound), none where it has none
+    if (pesStart)
+    {
+        sound.pesDeclared = -1;
+        sound.pesRead = 0;
+    }
+    const auto file = static_cast<int64_t>(m_curFileNum);
+    const bool rest = pesStart || sound.counterFile == file || sound.counterFile == -1 ||
+                      ((sound.pesDeclared < 0 || sound.pesRead < sound.pesDeclared) &&
+                       (m_joinOneClock || counter == ((sound.lastCounter + 1) & 15)));
+    sound.counterFile = file;
+    sound.lastCounter = counter;
+    if (!rest)
+        m_joinDrop[pid] = 1;  // to its next PES, which decides anew (keepJoinSound)
 }
 
 // Whether a PES of the sound of a join of files is kept, decided where it starts.
@@ -1157,13 +1961,25 @@ void TSDemuxer::endJoinFile()
 bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_t pts, const uint8_t* data,
                               const uint8_t* dataEnd, const int64_t pesPayload)
 {
+    soundGapRunsOn(pid, pts);
     JoinSound& sound = m_joinSound[pid];
     m_joinSkip.erase(pid);
+    m_joinSkipTime.erase(pid);
+    // the PES as it is read, for the rest of it that the next file may carry (checkPesRest); a PES left out declares
+    // nothing, and nothing of it is the rest of a PES handed on
+    sound.pesDeclared = pesPayload;
+    sound.pesRead = 0;
     if (sound.firstPts == -1)
     {
-        if (m_curFileNum > 0 && sound.lastPes != -1 && m_joinVideoStart != -1 && m_joinBaseKnown)
+        if (m_curFileNum > m_joinFirstFile && sound.lastPes != -1 && m_joinVideoStart != -1 && m_joinBaseKnown)
         {
-            int64_t due = pts - m_joinVideoStart + m_joinBase;
+            // ** ACROSS A WRAP OF THE CLOCK AT THE JOINT. ** Where the clock of a recording wraps (every 26.5 hours)
+            // between the first picture of the next file and its first sound, the two times were 2^33 ticks apart:
+            // the sound was taken to start 26.5 hours after the sound before, a gap was put there, and its first
+            // frame was written that far off. The start of the next file's video is taken in the period of the
+            // clock its sound is in.
+            const int64_t videoStart = pts - clockDelta(pts, m_joinVideoStart);
+            int64_t due = pts - videoStart + m_joinBase;
             // A PES at the time of the last one of the file before carries the rest of the same frame (the
             // extension of a DTS-HD frame, the TrueHD unit after an AC-3 frame), as where a recording was split
             // into files: kept with it, and the time of the next one decides. Only where both files are on one
@@ -1183,6 +1999,13 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                                             ? sound.step * sound.pesBytes / sound.stepBytes
                                             : sound.step;
                 sound.end = sound.lastPes + (std::min)(lastLen, sound.step);
+                // ** THE FRAMES OF THE LAST PES OF AAC, COUNTED. ** AAC in ADTS has no constant bit rate, and its end
+                // was taken as the last PES plus the shortest step between two PES: 2 frames, where a broadcast
+                // recording carries AAC in PES of 2 to 12 frames. Where the joint was a gap, the sound of the next
+                // file came late by the frames of that PES past the second, 64 ms for a last PES of 5 frames. The
+                // whole frames of the PES, as its reader gets them, now tell where the sound before ends.
+                if (const int64_t adts = adtsLength(sound.adtsPes); adts > 0)
+                    sound.end = sound.lastPes + adts;
                 // ** PES OF DIFFERENT LENGTHS. ** On one clock, where the sound of this file is due after the last PES
                 // of the file before by no more than the longest PES of the sound, that PES holds the frames up to
                 // here: the sound goes on, without a gap. The end was the last PES plus the SHORTEST step, and AAC of
@@ -1200,10 +2023,16 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             // later file was up to half a PES off its picture: 32 ms early or late at alternate joints. Where the PES
             // begins with an AC-3 or E-AC-3 frame and holds a whole number of frames of that size, its frames are
             // taken one by one: those the sound before overlaps by more than half a frame are left out at the start
-            // of the PES (m_joinSkip), and the next frame is due within half a frame.
+            // of the PES (m_joinSkip), and the next frame is due within half a frame. So is a PES of MPEG audio frames
+            // of one size (layer II or III without padding): MP2 of a broadcast recording comes in PES of 5 frames,
+            // and its sound after a joint was up to 2 frames (48 ms) off its picture.
             const bool ac3 = type == StreamType::AUDIO_AC3 || type == StreamType::AUDIO_EAC3 ||
                              type == StreamType::AUDIO_EAC3_SECONDARY || type == StreamType::AUDIO_EAC3_ATSC;
-            const int frameBytes = ac3 && data != nullptr ? AC3Codec::frameSizeAt(data, dataEnd) : 0;
+            const bool mpegAudio = type == StreamType::AUDIO_MPEG1 || type == StreamType::AUDIO_MPEG2;
+            const int frameBytes = data == nullptr ? 0
+                                   : ac3           ? AC3Codec::frameSizeAt(data, dataEnd)
+                                   : mpegAudio     ? mpegAudioFrameSize(data, dataEnd)
+                                                   : 0;
             const int64_t frames =
                 frameBytes > 0 && pesPayload > 0 && pesPayload % frameBytes == 0 ? pesPayload / frameBytes : 0;
             if (frames >= 2 && sound.step > 0 && sound.step % frames == 0)
@@ -1213,15 +2042,22 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                 int64_t skip = 0;
                 while (skip < frames && due + skip * frameLen + within < sound.end) ++skip;
                 if (skip == frames)
+                {
+                    sound.pesDeclared = 0;
                     return false;
+                }
                 if (skip > 0)
                 {
                     m_joinSkip[pid] = skip * frameBytes;
+                    m_joinSkipTime[pid] = skip * frameLen;
                     due += skip * frameLen;
                 }
             }
             if (due + within < sound.end)
+            {
+                sound.pesDeclared = 0;
                 return false;
+            }
             // within that the sound goes on where the sound before ends: the times of this file's sound are that
             // much off, which the next joint takes into account, so that it cannot add up over many files
             const int64_t gap = due - sound.end;
@@ -1235,7 +2071,7 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                                              << (gap + 45) / 90 << " ms after the sound before it ends: it starts "
                                              << "after a gap, with its picture.");
             }
-            sound.onTimeline = m_joinBase - m_joinVideoStart + sound.shift;
+            sound.onTimeline = m_joinBase - videoStart + sound.shift;
         }
         sound.firstPts = pts;
     }
@@ -1272,11 +2108,13 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
         if (sound.prevPts != -1 && pts > sound.prevPts && pts - sound.prevPts < 90000)
             sound.longestStep = (std::max)(sound.longestStep, pts - sound.prevPts);
         sound.pesBytes = 0;
+        sound.adtsPes.clear();
     }
     sound.prevPts = pts;
     sound.sizedFrames = type == StreamType::AUDIO_AC3 || type == StreamType::AUDIO_DTS ||
                         type == StreamType::AUDIO_MPEG1 || type == StreamType::AUDIO_MPEG2 ||
                         type == StreamType::AUDIO_LPCM;
+    sound.adts = type == StreamType::AUDIO_AAC;
     m_joinSoundPid[pid] = 1;
     if (sound.lastPts == -1 || pts > sound.lastPts)
         sound.lastPts = pts;
@@ -1289,10 +2127,30 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
 // the picture, to its end. Where the next PES comes more than GAP_MIN after the one before while the first video goes
 // on without a jump of its own time and is near the time the sound comes back at, the track's times have a gap there
 // (takeTimeGaps), as at a joint of a join. A jump of the picture's time too is a discontinuity of the clock, which is
-// left as it was, as is a shorter pause; data lost from a track goes by the PES marks below.
+// left as it was; a shorter pause, and data lost from a track, go by the PES marks below.
+// ** THE SOUND OF A RECORDING SPLIT INTO FILES IS ONE SOUND. ** The pauses and the PES marks of the sound are looked
+// for in each file of a join on its own, and the first mark of a later file measures the clock anew: where data of the
+// track was lost shortly before or after the joint, the reader had not yet moved its clock on to the PES time after
+// the loss, and the new measure took the sound as it stood then: the sound after the joint stayed early by that loss,
+// 32 to 96 ms, where the same recording in one file has it at its own time. Where the first PES of the track in the
+// next file comes no earlier than its last PES in the file before and within a second of it, the two files are on one
+// clock: the sound goes on with the gap search and the marks of the file before, as in one file. The first PES of the
+// track in a file decides; a file of its own clock is looked at on its own, as before.
+void TSDemuxer::soundGapRunsOn(const int pid, const int64_t pts)
+{
+    const auto before = m_soundGapBefore.find(pid);
+    if (before == m_soundGapBefore.end())
+        return;
+    if (const auto now = m_soundGap.find(pid); now == m_soundGap.end() || now->second.origin == -1)
+        if (before->second.origin != -1 && pts >= before->second.prev && pts - before->second.prev <= 90000)
+            m_soundGap[pid] = before->second;
+    m_soundGapBefore.erase(before);
+}
+
 void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPart, const StreamType type,
                              const bool pauses, const bool damagedPes)
 {
+    soundGapRunsOn(pid, pts);
     // ** AND SOUND AFTER LOST DATA GOES ON AT THE TIME OF ITS PES. ** Where packets of a track are lost, or its frames
     // are damaged so that the reader leaves them out, as on a damaged disc or in a recording with drop-outs, the
     // reader counted on from the frames it had, and all the sound after the loss came early by as much as was lost:
@@ -1303,16 +2161,33 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
     // the continuity counter (a hole). Elsewhere the reader only measures how its count stands to the PES times, so a
     // stream whose PES times wander against its frames is muxed as before. A mark is handed on only where its PES
     // time can be trusted: not from a packet marked as damaged (transport_error_indicator), and near the picture's
-    // time, at about the distance from it the last mark had. Where the picture lost packets too, or the clock went on
-    // anew (a declared discontinuity, a jump of the picture's time), the reader only measures anew: the video readers
-    // count their pictures, so after such a loss the picture comes early as the sound does, and the sound stays with
-    // it. One file only, as for a pause: the sound of a later clip of a playlist follows on from the clip before, and
-    // a join of files has its own joints.
+    // time, at about the distance from it the last mark had. Where the clock went on anew (a declared discontinuity,
+    // a jump of the picture's time), or the picture lost packets too and its reader does not take up the loss itself
+    // (one that counts its pictures, so after such a loss the picture comes early as the sound does), the reader only
+    // measures anew, and the sound stays with the picture. H.264, HEVC, MPEG-2, VC-1 and VVC go on at their own time
+    // after a loss of theirs (noteVideoLoss), and the sound with them at its own.
+    // ** IN EVERY FILE OF A JOIN AND EVERY CLIP OF A PLAYLIST. ** The marks were taken in one file only, as for a
+    // pause, and the sound after a loss in the second file of a join, a later clip of a playlist or a part it cuts
+    // came early by the loss with no word. A mark is set against the PES times of its own file, so each file, clip
+    // and part takes them on its own clock, taken anew at its first mark; a pause keeps its rule (soundPause).
     // pauses: whether a pause of more than GAP_MIN is a gap (the PMT names the codec); a track whose codec only a
     // descriptor names (a DVB recording) takes PES marks, and its pauses of more than GAP_MIN stay as they were.
-    const SoundGap before = m_soundGap[pid];
+    // ** AND AFTER WHOLE PES LOST WHERE THE PICTURE LOST PACKETS. ** Where every packet of a stretch of the file is
+    // gone, a track can lose whole PES in a number of packets its continuity counter does not show: the sound after
+    // it came early by it, while the picture goes on at its own time after its loss. A mark after packets of the
+    // picture went missing by the picture's counter says so (PES_MARK_PICTURE_LOSS), and the reader goes on at the PES
+    // time there, where it stands higher above the count than at the recent measures but the last, and once the
+    // picture went on at its own time, by about as much (SimplePacketizerReader::applyPesMark). A pause of less than
+    // GAP_MIN closes up, and so does such a loss where the picture lost nothing.
+    SoundGap before = m_soundGap[pid];
     int64_t end = 0;
     int64_t pause = soundPause(pid, pts, end);
+    // ** AND FROM THE FIRST PES OF A FILE. ** The first PES of a track in one file took no mark, as its own clock only
+    // began there (soundPause), and the reader measured first at the PES after it: a loss in or right after the first
+    // PES was taken into that measure, and the sound came early by it to the end, where the same file in a join had
+    // it at its own time. The first PES takes a mark too now.
+    if (before.origin == -1)
+        before = m_soundGap[pid];
     if (!pauses)
         pause = 0;
     if (pause <= 0)
@@ -1321,8 +2196,8 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
         // a time other than the last mark's (not after the PES before: a damaged time far ahead, which takes no
         // mark, would hold off every mark after it); more than 1 s before it is a clock that went back, measured anew,
         // and less is the time after a damaged one, which the reader compares with it
-        if (!cutPart && m_curFileNum == 0 && !isJoinOfFiles() && !m_reframedPid[pid] && countsFrames(type) &&
-            before.origin != -1 && pts != now.markPts && !damagedPes && nearPicture(pid, pts))
+        if (!m_reframedPid[pid] && countsFrames(type) && before.origin != -1 && pts != now.markPts && !damagedPes &&
+            nearPicture(pid, pts))
         {
             const bool wentBack = now.markPts != INT64_MIN && pts < now.markPts - 90000;
             const auto lostOf = [this](const int p)
@@ -1336,46 +2211,95 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
                 return d != m_discontinuityOfPid.end() ? d->second : 0;
             };
             // a loss of the track: packets missing by the continuity counter since the last mark (which does not see
-            // 16 of them); bytes the reader left out, it counts itself
-            const int64_t lostPackets = lostOf(pid);
+            // 16 of them); bytes the reader left out, it counts itself. Of AAC in LATM the reader is given whole
+            // frames: the bytes the converter let go or stepped over count as such a loss.
+            const auto latm = m_latm.find(pid);
+            const int64_t lostPackets = lostOf(pid) + (latm != m_latm.end() ? latm->second.droppedBytes() : 0);
             // the picture lost packets too, by the first video's continuity counter or a hole in its decoding times.
-            // The video reader counts its pictures, so the picture after such a loss can come early by it as the sound
-            // did: the sound stays with it, as before, and the reader only measures anew.
-            const int64_t videoLoss = m_firstVideoPid != -1 ? lostOf(m_firstVideoPid) + m_videoHoles : 0;
+            // A video reader that counts its pictures, of a codec whose reader does not take up the loss itself
+            // (noteVideoLoss), comes early after such a loss as the sound did: the sound stays with it, as before, and
+            // the reader only measures anew. H.264, HEVC, MPEG-2, VC-1 and VVC go on at their own time after a loss
+            // their counter shows, and so does the sound.
+            const PictureRef picture = pictureOf(pid);
+            const auto firstVideo = m_pmt.pidList.find(picture.pid);
+            const bool videoOnTime = firstVideo != m_pmt.pidList.end() &&
+                                     takesLossMarks(firstVideo->second.m_streamType) && !m_reframedPid[picture.pid];
+            const int64_t videoLoss = picture.pid != -1 ? (videoOnTime ? 0 : lostOf(picture.pid)) + picture.holes : 0;
+            const int videoJumps = picture.jumps;
             // a discontinuity of the clock the stream declares, on the track's own PID, the PCR PID of the program map
             // (of a multiplex, the last read: one of its programs) or the first video's, or a jump of the picture's
             // own time: the reader measures anew there and moves nothing
             int64_t disc = discOf(pid) + (m_pmt.pcr_pid != pid ? discOf(m_pmt.pcr_pid) : 0);
-            if (m_firstVideoPid != -1 && m_firstVideoPid != pid && m_firstVideoPid != m_pmt.pcr_pid)
-                disc += discOf(m_firstVideoPid);
+            if (picture.pid != -1 && picture.pid != pid && picture.pid != m_pmt.pcr_pid)
+                disc += discOf(picture.pid);
             // the distance of the sound from the picture moved by more than 1 s since the last mark: the PES time is
             // not the time the sound goes on at (a damaged one), and no mark is handed on. Where it stays so for three
             // PES, the distance is a new one (an undeclared jump of the sound's own clock): the reader measures anew.
-            const int64_t fromPicture = m_firstVideoPid != -1 ? pts - m_gapVideoPrev : 0;
-            if (now.markFromPicture != INT64_MIN && std::llabs(fromPicture - now.markFromPicture) > 90000 &&
-                ++now.farFromPicture < 3)
+            // While the first video is inside a loss its reader takes up (its packets went missing since its last PES,
+            // whose time is the latest the picture has), that time says nothing of where the picture goes on: the
+            // distance is neither checked nor kept then.
+            const int64_t fromPicture = picture.pid != -1 ? pts - picture.prev : 0;
+            const auto pictureBefore = m_videoLoss.find(picture.pid);
+            const bool pictureInLoss =
+                videoOnTime && pictureBefore != m_videoLoss.end() && lostOf(picture.pid) > pictureBefore->second.lost;
+            // ** AND WHERE THE PICTURE'S PACKETS COME BACK AFTER THE SOUND'S. ** Where every packet of a stretch was
+            // lost and the sound's packets come back first, the sound's step after the loss stood against the old time
+            // of the picture: a mark there took the step into its measure, and three more were a new distance, and the
+            // sound stayed early by the loss while the picture went on at its own time. A PES whose sound stands more
+            // than half a second further ahead of the picture than at the last mark takes no mark either now, and
+            // counts for a new distance only where a PES of the picture came since the track's PES before.
+            const bool pictureSincePes = picture.pid == -1 || m_videoPesRead != now.videoPesAtPes;
+            now.videoPesAtPes = m_videoPesRead;
+            const int64_t distanceMoved = now.markFromPicture != INT64_MIN ? fromPicture - now.markFromPicture : 0;
+            if (!pictureInLoss && (std::llabs(distanceMoved) > 90000 || distanceMoved > 45000) &&
+                (!pictureSincePes || ++now.farFromPicture < 3))
                 return;
-            const bool newDistance = now.farFromPicture >= 3;
-            now.farFromPicture = 0;
-            now.markFromPicture = fromPicture;
-            const bool newClock = disc != now.markDisc || m_videoJumps != now.markVideoJumps ||
-                                  videoLoss != now.markVideoLoss || newDistance || wentBack;
+            const bool newDistance = !pictureInLoss && now.farFromPicture >= 3;
+            if (!pictureInLoss)
+            {
+                now.farFromPicture = 0;
+                now.markFromPicture = fromPicture;
+            }
+            // (the first mark of a later file of a join or clip of a playlist, or of a part a playlist cuts, measures
+            // the clock of its own file anew: the sound of the one before ends where it ends)
+            const bool fileStart = now.markPts == INT64_MIN && (m_curFileNum > 0 || cutPart);
+            const bool newClock = disc != now.markDisc || videoJumps != now.markVideoJumps ||
+                                  videoLoss != now.markVideoLoss || newDistance || wentBack || fileStart;
             const bool hole = lostPackets > now.markLost;
+            // packets of the picture missing by its own counter since the last mark of this track, where its reader
+            // goes on at its own time after the loss: the sound may have lost whole PES there in a number of packets
+            // its counter does not show, and the reader looks at how the PES time stands (PES_MARK_PICTURE_LOSS)
+            const int64_t pictureLost = videoOnTime ? lostOf(picture.pid) : 0;
+            const bool pictureSign = pictureLost > now.markPictureLost && picture.pid == now.markPicturePid;
             // a PES of the picture since the last mark (any without a picture): a loss of the picture shows in its
             // next PES, so the sound does not move before one came
-            const bool videoSeen = m_firstVideoPid == -1 || m_videoPesRead != now.markVideoPes;
+            const bool videoSeen = picture.pid == -1 || m_videoPesRead != now.markVideoPes;
             now.markVideoPes = m_videoPesRead;
-            m_soundJumps[pid].push_back(TimeJump{m_handedBytes[pid], (pts - before.origin) * 100000 / 9,
+            // the frames of a PES left out at a joint of a join (keepJoinSound): the first frame handed on, which the
+            // mark is placed at, comes that much after the PES time
+            const auto skipped = m_joinSkipTime.find(pid);
+            const int64_t markPts = pts + (skipped != m_joinSkipTime.end() ? skipped->second : 0);
+            // (on every mark, the picture's PID and its count of packets missing so far: with the sign, the losses of
+            // the picture since the mark before are those between the count there and this one; clamped as the
+            // picture's own marks clamp it, noteVideoLoss)
+            const int64_t sign =
+                (pictureSign ? PES_MARK_PICTURE_LOSS : 0) +
+                (picture.pid > 0 ? picture.pid * PES_MARK_PICTURE_PID +
+                                       (std::min)(pictureLost, (INT64_C(1) << 27) - 1) * PES_MARK_PICTURE_COUNT
+                                 : 0);
+            m_soundJumps[pid].push_back(TimeJump{m_handedBytes[pid], (markPts - before.origin) * 100000 / 9,
                                                  (newClock ? PES_MARK_NEW_CLOCK
                                                   : hole   ? PES_MARK_HOLE
                                                            : 0) |
-                                                     (videoSeen ? PES_MARK_VIDEO : 0),
+                                                     (videoSeen ? PES_MARK_VIDEO : 0) | sign,
                                                  PES_MARK});
             now.markPts = pts;
             now.markLost = lostPackets;
             now.markDisc = disc;
-            now.markVideoJumps = m_videoJumps;
+            now.markVideoJumps = videoJumps;
             now.markVideoLoss = videoLoss;
+            now.markPictureLost = pictureLost;
+            now.markPicturePid = picture.pid;
         }
         return;
     }
@@ -1399,25 +2323,138 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
                                                  (end - origin) * 100000 / 9, pause * 100000 / 9});
         else
             m_joinGaps[pid].emplace_back((end - origin) * 100000 / 9, pause * 100000 / 9);
-        LTRACE(LT_INFO, 2,
-               "Track " << pid << " has no data from " << floatToTime(static_cast<double>(end - origin) / 90000.0)
-                        << " for " << (pause + 45) / 90
-                        << " ms, while the picture goes on: its sound goes on after a gap, at its own time.");
+        if (!m_quietPauses)
+            LTRACE(LT_INFO, 2,
+                   "Track " << pid << " has no data from " << floatToTime(static_cast<double>(end - origin) / 90000.0)
+                            << " for " << (pause + 45) / 90
+                            << " ms, while the picture goes on: its sound goes on after a gap, at its own time.");
     }
 }
 
-// A sound PES time a reader may go on at: within 5 s of the decoding time of the first video's PES before, as a pause
-// comes back (soundPause), and on that video's program. Without video any time is.
+// A sound PES time a reader may go on at: within 5 s of the decoding time of the PES before of the video of its
+// program (pictureOf), as a pause comes back (soundPause). Without video any time is; the sound of a program without
+// video, beside one with, takes none.
+// ** OF ANY PROGRAM OF A MULTIPLEX. ** Only the program of the file's first video was looked at: the sound of another
+// program of a recording of several took no mark, and came early by what it lost while its picture now goes on at
+// its own time.
 bool TSDemuxer::nearPicture(const int pid, const int64_t pts) const
 {
     if (m_firstVideoPid == -1)
         return true;
+    const PictureRef picture = pictureOf(pid);
+    return picture.pid != -1 && picture.prev != -1 && std::llabs(pts - picture.prev) < 5 * 90000;
+}
+
+TSDemuxer::PictureRef TSDemuxer::pictureOf(const int pid) const
+{
+    PictureRef ref;
+    if (m_firstVideoPid == -1)
+        return ref;
     const auto sound = m_pmt.pidList.find(pid);
     const auto video = m_pmt.pidList.find(m_firstVideoPid);
-    if (sound != m_pmt.pidList.end() && video != m_pmt.pidList.end() &&
-        sound->second.m_programNumber != video->second.m_programNumber)
-        return false;
-    return m_gapVideoPrev != -1 && std::llabs(pts - m_gapVideoPrev) < 5 * 90000;
+    if (sound == m_pmt.pidList.end() || video == m_pmt.pidList.end() ||
+        sound->second.m_programNumber == video->second.m_programNumber)
+    {
+        ref.pid = m_firstVideoPid;
+        ref.prev = m_gapVideoPrev;
+        ref.holes = m_videoHoles - m_videoHolesCovered;
+        ref.jumps = m_videoJumps - m_videoJumpsCovered;
+        return ref;
+    }
+    const auto own = m_programVideoPid.find(sound->second.m_programNumber);
+    if (own == m_programVideoPid.end())
+        return ref;
+    const auto clock = m_programPicture.find(own->second);
+    if (clock == m_programPicture.end())
+        return ref;
+    ref.pid = own->second;
+    ref.prev = clock->second.prev;
+    ref.holes = clock->second.holes - clock->second.holesCovered;
+    ref.jumps = clock->second.jumps - clock->second.jumpsCovered;
+    return ref;
+}
+
+bool TSDemuxer::takesLossMarks(const StreamType type)
+{
+    return type == StreamType::VIDEO_H264 || type == StreamType::VIDEO_H265 || type == StreamType::VIDEO_MPEG2 ||
+           type == StreamType::VIDEO_MPEG1 || type == StreamType::VIDEO_VC1 || type == StreamType::VIDEO_H266;
+}
+
+// ** THE PICTURE AFTER LOST DATA GOES ON AT ITS OWN TIME. ** (MPEGStreamReader::addTimeJump) Where packets of a video
+// track went missing by its continuity counter since its PES before, the time of that PES and of this one are handed
+// on to the reader, placed by the data as a pause of the sound is, and the time of each later PES up to 10 s on, which
+// the key picture that starts the next group commences in. Not where the stream declares a discontinuity of its clock,
+// nor where the two times lie more than 10 s apart: the clock went on anew there. A PES time from a packet marked as
+// damaged (transport_error_indicator) is handed on as one not to be trusted.
+bool TSDemuxer::noteVideoLoss(const int pid, const int64_t pts, const int64_t dts, const bool damagedPes)
+{
+    VideoLoss& video = m_videoLoss[pid];
+    const auto damage = m_damage.find(pid);
+    const int64_t lost = damage != m_damage.end() ? damage->second.lost : 0;
+    const auto discOf = [this](const int p)
+    {
+        const auto d = m_discontinuityOfPid.find(p);
+        return d != m_discontinuityOfPid.end() ? d->second : 0;
+    };
+    const int64_t disc = discOf(pid) + (m_pmt.pcr_pid != pid ? discOf(m_pmt.pcr_pid) : 0);
+    const int64_t at = m_handedBytes[pid];
+    // the decoding time as the PES's presentation time less it, 0 to 10 s
+    // (and at the PES right before the loss and the one after it, which loss: the packets missing so far there, for
+    // the sound set against the picture, below 2^27: LOSS_MARK_JOINED, LOSS_MARK_UNEVEN and LOSS_MARK_CLEAN lie above)
+    const auto mark = [&](const PesAt& pes, const int64_t kind, const bool trusted, const int64_t count)
+    {
+        const int64_t lead = (std::min)((std::max)(pes.pts - pes.dts, int64_t{0}), int64_t{10 * 90000});
+        m_soundJumps[pid].push_back(TimeJump{
+            pes.byte, pes.pts * 100000 / 9,
+            kind + (trusted ? 0 : MPEGStreamReader::LOSS_MARK_UNTIMED) + lead * MPEGStreamReader::LOSS_MARK_DTS +
+                (std::min)(count, (INT64_C(1) << 27) - 1) * MPEGStreamReader::LOSS_MARK_LOST,
+            PES_MARK});
+    };
+    const PesAt now{at, pts, dts};
+    bool marked = false;
+    if (video.last.byte >= 0 && lost > video.lost && disc == video.disc &&
+        std::llabs(pts - video.last.pts) <= 10 * 90000)
+    {
+        // the PES before the loss, and the three before it: the reader measures how it stands against each
+        for (const PesAt& pes : video.earlier)
+            if (pes.byte >= 0 && std::llabs(pes.pts - video.last.pts) <= 10 * 90000)
+                mark(pes, MPEGStreamReader::LOSS_MARK_BEFORE, true, 0);
+        mark(video.last, MPEGStreamReader::LOSS_MARK_BEFORE, video.trusted, video.lost);
+        mark(now, MPEGStreamReader::LOSS_MARK_AFTER, !damagedPes, lost);
+        video.follow = pts + 10 * 90000;
+        marked = true;
+    }
+    else if (video.follow != -1 && disc == video.disc && pts <= video.follow && pts > video.follow - 11 * 90000)
+        mark(now, MPEGStreamReader::LOSS_MARK_TIME, !damagedPes, 0);
+    else
+        video.follow = -1;
+    // ** A HOLE IN THE SOURCE'S PICTURE TIMES. ** Where a recorder left out pictures and no packet is lost, the PES
+    // times step on by the pictures left out, and a reader that counts its pictures came early against the sound by
+    // them, to the end. The PES around such a hole are handed on as around a loss, marked as a clean hole, and the
+    // reader goes on at the PES time from the first picture after it (MPEGStreamReader::keepHole), or, for an uneven
+    // stretch, says how far it stands from it. Not where packets of the track were lost or a discontinuity is declared,
+    // nor in a PES of a damaged packet, nor across a jump of the clock.
+    if (lost != video.lost || disc != video.disc || marked || video.follow != -1 || damagedPes ||
+        (video.last.byte >= 0 && std::llabs(pts - video.last.pts) > 10 * 90000))
+        video.holes.reset();
+    else if (PictureHoles<PesAt>::Found found; video.holes.add(now, found))
+    {
+        const int64_t kind = found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
+        for (const PesAt& pes : found.before) mark(pes, MPEGStreamReader::LOSS_MARK_BEFORE + kind, true, 0);
+        for (size_t i = 0; i < found.after.size(); ++i)
+            mark(found.after[i], (i == 0 ? MPEGStreamReader::LOSS_MARK_AFTER : MPEGStreamReader::LOSS_MARK_TIME) + kind,
+                 true, 0);
+    }
+    video.earlier[0] = video.earlier[1];
+    video.earlier[1] = video.earlier[2];
+    video.earlier[2] = video.last.byte >= 0 && video.trusted && video.disc == disc ? video.last : PesAt{};
+    if (video.disc != disc)
+        video.earlier[0] = video.earlier[1] = PesAt{};
+    video.last = now;
+    video.trusted = !damagedPes;
+    video.lost = lost;
+    video.disc = disc;
+    return marked;
 }
 
 bool TSDemuxer::countsFrames(const StreamType type)
@@ -1435,6 +2472,7 @@ bool TSDemuxer::countsFrames(const StreamType type)
     case StreamType::AUDIO_MPEG1:
     case StreamType::AUDIO_MPEG2:
     case StreamType::AUDIO_AAC:
+    case StreamType::AUDIO_AAC_RAW:  // AAC in LATM, handed on as ADTS
         return true;
     default:
         return false;
@@ -1444,6 +2482,30 @@ bool TSDemuxer::countsFrames(const StreamType type)
 // The pause of the sound of a track that ends with its PES at pts, on the clock of the file: 0 for none. end: where
 // the sound before it ends. A pause is longer than GAP_MIN, with the first video going on without a jump of its own
 // time and near the time the sound comes back at.
+// ** WHERE SAMPLES OF LPCM ARE MISSING, THE BYTE IS TOLD. ** A PES of an LPCM track whose time is later than the
+// samples of the PES before it end lies behind a hole: whole PES are missing, and the counter of the packets need not
+// show it. Its time is closed as before; the byte where it begins is told (HOLE_MARK), so that coded sound packed in
+// the samples is not read across the hole: the frame open there was filled with the samples behind it. Only 16-bit
+// stereo, the form such sound has; payload: the PES's first bytes, its header of the samples' layout.
+void TSDemuxer::noteLpcmHole(const int pid, const int64_t pts, const uint8_t* payload, const uint8_t* end)
+{
+    if (end - payload < 4)
+        return;
+    const int rate = payload[2] & 0x0F;  // 1, 4, 5: 48, 96, 192 kHz
+    int64_t perSecond = 0;
+    if ((payload[2] >> 4) == 3 && (payload[3] >> 6) == 1)
+        perSecond = (rate == 1 ? 48000 : rate == 4 ? 96000 : rate == 5 ? 192000 : 0) * 4;
+    LpcmPes& last = m_lpcmPes[pid];
+    const int64_t handed = m_handedBytes[pid];
+    if (last.pts >= 0 && perSecond > 0 && last.perSecond == perSecond && pts > last.pts && handed - last.handed > 4)
+    {
+        const int64_t samplesEnd = last.pts + (handed - last.handed - 4) * 90000 / perSecond;
+        if (pts - samplesEnd > 90)  // more than 1 ms
+            m_soundJumps[pid].push_back(TimeJump{handed, 0, 0, HOLE_MARK});
+    }
+    last = LpcmPes{pts, handed, perSecond};
+}
+
 int64_t TSDemuxer::soundPause(const int pid, const int64_t pts, int64_t& end)
 {
     constexpr int64_t GAP_MIN = 10 * 90000;
@@ -1493,6 +2555,20 @@ std::vector<AbstractDemuxer::TimeJump> TSDemuxer::takeTimeJumps(const int pid)
     return result;
 }
 
+// ** THE MARKS OF A HOLE COME BEFORE ITS PICTURES DO. ** A hole in the source's picture times is settled some 16 PES
+// after its first picture (PictureHoles). At a high rate the reader had read that picture with the block before, and
+// up to 8 pictures after the hole kept the count, early against the sound by the whole hole, before the move came. The
+// video's data from the first PES a hole can still mark is held back until it is decided.
+int64_t TSDemuxer::heldTail(const int pid) const
+{
+    const auto video = m_videoLoss.find(pid);
+    const auto handed = m_handedBytes.find(pid);
+    if (video == m_videoLoss.end() || handed == m_handedBytes.end())
+        return 0;
+    const PesAt* open = video->second.holes.firstOpen();
+    return open != nullptr && open->byte >= 0 ? (std::max)(handed->second - open->byte, int64_t{0}) : 0;
+}
+
 std::vector<std::pair<int64_t, int64_t>> TSDemuxer::takeTimeGaps(const int pid)
 {
     // the core of a stream is a track of its own, on the same PID
@@ -1536,19 +2612,42 @@ bool TSDemuxer::isVideoPID(const StreamType streamType)
 // A file of 192-byte packets under another name than .m2ts. Each grid is looked for from any of the first bytes, as a
 // file cut at any byte starts inside a packet; it was looked for from the first byte only, and such a cut was read as
 // 188-byte packets.
-bool TSDemuxer::checkForRealM2ts(const uint8_t* buffer, const uint8_t* end) const
+// ** ONE DAMAGED BYTE DOES NOT DECIDE THE PACKET LENGTH OF A FILE. ** A grid was taken only where the sync byte sat on
+// it in every packet of the first block: one sync byte changed by bad reception, one byte lost, or a stretch of
+// rubbish longer than a packet in front, and a file of 192 or 204-byte packets was read on the grid of 188, no
+// picture and no sound of it. A name of .m2ts, .mts or .ssif was taken on
+// trust: such a file of 188-byte packets with a damaged start was read on the grid of 192, and a join blamed the file
+// for a track it has. Each grid now holds where the sync byte sits on it, from any byte, in at least half of the
+// packets of the block (a damaged part loses only its own packets), and the name decides only where no grid holds.
+// named192: the name is that of an M2TS file.
+bool TSDemuxer::checkForRealM2ts(const uint8_t* buffer, const uint8_t* end, const bool named192) const
 {
+    // the share of the packets of the block on the best grid of the length, by the place of its sync byte
     auto gridFound = [buffer, end](const int step)
     {
-        for (int first = 0; first < step && buffer + first < end; ++first)
-        {
-            const uint8_t* cur = buffer + first;
-            while (cur < end && *cur == 0x47) cur += step;
-            if (cur >= end)
-                return true;
-        }
-        return false;
+        if (end - buffer < 2 * step)
+            return false;
+        std::vector<int64_t> hits(static_cast<size_t>(step));
+        for (const uint8_t* cur = buffer; cur < end; ++cur)
+            if (*cur == 0x47)
+                ++hits[static_cast<size_t>((cur - buffer) % step)];
+        const int64_t best = *std::max_element(hits.begin(), hits.end());
+        return 2 * best >= (end - buffer) / step;
     };
+    if (named192)
+    {
+        // an M2TS name holding packets of another length: read as what it holds
+        if (gridFound(192))
+            return true;
+        if (gridFound(188))
+            return false;
+        if (gridFound(204))
+        {
+            m_tail = 16;
+            return false;
+        }
+        return true;
+    }
     // 188 bytes and 16 more: error correction, as a recording of a modulator's output has them, or the data of the
     // layers of an ISDB-T broadcast (a BTS recording). No packet of it was on the grid of 188, and it was refused with
     // "Invalid tsPacket->getHeaderSize", which said nothing of the reason.
@@ -1565,12 +2664,15 @@ bool TSDemuxer::checkForRealM2ts(const uint8_t* buffer, const uint8_t* end) cons
     // for a mux of one video and one audio track. It is given once for each file.
     static std::mutex lock;
     static std::set<std::string> warned;
+    // a later file of a join is named, not the first one (each file has its own packet length)
+    const std::string name =
+        m_curFileNum > 0 && m_curFileNum < m_joinFiles.size() ? unquoteStr(m_joinFiles[m_curFileNum]) : m_streamName;
     {
         const std::lock_guard<std::mutex> guard(lock);
-        if (traceWarnings::silent || !warned.insert(m_streamName).second)
+        if (traceWarnings::silent || !warned.insert(name).second)
             return true;
     }
-    LTRACE(LT_WARN, 2, "Warning! The file " << m_streamName << " has a M2TS format.");
+    LTRACE(LT_WARN, 2, "Warning! The file " << name << " has a M2TS format.");
     return true;
 }
 
@@ -1734,21 +2836,35 @@ void TSDemuxer::takeSharedMaps(std::vector<std::pair<int, std::vector<uint8_t>>>
 
 // The full time of a PES time: of the three it can be round the 33 bit wrap, the one nearest the last full time.
 // After the wrap the times went back to 0, so the subtitles after it were placed hours before the start and lost.
-int64_t TSDemuxer::fullPts(const int64_t raw)
+// ** EACH PROGRAM ON ITS OWN CLOCK. ** The programs of a multiplex can run on clocks hours apart. One offset served
+// them all, and each PES of a program whose clock lies more than half the 33 bits behind the last time read was taken
+// for one after a wrap: the offset grew by 26.5 hours many times in a recording of several programs, and the times of
+// every track stepped by that much, back and forth. A sound track then had "no data for 95443718 ms" where it had no
+// pause at all. Each program now has its own offset and last time.
+int64_t TSDemuxer::fullPts(const int64_t raw, const int pid)
 {
     constexpr int64_t WRAP = int64_t{1} << 33;
-    int64_t full = raw + m_ptsWrapOffset;
-    if (m_lastFullPts != -1)
+    const auto stream = m_pmt.pidList.find(pid);
+    const int key = stream != m_pmt.pidList.end() ? stream->second.m_programNumber : -1;
+    // a clock not read before starts as the one read last: the first PES of a PID that a later file of a join gives
+    // to a program of another number, or that no map lists, is taken as before
+    const auto [found, isNew] = m_clockWrap.try_emplace(key);
+    if (isNew && m_lastClock != INT_MIN)
+        found->second = m_clockWrap[m_lastClock];
+    m_lastClock = key;
+    ClockWrap& clock = found->second;
+    int64_t full = raw + clock.offset;
+    if (clock.last != -1)
     {
-        if (full < m_lastFullPts - WRAP / 2)
+        if (full < clock.last - WRAP / 2)
         {
-            m_ptsWrapOffset += WRAP;
+            clock.offset += WRAP;
             full += WRAP;
         }
-        else if (full > m_lastFullPts + WRAP / 2 && full >= WRAP)
+        else if (full > clock.last + WRAP / 2 && full >= WRAP)
             full -= WRAP;  // a packet from before the wrap, after one from after it
     }
-    m_lastFullPts = full;
+    clock.last = full;
     return full;
 }
 
@@ -1839,7 +2955,24 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
         m_lastReadRez = readRez;
         return BufferedFileReader::DATA_NOT_READY;
     }
-    if (readedBytes + m_tmpBufferLen == 0 || (readedBytes == 0 && m_lastReadRez == BufferedReader::DATA_EOF))
+    // ** THE END IS SAID WITH THE END ONLY. ** A read that handed on what the end of the file still held, or the rest
+    // of a packet cut off at the end, said the end with it: a track whose read that was took itself for ended, and
+    // what the end handed on after it was never read: the last DVB subtitle of a join or of a cut file, and the
+    // clear that closes it, were missing. The end is said with the last read only (DATA_EOF). A read that brings no
+    // bytes begins no file either: the end of a join whose last file is a single block was taken for the start of
+    // another file.
+    if (readedBytes == 0)
+        isFirstBlock = false;
+    // A join that begins with an empty file: its first file with data comes with the mark of a next file, and was
+    // taken for the second file of the join, after a first one of no length: the join lost the clock of its files.
+    if (isFirstBlock && m_curFileNum == 0 && m_joinFirstFile == 0 && nextJoinFile(0) > 0)
+    {
+        m_curFileNum = static_cast<uint32_t>(nextJoinFile(0));
+        m_joinFirstFile = m_curFileNum;  // the first file of the join, for every test of it
+        m_m2tsMode = isM2TSExt(m_joinFiles[m_curFileNum]);
+        isFirstBlock = false;
+    }
+    if (readedBytes + m_tmpBufferLen == 0)
     {
         // A track of LEAD_PES_MAX or fewer PES in the whole file, none of which begins with a frame, was still held
         // back when the file ended, and was lost: the search for a PES that begins with a frame ends here, and they
@@ -1861,7 +2994,7 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
                 giveBackLeadPes(pid, demuxedData, discardSize, part, vect, lastPid);
             }
             endSubtitleWait(demuxedData, discardSize, part, vect, lastPid);
-            m_lastReadRez = readRez;
+            m_lastReadRez = 0;
             return 0;
         }
         if (!m_subWait.empty())
@@ -1871,14 +3004,14 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
                                        ? &m_clipParts[m_curFileNum]
                                        : nullptr;
             endSubtitleWait(demuxedData, discardSize, part, vect, lastPid);
-            m_lastReadRez = readRez;
+            m_lastReadRez = 0;
             return 0;
         }
         for (auto& [pid, sub] : m_arib)
             if (!sub.pes.empty())
             {
                 finishAribPes(pid, sub, demuxedData, discardSize);
-                m_lastReadRez = readRez;
+                m_lastReadRez = 0;
                 return 0;
             }
         if (!m_textSt.empty())
@@ -1893,7 +3026,7 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             }
             if (handedOn)
             {
-                m_lastReadRez = readRez;
+                m_lastReadRez = 0;
                 return 0;
             }
             // A subtitle that cannot be read is left out, and not without a word
@@ -1912,7 +3045,7 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             for (auto& [pid, sub] : m_dvbSubtitles)
                 if (m_acceptedPidCache[pid])
                     convertDvbSubtitlePes(pid, sub, demuxedData, true, discardSize);
-            m_lastReadRez = readRez;
+            m_lastReadRez = 0;
             return 0;
         }
         // what a filter still holds (the last pictures of a made Dolby Vision layer), once
@@ -1926,7 +3059,7 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             }
             if (!m_pidFilters.empty())
             {
-                m_lastReadRez = readRez;
+                m_lastReadRez = 0;
                 return 0;
             }
         }
@@ -1936,8 +3069,10 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
     }
     if (readedBytes > 0)
         m_bufferedReader->notify(m_readerID, readedBytes);
-    m_lastReadRez = readRez;
+    // the end is said by the read after this one (above)
+    m_lastReadRez = readRez == BufferedReader::DATA_EOF ? 0 : readRez;
     data += TS_FRAME_SIZE;
+    const int64_t carriedIn = m_tmpBufferLen;  // the rest of a packet of the block before, in front of this one
     if (m_tmpBufferLen > 0)
     {
         memcpy(data - m_tmpBufferLen, m_tmpBuffer, static_cast<size_t>(m_tmpBufferLen));
@@ -1987,11 +3122,30 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
         handedOn -= discardSize;
         discardSize = 0;
     }
+    if (isFirstBlock && isJoinOfFiles())
+    {
+        // ** THE LAST CAPTION OF A FILE IS TIMED WITH ITS FILE. ** An ARIB caption PES is finished where the next PES
+        // of its track begins. The last one of a file of a join was finished in the next file, after the join had laid
+        // that file (endJoinFile) and moved the clock of its subtitles: it was timed on the clock of the next file, and
+        // where a piece was cut out between the two files it came that much early, 9 s on a recording joined across a
+        // cut of 9 s, out of order before the captions around it. It is finished at the end of its own file now,
+        // where it is whole: one that a recorder split cut goes on in the next file, as before.
+        discardSize = 0;
+        for (auto& [pid, sub] : m_arib)
+            if (sub.pes.size() >= 6 && sub.pes.size() >= 6 + (static_cast<size_t>(sub.pes[4]) << 8 | sub.pes[5]))
+                finishAribPes(pid, sub, demuxedData, discardSize);
+        handedOn -= discardSize;
+        discardSize = 0;
+    }
     if (isFirstBlock)
     {
         m_subWaitOn = false;  // each file waits on its own video
+        m_subWaitForAv1 = false;
         m_subWaitSoundPid = -1;
         m_subWaitDone = false;
+        m_subWaitOwn = false;
+        m_subWaitOwnDone = false;
+        m_subWaitOwnPrograms.clear();
         m_subWaitPackets = 0;
     }
     if (isFirstBlock)
@@ -2011,7 +3165,10 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
         }
         else
         {
-            m_soundGap.clear();  // each clip of a playlist has its own clock (noteSoundGap)
+            m_soundGap.clear();  // each clip of a playlist has its own clock (noteSoundGap, noteVideoLoss)
+            m_videoLoss.clear();
+            m_programPicture.clear();
+            m_programVideoPid.clear();
             m_gapVideoPrev = -1;
         }
         handedOn += clearSubtitlesAtPartEnd(demuxedData);
@@ -2024,16 +3181,19 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             // A part cut from a clip counts its pictures by the step of their decoding times: the first two of them
             // need not be one picture apart, where the pictures shown before its first key picture were left out
             const bool cutPart = m_curFileNum < m_clipParts.size() && m_clipParts[m_curFileNum].isCut();
-            if (m_firstVideoPTS != -1 && m_lastVideoPTS != -1)
-                m_prevFileLen += (m_lastVideoPTS - m_firstVideoPTS +
-                                  (cutPart && m_partVideoStep > 0 ? m_partVideoStep : m_videoDtsGap));
+            if (m_joinOwnSpan != -1 && isJoinOfFiles())  // a join of a multiplex (joinVideoPid)
+                m_prevFileLen += m_joinOwnSpan;
+            else if (m_firstVideoPTS != -1 && m_lastVideoPTS != -1)
+                m_prevFileLen +=
+                    joinedFileSpan(m_lastVideoPTS + (cutPart && m_partVideoStep > 0 ? m_partVideoStep : m_videoDtsGap),
+                                   m_firstVideoPTS, m_joinClockBaseProgram < 0);
             else  // no video file
                 m_prevFileLen += (m_lastPTS - m_firstPTS);
         }
         m_firstPTS = -1;
         m_lastPTS = -1;
-        m_ptsWrapOffset = 0;  // each file has its own clock
-        m_lastFullPts = -1;
+        m_clockWrap.clear();  // each file has its own clock
+        m_lastClock = INT_MIN;
         m_firstVideoPTS = -1;
         m_firstSeenVideoPTS = -1;
         m_firstVideoPtsOfProgram.clear();
@@ -2041,10 +3201,33 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
         m_videoFirstPtsOfPid.clear();
         m_videoPesOfPid.clear();
         m_lastVideoPTS = -1;
-        m_curFileNum++;
+        m_curFileNum = static_cast<uint32_t>(nextJoinFile(m_curFileNum + 1));
+        if (m_joinFirstNext)
+            m_joinFirstFile = m_curFileNum;  // see endJoinFile
+        m_joinFirstNext = false;
+        m_joinClockBase = m_joinClockNext;  // see endJoinFile
+        m_joinClockBaseProgram = m_joinClockProgram;
+        m_joinClockNext = -1;
         startPart();
         m_fileFirstDts.clear();
         for (auto& [pid, damage] : m_damage) damage.lastCounter = -1;  // each file counts on its own
+        // ** EACH FILE OF A JOIN HAS ITS OWN PACKET LENGTH. ** The length (188, 192 or 204 bytes) was taken from the
+        // first file only, and a later file was read on its grid: a .m2ts joined after a .ts lost most of its
+        // pictures and all its sound, the mux ended with "Mux successful complete", and a warning blamed the first
+        // file. It is found again for each file, by its name and its first block, as for the first file.
+        // A file of a recording split at any byte begins with the rest of the last packet of the file before, which
+        // comes in front of its first block (carriedIn): that packet is read across the joint as before, and the
+        // length is looked for after it.
+        if (m_curFileNum < m_joinFiles.size())
+        {
+            m_m2tsMode = isM2TSExt(m_joinFiles[m_curFileNum]);
+            m_tail = 0;
+            m_tailLeft = 0;
+            if (carriedIn == 0)
+                m_m2tsHdrDiscarded = false;
+            m_firstCall = true;
+            m_gridSkip = carriedIn;
+        }
     }
 
     discardSize = -handedOn;
@@ -2053,7 +3236,10 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
     {
         discardSize += readedBytes;
         if (readedBytes > 0 && m_endInsidePacket == 0)
+        {
             m_endInsidePacket = static_cast<int>(readedBytes);
+            m_endInsideFile = m_curFileNum;  // the file of a join that is cut
+        }
         return 0;
     }
 
@@ -2061,11 +3247,13 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
     m_blockStart = data;  // pesStart looks into the packets after the one being read
     m_blockEnd = data + readedBytes;
 
-    if (m_firstCall && !m_m2tsMode)
+    if (m_firstCall)
     {
-        m_m2tsMode = checkForRealM2ts(data, lastFrameAddr);
+        m_m2tsMode = checkForRealM2ts(data + (std::min)(m_gridSkip, static_cast<int64_t>(lastFrameAddr - data)),
+                                      lastFrameAddr, m_m2tsMode);
         m_firstCall = false;
     }
+    m_gridSkip = 0;
 
     if (m_pmt.pidList.empty() || mvcContinueExpected())
         readProgramTables(data, lastFrameAddr, false, isFirstBlock);
@@ -2099,6 +3287,8 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
         uint8_t* const found =
             findPacket(m_curPos, lastFrameAddr, m_m2tsMode ? 192 : TS_FRAME_SIZE + m_tail, firstPacket);
         discardSize += found - m_curPos;
+        if (found > m_curPos && m_noPacketFile == SIZE_MAX)
+            m_noPacketFile = m_curFileNum;
         m_noPacketBytes += found - m_curPos;
         m_curPos = found;
         if (m_curPos > lastFrameAddr)
@@ -2211,7 +3401,7 @@ bool TSDemuxer::videoStartSettled() const
 
 bool TSDemuxer::timedFromSound(const int pid) const
 {
-    if (m_curFileNum != 0 || m_firstVideoPTS != -1)
+    if (m_curFileNum != m_joinFirstFile || m_firstVideoPTS != -1)
         return false;
     const auto stream = m_pmt.pidList.find(pid);
     const int program = stream != m_pmt.pidList.end() ? stream->second.m_programNumber : -1;
@@ -2253,6 +3443,27 @@ bool TSDemuxer::soundStartSettled(const int pid) const
 
 int64_t TSDemuxer::subtitleBase(const int pid) const
 {
+    if (const int64_t clock = joinClockBaseFor(pid); clock != -1)
+        return clock;
+    // ** A LATER FILE OF A JOIN WHERE ITS PICTURE IS LAID. ** The join lays the picture of a file that does not go on
+    // from the clock of the file before end to end with it, by their decoding times (endJoinFile, m_joinBase). Its
+    // subtitles were timed from its own first picture, put after the file before counted to its last picture: they
+    // came later than their picture by the pictures shown after the last one decoded there, less the pictures shown
+    // before its own first decoding time, 80 ms after a recording that lost data at the split, and the subtitles of
+    // each file after it with them. They are timed as its picture is laid, from the first decoding time of the video
+    // the join is laid by, where that is the video of their program.
+    if (const int64_t laid = joinLaidFirstDts(pid); laid != -1)
+        return laid - m_joinBase + m_prevFileLen;
+    // ** THE SUBTITLES OF A PROGRAM FROM ITS OWN PICTURE. ** In a multiplex whose programs run on clocks hours apart,
+    // the subtitles of a program were timed from the lowest picture time of the whole file, that of another program,
+    // and came hours after the end of their film. Where the file has video of more than one program, the PES of a
+    // program taken, its subtitles among them, are timed from the first picture of their own program once it is known.
+    if (m_firstVideoPtsOfProgram.size() > 1)
+        if (const auto stream = m_pmt.pidList.find(pid);
+            stream != m_pmt.pidList.end() && stream->second.m_programNumber >= 0)
+            if (const auto own = m_firstVideoPtsOfProgram.find(stream->second.m_programNumber);
+                own != m_firstVideoPtsOfProgram.end())
+                return own->second;
     if (m_firstVideoPTS != -1)
         return m_firstVideoPTS;
     const auto own = m_firstPtsTime.find(pid);
@@ -2272,6 +3483,24 @@ int64_t TSDemuxer::subtitleBase(const int pid) const
         }
     }
     return m_firstPTS;
+}
+
+int64_t TSDemuxer::joinLaidFirstDts(const int pid) const
+{
+    if (!isJoinOfFiles() || m_curFileNum <= m_joinFirstFile || !m_joinBaseKnown)
+        return -1;
+    if (m_joinLaidPid >= 0)
+    {
+        const auto laid = m_joinVideoOfPid.find(m_joinLaidPid);
+        const auto video = m_pmt.pidList.find(m_joinLaidPid);
+        const auto sub = m_pmt.pidList.find(pid);
+        if (laid == m_joinVideoOfPid.end() || video == m_pmt.pidList.end() || sub == m_pmt.pidList.end() ||
+            video->second.m_programNumber != sub->second.m_programNumber)
+            return -1;
+        return laid->second.fileDts.first;
+    }
+    // laid by the first video of the file: only where the file has video of one program
+    return m_firstVideoPtsOfProgram.size() <= 1 ? m_joinFileDts.first : -1;
 }
 
 // The subtitle packets that waited for the start of the video (m_subWait), handed on in the order they came
@@ -2306,10 +3535,37 @@ void TSDemuxer::demuxPacket(uint8_t* pkt, const int pid, DemuxedData& demuxedDat
         m_subWaitOn = true;
         m_subWaitSoundPid = pid;
     }
+    // ** AND FOR THE START OF AN AV1 PICTURE (#57). ** A program timed against its AV1 picture (fileStartReference) has
+    // its start only when the picture's first PES held at the start are decided (skipsLeadingPes): the subtitles read
+    // before were timed from the sound, and then placed against the picture, late by the time of the PES left out, so
+    // that a cue could be cleared after the next one came. They wait until every AV1 track is decided.
+    if (!m_subWaitOn && !m_subWaitDone && !m_noSubtitleWait && !m_subHandingOn && m_firstVideoPTS == -1 &&
+        m_acceptedPidCache[pid] && isSubtitlePid(pid) && av1StartPending())
+    {
+        m_subWaitOn = true;
+        m_subWaitForAv1 = true;
+    }
     // A sound track of fewer PES than its start is taken from (a lone leftover PES, a short Opus track) never
     // settles: the subtitles waited to the end of the file, and came behind every other packet of it. They wait the
     // packets of a few seconds of a usual broadcast at most.
-    if (m_subWaitOn && m_subWaitSoundPid != -1 && ++m_subWaitPackets > SUB_WAIT_SOUND_PACKETS)
+    // (not while an AV1 picture is held at its start: that is bounded by the PES it may hold)
+    // ** AND FOR THE FIRST PICTURE OF THEIR OWN PROGRAM. ** In a multiplex whose programs run on clocks hours apart,
+    // the subtitles of a program are timed from the first picture of their own program (subtitleBase). A subtitle
+    // that came before that picture, with the picture of another program read, was timed from that one: hours away,
+    // and the subtitles after it with it. They wait for their own picture now (ownPictureAwaited), also after the wait
+    // at the start of the file has ended.
+    if (!m_subWaitOn && !m_subWaitOwnDone && !m_noSubtitleWait && !m_subHandingOn && m_acceptedPidCache[pid] &&
+        isSubtitlePid(pid) && ownPictureAwaited())
+    {
+        m_subWaitOn = true;
+        m_subWaitOwn = true;
+    }
+    // the programs whose subtitles wait for their own first picture, also in the wait at the start of the file
+    if (m_subWaitOn && ownPictureAwaited())
+        for (const int program : m_awaitedPrograms)
+            if (m_firstVideoPtsOfProgram.find(program) == m_firstVideoPtsOfProgram.end())
+                m_subWaitOwnPrograms.insert(program);
+    if (m_subWaitOn && m_subWaitSoundPid != -1 && ++m_subWaitPackets > SUB_WAIT_SOUND_PACKETS && !av1StartPending())
         endSubtitleWait(demuxedData, discardSize, part, vect, lastPid);
     if (m_subWaitOn && !m_subHandingOn && m_acceptedPidCache[pid] && isSubtitlePid(pid))
     {
@@ -2324,17 +3580,92 @@ void TSDemuxer::demuxPacket(uint8_t* pkt, const int pid, DemuxedData& demuxedDat
     // the start of the video is settled: the subtitles that waited for it go on, once the PES held at the start of the
     // file are all given back and the pictures shown before the first one have come (their lowest time is the start)
     if (m_subWaitOn && !m_givingBack && !m_subHandingOn &&
-        (videoStartSettled() || (m_subWaitSoundPid != -1 && soundStartSettled(m_subWaitSoundPid))))
+        (m_subWaitOwn || videoStartSettled() || (m_subWaitSoundPid != -1 && soundStartSettled(m_subWaitSoundPid)) ||
+         m_subWaitForAv1) &&
+        !av1StartPending() && !ownPictureAwaited())
         endSubtitleWait(demuxedData, discardSize, part, vect, lastPid);
+}
+
+// A subtitle track taken is of a program that the map gives video, the file has the video of another program read,
+// and the first picture of its own program has not come yet; or it has come for a program whose subtitles waited
+// for it, and the start of its video is not settled yet (its first 32 PES, none held, as the start of a video track
+// is taken). Each program on its own: the subtitles of several programs may be taken. Found again only where a
+// video PES was read since (m_awaitedKey).
+bool TSDemuxer::ownPictureAwaited() const
+{
+    if (m_firstVideoPTS == -1 || m_noSubtitleWait)
+        return false;
+    const auto key = std::make_tuple(m_videoPesRead, m_firstVideoPtsOfProgram.size(), m_subWaitOwnPrograms.size(),
+                                     m_leadHeld.size());
+    if (key == m_awaitedKey)
+        return !m_awaitedPrograms.empty();
+    m_awaitedKey = key;
+    m_awaitedPrograms.clear();
+    for (const auto& [pid, info] : m_pmt.pidList)
+    {
+        const int program = info.m_programNumber;
+        if (pid < 0 || pid >= 8192 || !m_acceptedPidCache[pid] || !isSubtitlePid(pid) || program < 0 ||
+            m_awaitedPrograms.count(program))
+            continue;
+        bool hasVideo = false;
+        int64_t pes = 0;
+        bool held = false;
+        for (const auto& [videoPid, video] : m_pmt.pidList)
+            if (video.m_programNumber == program && isVideoPID(video.m_streamType))
+            {
+                hasVideo = true;
+                if (const auto count = m_videoPesOfPid.find(videoPid); count != m_videoPesOfPid.end())
+                    pes += count->second;
+                held |= m_leadHeld.find(videoPid) != m_leadHeld.end();
+            }
+        if (!hasVideo)
+            continue;
+        if (m_firstVideoPtsOfProgram.find(program) == m_firstVideoPtsOfProgram.end())
+        {
+            if (!m_firstVideoPtsOfProgram.empty())
+                m_awaitedPrograms.insert(program);
+        }
+        else if (m_subWaitOwnPrograms.count(program) && (pes < 32 || held))
+            m_awaitedPrograms.insert(program);
+    }
+    return !m_awaitedPrograms.empty();
+}
+
+bool TSDemuxer::waitedForOwnPicture(const int pid) const
+{
+    const auto stream = m_pmt.pidList.find(pid);
+    return m_subHandingOn && stream != m_pmt.pidList.end() &&
+           m_subWaitOwnPrograms.count(stream->second.m_programNumber) != 0;
+}
+
+// An AV1 track that is muxed is still held at its start (skipsLeadingPes): one with the "AV01" descriptor or of stream
+// type 0x06 without any descriptor (which is not known as AV1 before its first PES) whose start is not decided yet
+bool TSDemuxer::av1StartPending() const
+{
+    if (!m_holdLeadVideo || !m_clipParts.empty())
+        return false;
+    for (const auto& [pid, info] : m_pmt.pidList)
+        if (info.m_streamType == StreamType::PRIVATE_DATA && (info.m_av1Registration || info.m_bare) && pid >= 0 &&
+            pid < 8192 && m_acceptedPidCache[pid] && m_leadPes[pid] != LEAD_PES_DONE)
+            return true;
+    return false;
 }
 
 void TSDemuxer::endSubtitleWait(DemuxedData& demuxedData, int64_t& discardSize, const ClipPart* part,
                                 MemoryBlock*& vect, int& lastPid)
 {
     m_subWaitOn = false;
+    m_subWaitForAv1 = false;
     m_subWaitSoundPid = -1;
     m_subWaitPackets = 0;
     m_subWaitDone = true;
+    if (m_subWaitOwn)
+        m_subWaitOwnDone = true;
+    m_subWaitOwn = false;
+    // the subtitles of a program whose first picture did not come while they waited are timed as before
+    for (const int program : m_subWaitOwnPrograms)
+        if (m_firstVideoPtsOfProgram.find(program) == m_firstVideoPtsOfProgram.end())
+            m_ownPictureMissing.insert(program);
     handOnWaitingSubtitles(demuxedData, discardSize, part, vect, lastPid);
 }
 
@@ -2349,6 +3680,20 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     // stream, found by fuzzing). Such a packet carries nothing; the start code is looked for only inside the packet.
     if (tsPacket->getHeaderSize() >= TS_FRAME_SIZE)
         return;
+    // a DVB subtitle track: where its counter skips, bytes of the PES are missing (DvbSubtitlePes::losses); not where
+    // the stream declares a discontinuity, nor at the first packet of a later file of a join. Here, in the order the
+    // packets are read into the PES, also for those that waited for the start of the video (demuxPacket).
+    if (tsPacket->dataExists && m_acceptedPidCache[pid] && isDvbSubtitlePid(pid))
+    {
+        DvbSubtitlePes& sub = m_dvbSubtitles[pid];
+        if (sub.counterFile == static_cast<int64_t>(m_curFileNum) &&
+            tsPacket->counter != ((sub.lastCounter + 1) & 15) &&
+            !(tsPacket->afExists && tsPacket->adaptiveField.length > 0 &&
+              tsPacket->adaptiveField.discontinuityIndicator))
+            sub.lossPending = true;
+        sub.counterFile = static_cast<int64_t>(m_curFileNum);
+        sub.lastCounter = static_cast<int>(tsPacket->counter);
+    }
     uint8_t* frameData = pkt + tsPacket->getHeaderSize();
     const bool pesStartCode = frameData + 4 <= pkt + TS_FRAME_SIZE && frameData[0] == 0 && frameData[1] == 0 &&
                               frameData[2] == 1 && tsPacket->payloadStart;
@@ -2359,7 +3704,11 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     // damaged one, and is left (a header that goes on into the next packet is no stream's)
     if (pesStartCode && (frameData + PESPacket::HEADER_SIZE > pkt + TS_FRAME_SIZE ||
                          frameData + PESPacket::HEADER_SIZE + frameData[8] > pkt + TS_FRAME_SIZE))
+    {
+        if (m_acceptedPidCache[pid] && isDvbSubtitlePid(pid))
+            m_dvbSubtitles[pid].lossPending = true;  // what it carried is missing from the PES
         return;
+    }
     if (isAribPid(pid))
     {
         if (!m_acceptedPidCache[pid])
@@ -2371,7 +3720,8 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
             finishAribPes(pid, sub, demuxedData, discardSize);
             auto* pes = reinterpret_cast<PESPacket*>(frameData);
             const bool whole = frameData + PESPacket::HEADER_SIZE + PESPacket::PTS_SIZE <= pkt + TS_FRAME_SIZE;
-            sub.pts = whole && (pes->flagsLo & 0x80) == 0x80 ? fullPts(pes->getPts()) : -1;
+            sub.pts = whole && (pes->flagsLo & 0x80) == 0x80 ? fullPts(pes->getPts(), pid) : -1;
+            sub.waited = waitedForOwnPicture(pid);
         }
         const int64_t payloadLen = TS_FRAME_SIZE - (frameData - pkt);
         if (payloadLen > 0 && (pesStartCode || !sub.pes.empty()))
@@ -2397,6 +3747,8 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
         m_leadHeld[pid].insert(m_leadHeld[pid].end(), pkt, pkt + TS_FRAME_SIZE);
         return;
     }
+    if (m_joinSoundPid[pid] && tsPacket->dataExists && isJoinOfFiles())
+        checkPesRest(pid, pesStartCode, tsPacket->counter);
     if (!pesStartCode && m_joinDrop[pid])
         return;
     // ** A SOUND TRACK BEGINS WITH ITS FIRST PES. ** A file cut from a clip or a recording begins inside a PES, and the
@@ -2416,10 +3768,27 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     if (!pesStartCode && m_clipStartOfPid.find(pid) == m_clipStartOfPid.end())
         if (const auto info = m_pmt.pidList.find(pid); info != m_pmt.pidList.end() && isSoundTrack(info->second))
             return;
+    // ** AND SO DOES AN AV1 TRACK HELD AT ITS START (#57). ** The rest of a PES cut in the middle is part of a temporal
+    // unit that cannot be decoded, which skipsLeadingPes leaves out with the PES after it. Handed on, it also told the
+    // reader that the stream has no temporal delimiters, where it had frames ahead of the first one: a stream of
+    // tsMuxeR, in start codes, was then cut into units by its frame headers, and a 00 00 01 inside a key frame ended
+    // its unit, so the first picture of the cut could not be decoded. A track of stream type 0x06 without any
+    // descriptor is not known as AV1 before its first PES (av1Lead), and its bytes have no time either: the reader of
+    // the low overhead format read the whole OBUs among them, which came before the first PES and took its time, and
+    // the key frame after them was shown that much late. Such a track, whatever it carries, leaves them out as well, as
+    // a sound track does (above), and the AC-3 of #48, written so, is a sound track.
+    if (!pesStartCode && m_clipStartOfPid.find(pid) == m_clipStartOfPid.end() && m_holdLeadVideo && m_clipParts.empty())
+        if (const auto info = m_pmt.pidList.find(pid);
+            info != m_pmt.pidList.end() && (av1Lead(pid) == 2 || info->second.m_bare))
+            return;
     if (pesStartCode)
     {
         const auto pesPacket = reinterpret_cast<PESPacket*>(frameData);
         auto streamInfo = m_pmt.pidList.find(pid);
+        // a video stream ID: a track without a descriptor is held as AV1 (av1Lead)
+        if (const uint8_t streamId = reinterpret_cast<const uint8_t*>(pesPacket)[3];
+            streamId >= 0xE0 && streamId <= 0xEF)
+            m_leadVideoId[pid] = true;
         // a held video PES of a part was kept when it came (keptInPart, before it was held): given back, it is not
         // asked again, as the part may have ended while it was held, which dropped all of them; its picture is
         // counted again (the hold took it out of the count)
@@ -2454,6 +3823,9 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                 if (lead == LeadPes::Hold)
                 {
                     m_leadDrop[pid] = true;
+                    // the time of the first PES held of an AV1 picture: the span left out (getTrackStartInFile)
+                    if (av1Lead(pid) != 0 && (pesPacket->flagsLo & 0x80) == 0x80)
+                        m_leadHeldFirstPts.try_emplace(pid, pesPacket->getPts());
                     if (part != nullptr && isVideoPID(streamInfo->second.m_streamType) && m_keptPictures[pid] > 0)
                         m_keptPictures[pid]--;
                     // a video held at the start of the file: its subtitles wait for its start (m_subWaitOn)
@@ -2488,6 +3860,8 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                             {
                                 m_joinGaps[pid].emplace_back(0, gap * 100000 / 9);
                                 m_partCut[pid].outPos += gap;  // where the part's sound ends, for the next part
+                                // and where its first frame is placed (keptInPart)
+                                m_partCut[pid].placedOff += gap;
                                 LTRACE(LT_INFO, 2,
                                        "The sound of track " << pid << " begins " << (gap + 45) / 90
                                                              << " ms into the part the playlist plays, after PES "
@@ -2507,15 +3881,32 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                 return;
             }
         }
-        m_clipStartOfPid.try_emplace(pid, m_prevFileLen);
+        // ** A TRACK THAT BEGINS IN A LATER FILE OF A SPLIT RECORDING, AT ITS OWN TIME. ** Such a track was put at the
+        // start of the file it begins in. Its first PES can lie before the first picture of that file, as the sound of
+        // a broadcast comes up to a second or two ahead of its pictures: a second language that begins in the third
+        // file of a recording split in three came late by that much, 0.9 s. Where the file goes on from the clock of
+        // the file before (endJoinFile), the track starts at its own time on that clock; the start of a file of a
+        // clock of its own is as before. Only a track of the program whose video the clock was taken from: one of
+        // another program, as a radio service of a multiplex, runs on a clock of its own, hours away, and keeps the
+        // start of the file, as before; so does a track whose time lies more than an hour after that clock, or more
+        // than 10 s before it.
+        int64_t clipStart = m_prevFileLen;
+        if (m_joinClockBase != -1 && (pesPacket->flagsLo & 0x80) == 0x80 && isJoinOfFiles() &&
+            m_clipStartOfPid.find(pid) == m_clipStartOfPid.end() && onJoinClock(pid, m_joinClockBaseProgram))
+        {
+            const int64_t onClock = clockDelta(pesPacket->getPts(), m_joinClockBase);
+            if (onClock >= -10 * 90000 && onClock <= 3600LL * 90000)
+                clipStart = (std::max)(int64_t{0}, m_prevFileLen + onClock);
+        }
+        m_clipStartOfPid.try_emplace(pid, clipStart);
 
         if ((pesPacket->flagsLo & 0x80) == 0x80)
         {
-            const int64_t curPts = fullPts(pesPacket->getPts());
+            const int64_t curPts = fullPts(pesPacket->getPts(), pid);
             int64_t curDts = curPts;
 
             if ((pesPacket->flagsLo & 0xc0) == 0xc0)
-                curDts = fullPts(pesPacket->getDts());
+                curDts = fullPts(pesPacket->getDts(), pid);
 
             if (m_lastPTS == -1 || curPts > m_lastPTS)
                 m_lastPTS = curPts;
@@ -2568,7 +3959,40 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                 if (m_firstVideoPid == -1)
                     m_firstVideoPid = pid;
                 m_videoPesRead++;
-                m_fileFirstDts.try_emplace(pid, curDts);
+                // (a later file of a join that begins with a second field: its decoding times are taken from its
+                // first whole picture on, see m_joinFieldFirst)
+                bool loneSecondField = false;
+                if ((isJoinOfFiles() || m_laterJoinProbe) && pid == m_firstVideoPid &&
+                    streamInfo->second.m_streamType == StreamType::VIDEO_H264)
+                {
+                    bool complete = true;
+                    std::vector<uint8_t> start =
+                        pesStart(pkt, pid, frameData + pesPacket->getHeaderLength(), 16384, &complete);
+                    bool intra = false;
+                    bool pocType2 = false;
+                    const int field = fieldOfPes(start.data(), start.data() + start.size(), intra, pocType2);
+                    // ** ONLY WHERE THE READER TAKES THE SAME FIRST FIELD. ** The reader takes the parity of the
+                    // first field once, from the I pictures at the start of the stream, and not with picture order
+                    // counts of type 2 (H264StreamReader::additionalStreamCheck). Where the stream could make the two
+                    // rules part (an I picture coded as a frame, an I picture of two I fields, I fields of both
+                    // parities, picture order counts of type 2), no field is passed over: the join lays the file from
+                    // its first decoding time, as before.
+                    if (field >= 0 && (pocType2 || (intra && field == 0) || (intra && m_joinOpenField) ||
+                                       (intra && m_joinFieldFirst != -1 && field - 1 != m_joinFieldFirst)))
+                        m_joinFieldRuleShared = false;
+                    if (field > 0 && intra && !m_joinOpenField && m_joinFieldFirst == -1)
+                        m_joinFieldFirst = field - 1;  // the first field of a frame, as its first I picture has it
+                    const bool second = field > 0 && m_joinFieldFirst != -1 && field - 1 != m_joinFieldFirst;
+                    const bool laterFile = m_laterJoinProbe || m_curFileNum > m_joinFirstFile;
+                    loneSecondField = m_joinFieldRuleShared && second && !m_joinOpenField && laterFile &&
+                                      m_fileFirstDts.find(pid) == m_fileFirstDts.end();
+                    m_joinOpenField = field > 0 && !second;
+                }
+                if (!loneSecondField)
+                    m_fileFirstDts.try_emplace(pid, curDts);
+                const int64_t holesBefore = m_videoHoles;
+                const int jumpsBefore = m_videoJumps;
+                const bool forward = m_gapVideoPrev == -1 || curDts > m_gapVideoPrev;
                 if (pid == m_firstVideoPid)
                 {
                     // a jump of the picture's own time, forwards or back, is a discontinuity, not a gap
@@ -2597,11 +4021,85 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                         m_videoSpanDts.first = curDts;
                     m_videoSpanDts.second = (std::max)(m_videoSpanDts.second, curDts);
                 }
+                // the first video of another program: its times, as above (pictureOf)
+                PictureClock* other = nullptr;
+                if (pid != m_firstVideoPid)
+                {
+                    const auto first = m_pmt.pidList.find(m_firstVideoPid);
+                    const int program = streamInfo->second.m_programNumber;
+                    if (first != m_pmt.pidList.end() && program != first->second.m_programNumber &&
+                        m_programVideoPid.try_emplace(program, pid).first->second == pid)
+                        other = &m_programPicture[pid];
+                }
+                const int64_t otherHoles = other != nullptr ? other->holes : 0;
+                const int otherJumps = other != nullptr ? other->jumps : 0;
+                const bool otherForward = other == nullptr || other->prev == -1 || curDts > other->prev;
+                if (other != nullptr)
+                {
+                    PictureClock& c = *other;
+                    if (c.prev != -1 && (curDts - c.prev > 2 * 90000 || curDts < c.prev - 2 * 90000))
+                        c.jumps++;
+                    else if (c.prev != -1 && curDts > c.prev && !c.reordered)
+                    {
+                        const int64_t step = curDts - c.prev;
+                        if (c.step > 0 && 2 * step > 7 * c.step)
+                            c.holes++;
+                        c.step = step;
+                    }
+                    else if (c.prev != -1 && curDts < c.prev && (pesPacket->flagsLo & 0xc0) != 0xc0 &&
+                             ++c.backSteps >= 3)
+                        c.reordered = true;
+                    c.prev = curDts;
+                }
+                // a hole in the video's times, or a jump forward, where its reader takes up the loss: the picture goes
+                // on at its own time after it, and the sound need not stay with it (noteSoundGap)
+                if (m_acceptedPidCache[pid] && !m_reframedPid[pid] && takesLossMarks(streamInfo->second.m_streamType) &&
+                    noteVideoLoss(pid, curPts, curDts, tsPacket->tei))
+                {
+                    if (pid == m_firstVideoPid)
+                    {
+                        m_videoHolesCovered += m_videoHoles - holesBefore;
+                        if (forward)
+                            m_videoJumpsCovered += m_videoJumps - jumpsBefore;
+                    }
+                    else if (other != nullptr)
+                    {
+                        other->holesCovered += other->holes - otherHoles;
+                        if (otherForward)
+                            other->jumpsCovered += other->jumps - otherJumps;
+                    }
+                }
+                // ** THE PICTURES OF A LATER FILE OF CODED FIELDS ARE SHOWN AS THEIR PES SAYS. ** (H264StreamReader)
+                // Each PES of H.264 in a join of files: how long after its decoding it is shown, 0 to 10 s
+                if (isJoinOfFiles() && m_acceptedPidCache[pid] && !m_reframedPid[pid] &&
+                    streamInfo->second.m_streamType == StreamType::VIDEO_H264 && (pesPacket->flagsLo & 0x80) == 0x80)
+                {
+                    const int64_t lead = (std::min)((std::max)(curPts - curDts, int64_t{0}), int64_t{10 * 90000});
+                    m_soundJumps[pid].push_back(TimeJump{
+                        m_handedBytes[pid], curPts * 100000 / 9,
+                        MPEGStreamReader::LOSS_MARK_JOINED + lead * MPEGStreamReader::LOSS_MARK_DTS, PES_MARK});
+                }
                 if (pid == m_firstVideoPid && isJoinOfFiles())
                 {
-                    if (m_joinFileDts.first == -1)
+                    if (m_joinFileDts.first == -1 && !loneSecondField)
                         m_joinFileDts.first = curDts;
                     m_joinFileDts.second = (std::max)(m_joinFileDts.second, curDts);
+                }
+                // and of each video track of a multiplex, on its own clock (joinVideoPid)
+                if (isJoinOfFiles() || m_noteVideoOfPid)
+                {
+                    JoinVideo& own = m_joinVideoOfPid[pid];
+                    if (own.fileDts.first == -1 && !loneSecondField)
+                        own.fileDts.first = curDts;
+                    own.fileDts.second = (std::max)(own.fileDts.second, curDts);
+                    if (own.firstDts == -1)
+                        own.firstDts = curDts;
+                    if (own.step == -1 && curDts > own.firstDts)
+                        own.step = curDts - own.firstDts;
+                    if (const int program = streamInfo->second.m_programNumber; program >= 0)
+                        if (const auto [last, isNew] = m_joinLastPtsOfProgram.try_emplace(program, curPts);
+                            !isNew && curPts > last->second)
+                            last->second = curPts;
                 }
                 if (curPts > m_lastVideoPTS)
                     m_lastVideoPTS = curPts;
@@ -2617,6 +4115,12 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                     m_partLastVideoDts = curDts;
                 }
             }
+            // ** AND SO DOES AV1. ** An AV1 track (stream type 0x06 with the AV1 registration) is no video PID of the
+            // program map, and after lost packets of it every frame came early by them, to the end: its reader takes
+            // the same marks.
+            else if (streamInfo != m_pmt.pidList.end() && streamInfo->second.m_streamType == StreamType::PRIVATE_DATA &&
+                     streamInfo->second.m_av1Registration && m_acceptedPidCache[pid] && !m_reframedPid[pid])
+                noteVideoLoss(pid, curPts, curDts, tsPacket->tei);
 
             // the start of the sound of an Opus track, from its second PES (OpusStart)
             if (streamInfo != m_pmt.pidList.end() && streamInfo->second.m_streamType == StreamType::PRIVATE_DATA &&
@@ -2656,6 +4160,8 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                      data + 4 <= pkt + TS_FRAME_SIZE && data[0] == 0 && data[1] == 0 && data[2] == 1 &&
                      (data[3] == 0x10 || data[3] == 0x12))
                 m_pesVideoId[pid] = true;
+            if (m_noteLastPts)
+                m_lastPesPts[pid] = curPts;
             if (m_firstPtsTime.find(pid) == m_firstPtsTime.end())
                 m_firstPtsTime[pid] = curPts;
             // ** A FIRST PES ON ANOTHER CLOCK IS NOT THE START. ** A recording can begin with a few PES left in the
@@ -2754,6 +4260,7 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
 
             if (m_acceptedPidCache[pid] && streamInfo != m_pmt.pidList.end() &&
                 isAudioStreamType(streamInfo->second.m_streamType) && isJoinOfFiles())
+            {
                 m_joinDrop[pid] =
                     !keepJoinSound(pid, streamInfo->second.m_streamType, curPts,
                                    frameData + pesPacket->getHeaderLength(), pkt + TS_FRAME_SIZE,
@@ -2761,9 +4268,17 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                                        ? (pesPacket->m_pesPacketLenHi << 8 | pesPacket->m_pesPacketLenLo) + 6 -
                                              pesPacket->getHeaderLength()
                                        : -1);
+                // the PES it keeps take PES marks (its pauses are found by keepJoinSound)
+                if (!m_joinDrop[pid])
+                    noteSoundGap(pid, curPts, part != nullptr, streamInfo->second.m_streamType, false, tsPacket->tei);
+            }
             else if (m_acceptedPidCache[pid] && streamInfo != m_pmt.pidList.end() &&
                      isAudioStreamType(streamInfo->second.m_streamType))
+            {
+                if (streamInfo->second.m_streamType == StreamType::AUDIO_LPCM && part == nullptr)
+                    noteLpcmHole(pid, curPts, frameData + pesPacket->getHeaderLength(), pkt + TS_FRAME_SIZE);
                 noteSoundGap(pid, curPts, part != nullptr, streamInfo->second.m_streamType, true, tsPacket->tei);
+            }
             // sound whose codec only a descriptor names (private data with an AC-3, E-AC-3, DTS or AAC descriptor or
             // registration, as a DVB recording has it): PES marks too; its pauses of more than GAP_MIN stay as they
             // were. Not a subtitle PID, whatever descriptors it also carries.
@@ -2778,17 +4293,33 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
         if (m_acceptedPidCache[pid] && isDvbSubtitlePid(pid))
         {
             DvbSubtitlePes& sub = m_dvbSubtitles[pid];
-            convertDvbSubtitlePes(pid, sub, demuxedData, false, discardSize);
-            if ((pesPacket->flagsLo & 0x80) == 0x80)
+            // on the PGS timeline: from the first video picture, joined files one after another (subtitleBase)
+            // 90 kHz ticks to internal ones: by the whole factor, as the product with INTERNAL_PTS_FREQ ran over 64
+            // bits from about 5.4 hours on (a long recording, or a damaged one whose times wrap)
+            const int64_t pts = (pesPacket->flagsLo & 0x80) == 0x80
+                                    ? (fullPts(pesPacket->getPts(), pid) - subtitleBase(pid) + m_prevFileLen) *
+                                          (INTERNAL_PTS_FREQ / 90000)
+                                    : -1;
+            // packets lost in front of this PES start are taken as lost at the end of the PES before
+            if (sub.lossPending)
             {
-                // on the PGS timeline: from the first video picture, joined files one after another (subtitleBase)
-                const int64_t ptsBase = subtitleBase(pid);
-                // 90 kHz ticks to internal ones: by the whole factor, as the product with INTERNAL_PTS_FREQ ran over
-                // 64 bits from about 5.4 hours on (a long recording, or a damaged one whose times wrap)
-                sub.pts = (fullPts(pesPacket->getPts()) - ptsBase + m_prevFileLen) * (INTERNAL_PTS_FREQ / 90000);
+                sub.losses.push_back(static_cast<int>(sub.pes.size()));
+                sub.lossPending = false;
+            }
+            // a PES with the time of the one held belongs to its display set (convertDvbSubtitlePes)
+            if (pts >= 0 && pts == sub.pts && !sub.pes.empty() && sub.samePts.size() < 16)
+            {
+                sub.samePts.push_back(std::move(sub.pes));
+                sub.pes.clear();
+                sub.samePtsLosses.push_back(std::move(sub.losses));
+                sub.losses.clear();
             }
             else
-                sub.pts = -1;
+            {
+                convertDvbSubtitlePes(pid, sub, demuxedData, false, discardSize);
+                sub.pts = pts;
+                sub.waited = waitedForOwnPicture(pid);
+            }
         }
         if (streamInfo != m_pmt.pidList.end() &&
             streamInfo->second.m_streamType != StreamType::SUB_PGS)  // demux PGS with PES headers
@@ -2803,18 +4334,36 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
         {
             // A part cut from a clip starts at its key picture, also for a subtitle read before that picture
             const int64_t ptsBase = part != nullptr && part->startCut ? part->firstShown() : subtitleBase(pid);
+            // ** NOTHING OF A CUT PART IS DECODED BEFORE IT. ** A display set shown at or just after the first
+            // picture of a part is kept whole (keptInPart); its segments after the composition have times before
+            // the part. At the start of the output they were negative (and a decoding time put to 0 above its
+            // own presentation time), and after a part that this one does not continue they went back behind the
+            // display set that closes that part. They are moved to the start of the part.
+            const int64_t partFloor =
+                part != nullptr && part->startCut && !part->continuesPrevious ? m_prevFileLen : -1;
             if ((pesPacket->flagsLo & 0xc0) == 0xc0)
             {
-                const int64_t pts = fullPts(pesPacket->getPts()) - ptsBase + m_prevFileLen;
-                int64_t dts = fullPts(pesPacket->getDts()) - ptsBase + m_prevFileLen;
+                int64_t pts = fullPts(pesPacket->getPts(), pid) - ptsBase + m_prevFileLen;
+                int64_t dts = fullPts(pesPacket->getDts(), pid) - ptsBase + m_prevFileLen;
                 if (part != nullptr && dts < 0)
                     dts = 0;  // decoded before the cut, at the start of the output
+                if (partFloor >= 0)
+                {
+                    pts = (std::max)(pts, partFloor);
+                    dts = (std::max)(dts, partFloor);
+                }
                 pesPacket->setPtsAndDts(pts, dts);
             }
             else if ((pesPacket->flagsLo & 0x80) == 0x80)
             {
-                const int64_t pts = fullPts(pesPacket->getPts()) - ptsBase + m_prevFileLen;
+                int64_t pts = fullPts(pesPacket->getPts(), pid) - ptsBase + m_prevFileLen;
+                if (partFloor >= 0)
+                    pts = (std::max)(pts, partFloor);
                 pesPacket->setPts(pts);
+                // a PGS segment that waited for the picture of its program and lies before it (not counted: the
+                // segments of one subtitle come in several PES)
+                if (pts < 0 && streamInfo->second.m_streamType == StreamType::SUB_PGS && waitedForOwnPicture(pid))
+                    m_pgsBeforeOwnPicture.insert(pid);
             }
         }
     }
@@ -2836,6 +4385,11 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
     if (payloadLen > 0 && isDvbSubtitlePid(pid))
     {
         DvbSubtitlePes& sub = m_dvbSubtitles[pid];
+        if (sub.lossPending)
+        {
+            sub.losses.push_back(static_cast<int>(sub.pes.size()));
+            sub.lossPending = false;
+        }
         sub.pes.insert(sub.pes.end(), frameData, frameData + payloadLen);
         return;
     }
@@ -2880,10 +4434,27 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
         }
         else if (vect != nullptr && payloadLen > skip && m_latmPid[pid] == 2)
         {
-            // AAC in LATM: the AAC reader is given ADTS frames (latm.h)
+            // AAC in LATM: the AAC reader is given ADTS frames (latm.h). A PES after packets of the track went
+            // missing, which begins with a frame, starts the frames anew (LatmToAdts::restart).
             LatmToAdts& latm = m_latm[pid];
+            if (pesStartCode)
+            {
+                const auto damage = m_damage.find(pid);
+                const int64_t lost = damage != m_damage.end() ? damage->second.lost : 0;
+                int64_t& lostBefore = m_latmLostAt[pid];
+                if (lost > lostBefore && payloadLen - skip >= 2 && frameData[skip] == 0x56 &&
+                    (frameData[skip + 1] & 0xE0) == 0xE0)
+                    latm.restart();
+                lostBefore = lost;
+            }
             std::vector<uint8_t> adts;
             latm.convert(frameData + skip, static_cast<size_t>(payloadLen - skip), adts);
+            // the mark of this PES goes to the first frame that begins in it, after the one completed from the PES
+            // before
+            if (pesStartCode)
+                if (const auto jumps = m_soundJumps.find(pid); jumps != m_soundJumps.end() && !jumps->second.empty() &&
+                                                               jumps->second.back().atByte == m_handedBytes[pid])
+                    jumps->second.back().atByte += static_cast<int64_t>(latm.carriedOut());
             if (!adts.empty())
             {
                 vect->grow(adts.size());
@@ -2919,9 +4490,15 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
             uint8_t* dst = vect->data() + vect->size() - (payloadLen - skip);
             memcpy(dst, frameData + skip, static_cast<size_t>(payloadLen - skip));
             m_handedBytes[pid] += payloadLen - skip;
+            if (m_joinSoundPid[pid])
+                if (JoinSound& sound = m_joinSound[pid]; sound.adts && sound.adtsPes.size() < 65536)
+                    sound.adtsPes.insert(sound.adtsPes.end(), frameData + skip, frameData + payloadLen);
         }
         if (m_joinSoundPid[pid])
+        {
             m_joinSound[pid].pesBytes += payloadLen;
+            m_joinSound[pid].pesRead += payloadLen;
+        }
         discardSize -= payloadLen - skip;
         return;
     }
@@ -3133,7 +4710,7 @@ int TSDemuxer::opusEndTrimOfFile(const int pid) const
 // before the PES that ended the search. A PES that begins with a frame within the limit still drops them, which is
 // the case skipsLeadingPes is for. (The sound of a file without video is timed against the earliest sound of its
 // program, fileStartReference, which the order of the give-backs does not change.)
-// A held PES of H.264 or MPEG-2 that went on past the end of its block (skipsLeadingPes), now whole in its held
+// A held PES of H.264, MPEG-2 or AV1 that went on past the end of its block (skipsLeadingPes), now whole in its held
 // packets: where it holds the parameter sets before its first picture, the track starts with it, and the PES held
 // before it are left out.
 void TSDemuxer::resolveLeadPes(const int pid, const StreamType type, DemuxedData& demuxedData, int64_t& discardSize,
@@ -3146,7 +4723,7 @@ void TSDemuxer::resolveLeadPes(const int pid, const StreamType type, DemuxedData
     const size_t from = m_leadUndecidedAt[pid];
     const std::vector<uint8_t> bytes = heldPes(held->second, from, pid);
     const size_t look = (std::min)(bytes.size(), size_t{16384});
-    if (parameterSetsFirst(type, bytes.data(), bytes.data() + look) != 1)
+    if (parameterSetsFirst(type, av1Lead(pid), bytes.data(), bytes.data() + look) != 1)
     {
         // the last PES the search looks at: no parameter sets within the limit, the stream is read whole, as where
         // that PES had not run past its block
@@ -3229,7 +4806,9 @@ void TSDemuxer::startPart()
             cut.outEnd = cut.outPos + cut.step;
         cut.keep = cut.ended = cut.keptAny = false;
         cut.lastSeenPts = cut.firstKeptPts = cut.lastKeptPts = -1;
-        cut.pgsShowing = cut.pgsClearing = cut.pgsCleared = false;
+        cut.placedOff = 0;
+        cut.pgsShowing = cut.pgsClearing = cut.pgsCleared = cut.pgsInSet = cut.pgsSetKept = cut.pgsClearingStart =
+            false;
     }
     memset(m_partKeep, 0, sizeof(m_partKeep));
     m_partLastVideoDts = -1;
@@ -3247,11 +4826,11 @@ void TSDemuxer::startPart()
 // The sound is cut to the same times. Its readers count frames as well, so a part's sound starts where the sound of
 // the part before ends in the output: the first frame kept is the one that belongs nearest to that point, at most
 // half a frame away, and the sound cannot drift from the pictures over many parts. A part that ends at a key picture
-// ends its sound there, within half a frame.
+// ends its sound there in the output, within half a frame.
 //
-// Subtitles are kept from the first key picture to the last one, at their times moved with the part. A subtitle still
-// on the screen where the part ends is taken off there: the display set after the end that clears the screen is kept,
-// moved to the end of the part.
+// A display set of subtitles is kept whole, by the time of its composition, from the first key picture to the last
+// one, at its times moved with the part. A subtitle still on the screen where the part ends is taken off there: the
+// display set after the end that clears the screen is kept, moved to the end of the part.
 bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType type, PESPacket* pes,
                            const int64_t payloadLen)
 {
@@ -3284,10 +4863,36 @@ bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType
         const uint8_t* segment = reinterpret_cast<const uint8_t*>(pes) + pes->getHeaderLength();
         const int64_t segmentLen = payloadLen - pes->getHeaderLength();
         const bool composition = segmentLen >= 14 && segment[0] == 0x16;  // presentation composition segment
-        keep = (!part.startCut || pts >= part.firstShown()) && (part.endPts < 0 || pts < part.shownEnd);
-        if (!keep && part.endPts >= 0 && !part.continuedByNext && pts >= part.shownEnd && !cut.pgsCleared &&
-            (cut.pgsClearing || (cut.pgsShowing && composition && segment[13] == 0)))
+        // ** A DISPLAY SET IS KEPT WHOLE, BY THE TIME OF ITS COMPOSITION. ** Each segment was kept by its own time.
+        // The composition segment, which comes first, has the time the set is shown; the segments after it are
+        // decoded before that. A set shown exactly where a part ends and the next one starts was torn in two: its
+        // composition went to the next part, the rest stayed in the part before, and the composition was written
+        // behind the rest of its set, so a decoder did not show that subtitle. A segment before the first
+        // composition of the part is still kept by its own time.
+        const bool inTime = (!part.startCut || pts >= part.firstShown()) && (part.endPts < 0 || pts < part.shownEnd);
+        if (composition)
         {
+            cut.pgsInSet = true;
+            cut.pgsSetKept = inTime;
+        }
+        keep = cut.pgsInSet ? cut.pgsSetKept : inTime;
+        // A composition after the one of the clearing set: that set lost its end segment, and is not shown. Every
+        // set after it was kept and moved to the end of the part, a subtitle shown after the part among them. The
+        // clearing ends there, and the screen is cleared at the end of the part (clearSubtitlesAtPartEnd). Also where
+        // it comes right after the composition of the clearing set, at another time: a display set carried in one
+        // PES, whose end segment does not begin a PES, or one that lost all its segments after the composition.
+        if (composition && cut.pgsClearing && (!cut.pgsClearingStart || pts != cut.pgsClearingPts))
+        {
+            cut.pgsClearing = false;
+            cut.pgsShowing = true;
+        }
+        cut.pgsClearingStart = false;
+        if (!keep && part.endPts >= 0 && !part.continuedByNext && !cut.pgsCleared &&
+            (cut.pgsClearing || (cut.pgsShowing && composition && pts >= part.shownEnd && segment[13] == 0)))
+        {
+            cut.pgsClearingStart = composition;
+            if (composition)
+                cut.pgsClearingPts = pts;
             keep = cut.pgsClearing = true;
             if (segmentLen >= 1 && segment[0] == 0x80)  // the end of the display set
             {
@@ -3307,6 +4912,8 @@ bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType
         // a window definition, kept for a display set written at the end of the part (clearSubtitlesAtPartEnd)
         if (keep && segmentLen >= 3 && segment[0] == 0x17 && 3 + (segment[1] << 8 | segment[2]) <= segmentLen)
             cut.pgsWindow.assign(segment, segment + 3 + (segment[1] << 8 | segment[2]));
+        if (segmentLen >= 1 && segment[0] == 0x80)  // the end of the display set
+            cut.pgsInSet = false;
     }
     else
     {
@@ -3332,10 +4939,19 @@ bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType
             // where this frame belongs in the output, against where the sound before it ends
             const int64_t at = m_prevFileLen + pts - part.firstShown();
             keep = at >= (cut.outEnd >= 0 ? cut.outEnd : m_prevFileLen) - half;
+            // the place a reader that counts frames gives it: sound (a track timed by its own PES is not moved)
+            if (const auto info = m_pmt.pidList.find(pid);
+                keep && info != m_pmt.pidList.end() && isSoundTrack(info->second))
+                cut.placedOff = (cut.outEnd >= 0 ? cut.outEnd : m_prevFileLen) - at;
         }
         else
             keep = true;
-        if (keep && part.endPts >= 0 && pts >= part.shownEnd - half)
+        // ** THE SOUND OF A PART ENDS WHERE ITS PICTURES END IN THE OUTPUT. ** It ended where its frames end in the
+        // clip, within half a frame. But its first frame is placed where the sound before it ends, up to half a
+        // frame from where it belongs, and the frames after it follow: the end in the output was off by both,
+        // and the next part, whose sound starts there, kept the error to its end: up to a frame against its
+        // pictures.
+        if (keep && part.endPts >= 0 && pts + cut.placedOff >= part.shownEnd - half)
             keep = false;
         if (keep)
         {
@@ -3443,12 +5059,26 @@ void TSDemuxer::finishAribPes(const int pid, AribPes& sub, DemuxedData& demuxedD
     // data_identifier 0x80 opens a caption
     if (start >= end || pes[start] != 0x80)
         return;
-    int64_t reference = videoReference(pid, false);
+    int64_t reference = joinClockBaseFor(pid);  // a later file of a join on one clock
+    // a later file of a join on a clock of its own: as its picture is laid (subtitleBase, joinLaidFirstDts). The
+    // captions of such a file were timed from its own first picture, as the PGS and DVB subtitles were, 80 to 120 ms
+    // later than their picture.
+    if (reference == -1 && joinLaidFirstDts(pid) != -1)
+        reference = subtitleBase(pid);
+    if (reference == -1)
+        reference = videoReference(pid, false);
     if (reference == -1)
         reference = subtitleBase(pid);
     const int64_t at = sub.pts - reference + m_prevFileLen;
     if (at < 0)
+    {
+        // one caption that waited for its picture: a caption statement, not the caption management sent between
+        // (data group 0 of either group set)
+        const size_t group = start + 3 + (start + 2 < end ? (pes[start + 2] & 0x0F) : 0);
+        if (sub.waited && group < end && ((pes[group] >> 2) & 0x1F) != 0)
+            ++m_beforeOwnPicture[pid];
         return;  // before the first picture of its program
+    }
     std::vector<uint8_t> out;
     appendCopyRecord(out, at * (INTERNAL_PTS_FREQ / 90000), -1, pes.data() + start, end - start);
     StreamData& dst = demuxedData[pid];
@@ -3566,8 +5196,8 @@ void TSDemuxer::convertDvbSubtitlePes(const int pid, DvbSubtitlePes& sub, Demuxe
                 }
                 i += 2 + len;
             }
-        sub.converter = std::make_shared<ParsedBitmapSubTrackData>(
-            new DvbSubDecoder(havePages ? pages : nullptr, havePages ? 4 : 0, 0.0));
+        sub.decoder = new DvbSubDecoder(havePages ? pages : nullptr, havePages ? 4 : 0, 0.0);
+        sub.converter = std::make_shared<ParsedBitmapSubTrackData>(sub.decoder);
     }
     StreamData& out = demuxedData[pid];
     const auto append = [&out, &discardSize](const AVPacket& pkt)
@@ -3578,16 +5208,96 @@ void TSDemuxer::convertDvbSubtitlePes(const int pid, DvbSubtitlePes& sub, Demuxe
         out.grow(pkt.size);
         memcpy(out.data() + out.size() - pkt.size, pkt.data, pkt.size);
     };
-    if (!sub.pes.empty() && sub.pts >= 0)
+    // ** AN OBJECT THAT LOST PACKETS SHOWS THE LINES THAT CAME WHOLE. ** The decoder is told, for each display set,
+    // where in its data packets went missing by the continuity counter, so that an object that lost data there shows
+    // the lines of it that came whole (DvbSubDecoder::setLosses); a set without such a place is told so as well.
+    const auto decode = [&](std::vector<uint8_t>& pes, std::vector<int> losses)
     {
         AVPacket pkt;
         pkt.pts = sub.pts;
         pkt.duration = AV_NOPTS_VALUE_INTERNAL;
-        sub.converter->extractData(&pkt, sub.pes.data(), static_cast<int>(sub.pes.size()));
+        sub.decoder->setLosses(std::move(losses));
+        sub.converter->extractData(&pkt, pes.data(), static_cast<int>(pes.size()));
         append(pkt);
         delete[] pkt.data;
+    };
+    // ** A DISPLAY SET OVER SEVERAL PES IS ONE SET. ** All the segments of a display set come in one PES or in more
+    // that have the same PTS. Each PES was decoded on its own: a set whose objects came in the PES after its page
+    // composition lost its picture, and a clear page with the next page in a PES of their own at one time gave a
+    // clear and a picture at one time, the picture decoded before the clear. The PES of one
+    // time are now decoded together, as one set: the segments of each one after the other, between the data
+    // identifier of the first and the end marker of the last. PES of one time that repeat each other byte for byte, as
+    // many recordings send them, are decoded one by one, as before.
+    // a set before the first picture of its program, which its subtitles waited for (ownPictureAwaited): one subtitle
+    // where it shows an object, once for its time (a page that only clears shows none; a PES that repeats its time
+    // is the same subtitle)
+    const auto showsObject = [](const std::vector<uint8_t>& pes)
+    {
+        size_t at = pes.size() >= 2 && pes[0] == 0x20 && pes[1] == 0x00 ? 2 : 0;
+        while (at + 6 <= pes.size() && pes[at] == 0x0F)
+        {
+            if (pes[at + 1] == 0x13)
+                return true;
+            at += 6 + (static_cast<size_t>(pes[at + 4]) << 8 | pes[at + 5]);
+        }
+        return false;
+    };
+    if (sub.waited && sub.pts < -1 && sub.pts != sub.leftOutPts &&
+        (showsObject(sub.pes) || std::any_of(sub.samePts.begin(), sub.samePts.end(), showsObject)))
+    {
+        ++m_beforeOwnPicture[pid];
+        sub.leftOutPts = sub.pts;
     }
+    if (!sub.samePts.empty())
+    {
+        if (!sub.pes.empty())
+        {
+            sub.samePts.push_back(std::move(sub.pes));
+            sub.samePtsLosses.push_back(std::move(sub.losses));
+        }
+        sub.pes.clear();
+        const bool repeats = std::all_of(sub.samePts.begin(), sub.samePts.end(),
+                                         [&](const std::vector<uint8_t>& pes) { return pes == sub.samePts.front(); });
+        if (sub.pts >= 0 && repeats)
+            for (size_t i = 0; i < sub.samePts.size(); ++i) decode(sub.samePts[i], sub.samePtsLosses[i]);
+        else if (sub.pts >= 0)
+        {
+            // the segments of a PES: behind its data identifier and stream id, up to its end marker or damage
+            const auto segments = [](const std::vector<uint8_t>& pes, const bool first, const bool lastPes)
+            {
+                size_t from = pes.size() >= 2 && pes[0] == 0x20 && pes[1] == 0x00 ? 2 : 0;
+                size_t to = from;
+                while (to + 6 <= pes.size() && pes[to] == 0x0F &&
+                       to + 6 + (static_cast<size_t>(pes[to + 4]) << 8 | pes[to + 5]) <= pes.size())
+                    to += 6 + (static_cast<size_t>(pes[to + 4]) << 8 | pes[to + 5]);
+                if (first)
+                    from = 0;
+                if (lastPes)
+                    to = pes.size();
+                return std::make_pair(from, to);
+            };
+            std::vector<uint8_t> set;
+            std::vector<int> losses;  // the places of each PES in the set
+            for (size_t i = 0; i < sub.samePts.size(); ++i)
+            {
+                const auto [from, to] = segments(sub.samePts[i], i == 0, i + 1 == sub.samePts.size());
+                const bool lastPes = i + 1 == sub.samePts.size();
+                for (const int at : sub.samePtsLosses[i])
+                    if (at >= static_cast<int>(from) &&
+                        (at < static_cast<int>(to) || (lastPes && at == static_cast<int>(to))))
+                        losses.push_back(static_cast<int>(set.size()) + at - static_cast<int>(from));
+                set.insert(set.end(), sub.samePts[i].begin() + static_cast<std::ptrdiff_t>(from),
+                           sub.samePts[i].begin() + static_cast<std::ptrdiff_t>(to));
+            }
+            decode(set, std::move(losses));
+        }
+        sub.samePts.clear();
+        sub.samePtsLosses.clear();
+    }
+    else if (!sub.pes.empty() && sub.pts >= 0)
+        decode(sub.pes, std::move(sub.losses));
     sub.pes.clear();
+    sub.losses.clear();
     if (last)
     {
         AVPacket pkt;
@@ -3604,8 +5314,8 @@ void TSDemuxer::openFile(const std::string& streamName)
     m_streamName = streamName;
     m_streamNameLow = strToLowerCase(unquoteStr(streamName));
     readClose();
-    m_ptsWrapOffset = 0;
-    m_lastFullPts = -1;
+    m_clockWrap.clear();
+    m_lastClock = INT_MIN;
     m_lastPesPts.clear();
     m_dvbSubtitles.clear();
     m_dvbSubtitlesFinished = false;
@@ -3621,10 +5331,15 @@ void TSDemuxer::openFile(const std::string& streamName)
     m_videoPesOfPid.clear();
     memset(m_leadPes, 0, sizeof(m_leadPes));
     memset(m_leadDrop, 0, sizeof(m_leadDrop));
+    memset(m_leadVideoId, 0, sizeof(m_leadVideoId));
+    m_leadHeldFirstPts.clear();
     m_subWait.clear();
     m_subWaitOn = false;
+    m_subWaitForAv1 = false;
     m_subWaitSoundPid = -1;
     m_subWaitDone = false;
+    m_subWaitOwn = false;
+    m_subWaitOwnDone = false;
     m_subWaitPackets = 0;
     m_partCutBeforeHold.clear();
     m_leadHeld.clear();
@@ -3668,12 +5383,18 @@ void TSDemuxer::noteDamage(const TSPacket* tsPacket, const int pid)
     if (!tsPacket->dataExists)
         return;  // the counter goes on with a payload only
     PidDamage& damage = m_damage[pid];
-    // the time of the last PES of the track, from its first one: where the damage begins
-    const auto at = [&]
+    // the time of the last PES of the track, from its first one: where the damage begins. A subtitle track counts from
+    // the first picture of the video, as its reader gives the times of its pictures: its own first PES may come
+    // minutes into the film, and the two warnings of one lost packet gave two times.
+    const auto at = [&]() -> int64_t
     {
         const auto last = m_damagePts.find(pid);
+        if (last == m_damagePts.end())
+            return -1;
+        if (isSubtitlePid(pid))
+            return (std::max)(int64_t{0}, last->second - subtitleBase(pid) + m_prevFileLen);  // as its reader times it
         const auto first = m_firstPtsTime.find(pid);
-        return last != m_damagePts.end() && first != m_firstPtsTime.end() ? last->second - first->second : -1;
+        return first != m_firstPtsTime.end() ? last->second - first->second : -1;
     };
     damage.packets++;
     // A packet the receiver marks as damaged (transport_error_indicator) has header bits that cannot be trusted, its
@@ -3686,13 +5407,20 @@ void TSDemuxer::noteDamage(const TSPacket* tsPacket, const int pid)
     // A discontinuity the stream declares (discontinuity_indicator) starts the count again
     const bool declared =
         tsPacket->afExists && tsPacket->adaptiveField.length > 0 && tsPacket->adaptiveField.discontinuityIndicator;
-    // The same counter again is a packet sent twice with another payload (one with the same payload is passed over
-    // before this is called, simpleDemuxBlock): no packet is missing.
-    if (damage.lastCounter >= 0 && !declared && static_cast<int>(tsPacket->counter) != damage.lastCounter)
+    // ** THE SAME COUNTER WITH ANOTHER PAYLOAD IS A LOSS. ** A packet sent twice comes right after itself, each byte
+    // the same, and is passed over before this is called (simpleDemuxBlock). The same counter on a packet with another
+    // payload was taken for such a copy, and no packet counted as missing: where 15 packets of a track, or 31 or any
+    // 16 more, were lost, the counter comes back to the same value, and the sound after such a loss came early by it
+    // with no word. The counter goes on only by one from packet to packet, so 15 (and a multiple of 16 more) are
+    // missing there, or the copy is damaged.
+    if (damage.lastCounter >= 0 && !declared)
     {
         const int lost = (static_cast<int>(tsPacket->counter) - damage.lastCounter - 1) & 15;
         if (lost > 0 && damage.lost == 0)
+        {
             damage.lostAt = at();
+            damage.lostFile = m_curFileNum;
+        }
         damage.lost += lost;
     }
     damage.lastCounter = static_cast<int>(tsPacket->counter);
@@ -3707,15 +5435,42 @@ void TSDemuxer::reportDamage()
     { return at < 0 ? std::string() : ", the first at " + floatToTime(static_cast<double>(at) / 90000.0, '.'); };
     // A rest of a packet at the start of a file cut at any byte is passed over without a word; more than two packets
     // of no packet at all are a damaged part, which a TS cut off or overwritten with zeros lost without a word
+    // the file of a join the damage is in, not the first one (each file is read with its own packet length)
+    const auto fileOf = [this](const size_t n)
+    { return m_joinFiles.size() > 1 && n < m_joinFiles.size() ? unquoteStr(m_joinFiles[n]) : m_streamName; };
+    // ** SUBTITLES BEFORE THE PICTURE OF THEIR PROGRAM ARE LEFT OUT WITH A WORD. ** Of a program whose first picture
+    // comes after the picture of another program, the subtitles that lie before that first picture have no place on
+    // its timeline.
+    const auto programOf = [this](const int pid)
+    {
+        const auto stream = m_pmt.pidList.find(pid);
+        return stream != m_pmt.pidList.end() ? stream->second.m_programNumber : -1;
+    };
+    for (const auto& [pid, count] : m_beforeOwnPicture)
+        if (!m_ownPictureMissing.count(programOf(pid)))
+            LTRACE(LT_WARN, 2,
+                   "Warning: " << count << " subtitle(s) of track " << pid
+                               << " come before the first picture of its program and are left out.");
+    for (const int pid : m_pgsBeforeOwnPicture)
+        if (!m_ownPictureMissing.count(programOf(pid)))
+            LTRACE(LT_WARN, 2,
+                   "Warning: subtitles of track "
+                       << pid << " that come before the first picture of its program are left out.");
+    for (const auto& [pid, info] : m_pmt.pidList)
+        if (pid >= 0 && pid < 8192 && m_acceptedPidCache[pid] && isSubtitlePid(pid) &&
+            m_ownPictureMissing.count(info.m_programNumber))
+            LTRACE(LT_WARN, 2,
+                   "Warning: the picture of the program of subtitle track "
+                       << pid << " did not come; its subtitles are timed from the picture of another program.");
     if (m_noPacketBytes > 2 * 192)
         LTRACE(LT_WARN, 2,
-               "Warning: " << m_noPacketBytes << " bytes of \"" << m_streamName
+               "Warning: " << m_noPacketBytes << " bytes of \"" << fileOf(m_noPacketFile)
                            << "\" are not TS packets and were passed over, as in a damaged part of the file or one "
                               "overwritten with zeros. What the tracks held there is lost, and the frames around it "
                               "may be damaged.");
     if (m_endInsidePacket > 0)
         LTRACE(LT_WARN, 2,
-               "Warning: \"" << m_streamName << "\" ends " << m_endInsidePacket
+               "Warning: \"" << fileOf(m_endInsideFile) << "\" ends " << m_endInsidePacket
                              << " bytes into a TS packet: the file was cut off, so the last frames of its tracks may "
                                 "be damaged.");
     for (const auto& [pid, damage] : m_damage)
@@ -3749,9 +5504,31 @@ void TSDemuxer::reportDamage()
         const auto info = m_pmt.pidList.find(pid);
         if (damage.lost > 0 && info != m_pmt.pidList.end() && isVideoPID(info->second.m_streamType))
             LTRACE(LT_WARN, 2,
-                   "Warning: at least " << damage.lost << " packets of track " << pid << " of \"" << m_streamName
-                                        << "\" are missing: its continuity counter skips" << where(damage.lostAt)
-                                        << ". The pictures they belong to are damaged.");
+                   "Warning: at least " << damage.lost << " packets of track " << pid << " of \""
+                                        << fileOf(damage.lostFile) << "\" are missing: its continuity counter skips"
+                                        << where(damage.lostAt) << ". The pictures they belong to are damaged.");
+        // A subtitle track too: a lost packet that held a whole segment, as a composition of one packet, left its
+        // picture out without a word (a segment that lost only some of its bytes is said by the PGS reader)
+        else if (damage.lost > 0 && isSubtitlePid(pid))
+            LTRACE(LT_WARN, 2,
+                   "Warning: at least " << damage.lost << " packets of subtitle track " << pid << " of \""
+                                        << fileOf(damage.lostFile) << "\" are missing: its continuity counter skips"
+                                        << where(damage.lostAt)
+                                        << ". The subtitles they belong to may be damaged or missing.");
+        // ** AND A SOUND TRACK WHOSE TIME DOES NOT GO ON BY ITS PES. ** The sound of a codec whose reader times its
+        // frames by counting (noteSoundGap) goes on at its own time after a loss, and says so. Any other sound, as
+        // TrueHD, LPCM or Opus, or a track read through a filter, was left without a word: where whole frames of it
+        // were lost, it comes early by them, to its end.
+        else if (damage.lost > 0 && info != m_pmt.pidList.end() && isSoundTrack(info->second) &&
+                 (m_reframedPid[pid] ||
+                  !countsFrames(isAudioStreamType(info->second.m_streamType) || info->second.m_soundDescriptor == 0
+                                    ? info->second.m_streamType
+                                    : static_cast<StreamType>(info->second.m_soundDescriptor))))
+            LTRACE(LT_WARN, 2,
+                   "Warning: at least " << damage.lost << " packets of sound track " << pid << " of \""
+                                        << fileOf(damage.lostFile) << "\" are missing: its continuity counter skips"
+                                        << where(damage.lostAt)
+                                        << ". The sound after them may come early by as much as was lost.");
     }
 }
 
@@ -3772,27 +5549,69 @@ void TSDemuxer::setFileIterator(FileNameIterator* itr)
         THROW(ERR_SOURCE, "Can not set file iterator. Reader does not support bufferedReader interface.")
 }
 
-int64_t getLastPCR(const File& file, const int bufferSize, const int frameSize, const int64_t fileSize,
-                   const int pcrPid)
+// ** THE PACKETS OF A FILE ARE 188, 192 OR 204 BYTES. ** The length of the packets that begin at buf and where the sync
+// byte sits in one: 192 is an M2TS packet, its sync byte after a 4-byte header; 204 has 16 bytes after each packet.
+// Eight sync bytes in a row decide it, the preferred length tried first; 0 where none fits. The duration and the rate
+// from the PES times stepped by 188 or 192 only, so a file of 204-byte packets, which the demuxer reads, had neither: a
+// video that names no rate was muxed at 25 fps from it (#46).
+// ** A FILE CUT AT ANY BYTE HAS A LENGTH AND A RATE. ** The sync byte was looked for at the start of a packet only (or
+// 4 bytes in, for M2TS): a file that begins inside a packet, as the second part of a recording split by size does,
+// had no duration and no rate from its PES times, and a video that names no rate was muxed at 25 fps from it. The
+// grid is looked for from any of the first bytes, as the demuxer does (checkForRealM2ts), and syncAt is where its
+// first sync byte lies; the grids of the file from its start are syncAt + n * the length.
+static int tsPacketStride(const uint8_t* buf, const size_t len, const int preferred, size_t* syncAt)
 {
-    // pcr from end of file
+    for (const int s : {preferred, 192, 188, 204})
+    {
+        const auto step = static_cast<size_t>(s);
+        for (size_t first = 0; first < step && first + 8 * step <= len; ++first)
+        {
+            bool all = true;
+            for (int k = 0; k < 8 && all; ++k) all = buf[first + k * step] == 0x47;
+            if (all)
+            {
+                *syncAt = first;
+                return s;
+            }
+        }
+    }
+    return 0;
+}
+
+// syncAt: where the first sync byte of the file lies, from its start (tsPacketStride)
+int64_t getLastPCR(const File& file, const int bufferSize, const int frameSize, const int64_t fileSize,
+                   const int pcrPid, const size_t syncAt)
+{
+    // pcr from end of file; read from a place a whole number of packets from the start, so the grid is the same
     const auto tmpBuffer = new uint8_t[bufferSize];
     file.seek(FFMAX(fileSize - fileSize % frameSize - bufferSize, 0), File::SeekMethod::smBegin);
     const int len = file.read(tmpBuffer, bufferSize);
     if (len < 1)
+    {
+        delete[] tmpBuffer;
         return -2;  // read error
+    }
+    // the grid of the end itself where it has one: bytes lost on the way move it, and the end was read on the grid of
+    // the start, so that such a file had no length
+    size_t at = syncAt;
+    size_t own = 0;
+    if (tsPacketStride(tmpBuffer, static_cast<size_t>(len), frameSize, &own) == frameSize)
+        at = own;
     uint8_t* curPtr = tmpBuffer;
     const uint8_t* bufferEnd = tmpBuffer + len;
     int64_t lastPcrVal = -1;
-    while (curPtr <= bufferEnd - frameSize)
+    // a packet whole in the buffer and with its sync byte: where the grid does not fit the file, as where no length
+    // was found, the bytes read as a clock reference were none, and gave the file a wrong length
+    for (; curPtr + at + TS_FRAME_SIZE <= bufferEnd; curPtr += frameSize)
     {
-        const auto tsPacket = reinterpret_cast<TSPacket*>(curPtr + frameSize - 188);
+        const auto tsPacket = reinterpret_cast<TSPacket*>(curPtr + at);
+        if (curPtr[at] != 0x47)
+            continue;
         if (tsPacket->afExists && tsPacket->adaptiveField.length && tsPacket->adaptiveField.pcrExist &&
             (pcrPid < 0 || tsPacket->getPID() == pcrPid))
         {
             lastPcrVal = tsPacket->adaptiveField.getPCR33();
         }
-        curPtr += frameSize;
     }
     delete[] tmpBuffer;
     return lastPcrVal;
@@ -3809,8 +5628,8 @@ int64_t getTSDuration(const char* fileName)
         File file(fileName, File::ofRead);
         if (!file.size(&fileSize))
             return -1;
-        int bufferSize = 1024 * 256;
-        bufferSize -= bufferSize % frameSize;
+        // the start: 4 MB, as a clock reference may come 0.1 s after another, and 256 KB of a UHD disc are 20 ms
+        int bufferSize = 4 * 1024 * 1024;
         const auto tmpBuffer = new uint8_t[bufferSize];
         // pcr from start of file
         const int len = file.read(tmpBuffer, bufferSize);
@@ -3819,29 +5638,41 @@ int64_t getTSDuration(const char* fileName)
             delete[] tmpBuffer;
             return 0;
         }
+        // the packet length the file has, where it is not the one its name gives (tsPacketStride); where none is found,
+        // as in a file of a few packets or with a damaged sync byte at its start, the one of its name, as before
+        size_t syncAt = frameSize == 192 ? 4 : 0;
+        if (const int found = tsPacketStride(tmpBuffer, static_cast<size_t>(len), frameSize, &syncAt); found != 0)
+            frameSize = found;
+        bufferSize -= bufferSize % frameSize;
         uint8_t* curPtr = tmpBuffer;
-        const uint8_t* bufferEnd = tmpBuffer + len;
+        const uint8_t* bufferEnd = tmpBuffer + (std::min)(len, bufferSize);
         int64_t firstPcrVal = 0;
         int pcrPid = -1;
-        while (curPtr <= bufferEnd - frameSize)
+        // a packet whole in the buffer and with its sync byte (getLastPCR)
+        for (; curPtr + syncAt + TS_FRAME_SIZE <= bufferEnd; curPtr += frameSize)
         {
-            const auto tsPacket = reinterpret_cast<TSPacket*>(curPtr + frameSize - 188);
+            const auto tsPacket = reinterpret_cast<TSPacket*>(curPtr + syncAt);
+            if (curPtr[syncAt] != 0x47)
+                continue;
             if (tsPacket->afExists && tsPacket->adaptiveField.length && tsPacket->adaptiveField.pcrExist)
             {
                 firstPcrVal = tsPacket->adaptiveField.getPCR33();
                 pcrPid = tsPacket->getPID();
                 break;
             }
-            curPtr += frameSize;
         }
         delete[] tmpBuffer;
+        // no clock reference in the first 256 KB: the first value stayed 0, and the length of the file was the time
+        // of its last reference, up to 26 hours. The file has no length to state.
+        if (pcrPid < 0)
+            return 0;
 
         int64_t lastPcrVal;
         bufferSize = 1024 * 256;
         bufferSize -= bufferSize % frameSize;
         do
         {
-            lastPcrVal = getLastPCR(file, bufferSize, frameSize, fileSize, pcrPid);
+            lastPcrVal = getLastPCR(file, bufferSize, frameSize, fileSize, pcrPid, syncAt);
             bufferSize *= 4;
         } while (lastPcrVal == -1 && bufferSize <= 1024 * 1024);
 
@@ -4161,7 +5992,8 @@ PesTimes readPesTimes(const std::string& name, const uint32_t pid, PictureStarts
     std::vector<uint8_t> buf(CHUNK + 2 * 192);
     bool inPes = false;
     int64_t pesTime = 0;  // the time in the header of the PES in progress
-    int stride = 0;       // 188, or 192 for an M2TS: found from the first packets
+    int stride = 0;       // 188, 192 for an M2TS or 204: found from the first packets (tsPacketStride)
+    size_t syncAt = 0;    // where the sync byte sits in a packet: 4 in an M2TS packet, else 0
     size_t have = 0;      // bytes in buf
     // The PES in progress when the window is full is counted too: its pictures so far are all it can hold. Its time is
     // taken when it ends, as only then is it known whether it is the time of a picture (see PictureStarts).
@@ -4190,29 +6022,14 @@ PesTimes readPesTimes(const std::string& name, const uint32_t pid, PictureStarts
         size_t pos = 0;
         if (stride == 0)
         {
-            for (const int s : {192, 188})
-            {
-                const size_t first = s - 188;  // the sync byte follows the 4-byte M2TS header
-                if (have >= first + 8 * static_cast<size_t>(s))
-                {
-                    bool all = true;
-                    for (int k = 0; k < 8 && all; ++k) all = buf[first + k * s] == 0x47;
-                    if (all)
-                    {
-                        stride = s;
-                        pos = first;
-                        break;
-                    }
-                }
-            }
+            stride = tsPacketStride(buf.data(), have, 192, &syncAt);
             if (stride == 0)
             {
                 r.unreadable = true;
                 return r;
             }
         }
-        else
-            pos = stride - 188;
+        pos = syncAt;
         while (pos + stride <= have && r.times.size() < maxTimes && !r.manyPictures)
         {
             const uint8_t* pk = buf.data() + pos;
@@ -4259,13 +6076,15 @@ PesTimes readPesTimes(const std::string& name, const uint32_t pid, PictureStarts
             if (payload < 188)
                 pictures.feed(pk + payload, pk + 188);
         }
-        // The packet not yet complete goes to the front for the next read, an M2TS one with its 4-byte header, so
-        // that its sync byte is again where the next round starts.
-        const size_t from = pos - (stride - 188);
-        const size_t keep = from < have ? have - from : 0;
+        // The packet not yet complete goes to the front for the next read, from its sync byte, so that the next round
+        // starts on it (syncAt 0 from then on). Kept with the bytes in front of its sync byte, as it was, the rest
+        // grew by the place of the first sync byte, which for a file cut at any byte is up to a packet: more than the
+        // room left in buf for 204-byte packets.
+        const size_t keep = pos < have ? have - pos : 0;
         if (keep)
-            memmove(buf.data(), buf.data() + from, keep);
+            memmove(buf.data(), buf.data() + pos, keep);
         have = keep;
+        syncAt = 0;
     }
     if (!r.withoutTime)
         endPes();

@@ -4,6 +4,7 @@
 
 #include <fs/file.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -149,8 +150,17 @@ std::string textOf(const std::filesystem::path& path)
 std::string findFfmpeg(const std::string& given)
 {
     std::error_code ec;
+    // ** THE FFMPEG OF --ffmpeg ON A LONG PATH IS FOUND. ** It was looked for by its path as written, and on Windows a
+    // file on a long path is not found that way: it was "not there", though it is. One found by its path as written
+    // is started by that path, as before; one that is not is looked for, and then started, by the path files are
+    // opened by (filesystemName).
     if (!given.empty())
-        return std::filesystem::is_regular_file(pathOf(given), ec) ? given : std::string();
+    {
+        if (std::filesystem::is_regular_file(pathOf(given), ec))
+            return given;
+        const std::u8string name = filesystemName(given);
+        return std::filesystem::is_regular_file(name, ec) ? std::string(name.begin(), name.end()) : std::string();
+    }
 #ifdef _WIN32
     const std::filesystem::path name = L"ffmpeg.exe";
     const wchar_t* searchPath = _wgetenv(L"PATH");  // as Windows holds it: the other form loses letters
@@ -181,6 +191,25 @@ std::string findFfmpeg(const std::string& given)
         }
         at = end + 1;
     }
+#ifdef _WIN32
+    // ** AN FFMPEG IN A LONG FOLDER OF THE SEARCH PATH IS FOUND. ** Each folder was asked by its path as written, and a
+    // file on a long path is not found that way: an ffmpeg in such a folder was passed over, and where no other folder
+    // had one, "no ffmpeg was found". The folders are gone through as before first, so what was found is found as
+    // before. Only where none of them has it are they gone through once more, asked by the path files are opened by
+    // (filesystemName), by which the ffmpeg found is then started. A folder whose name is no text is passed over.
+    for (size_t at = 0; at <= all.size();)
+    {
+        size_t end = all.find(separator, at);
+        if (end == std::wstring::npos)
+            end = all.size();
+        if (end > at)
+            if (const std::filesystem::path folder(all.substr(at, end - at)); folder.is_absolute())
+                if (const std::u8string file = filesystemName(toUtf8((folder / name).c_str()));
+                    std::filesystem::is_regular_file(file, ec))
+                    return {file.begin(), file.end()};
+        at = end + 1;
+    }
+#endif
     return {};
 }
 
@@ -207,8 +236,13 @@ std::string makeWith(const std::string& ffmpeg, const double fps)
 #else
     const int process = static_cast<int>(getpid());
 #endif
+    // ** THE TEMPORARY PICTURE HAS A NAME OF ITS OWN. ** Named by the number of the process alone, it was the same file
+    // for two runs at the same time in two containers that share a folder for temporary files. A reading of the
+    // system's clock is part of the name now.
     const std::filesystem::path temp =
-        std::filesystem::temp_directory_path(ec) / ("tsMuxeR_dv_layer_" + std::to_string(process) + ".hevc");
+        std::filesystem::temp_directory_path(ec) /
+        ("tsMuxeR_dv_layer_" + std::to_string(process) + "_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".hevc");
     if (ec)
         return "the folder for temporary files could not be found";
     struct Remove

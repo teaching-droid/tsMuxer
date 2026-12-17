@@ -68,6 +68,14 @@ static const uint16_t ctx[256] = {
 static constexpr int AC3_ACMOD_MONO = 1;
 static constexpr int AC3_ACMOD_STEREO = 2;
 
+// The frame at next, an E-AC-3 header behind an AC-3 frame, belongs to that frame as its core: a dependent frame
+// (its extension) or an independent one of a further program, which plays beside it. An independent frame of the
+// first program, and an AC-3 frame, begin a period of their own.
+static bool extendsCore(const uint8_t* next)
+{
+    return (next[5] >> 3) > 10 && ((next[2] >> 6) == 1 || ((next[2] >> 3) & 7) != 0);
+}
+
 // ** DOWN-TO-AC3 MAKES AN AC-3 TRACK OF A TRUEHD ONE. ** With down-to-ac3 the reader still finds the lossless
 // substream (m_true_hd_mode), as it must to step over its units, but what it hands on is the AC-3 core alone, so
 // that is the codec the track holds. The TS and demux writers asked isTrueHD() && !getDownconvertToAC3() and were
@@ -314,9 +322,14 @@ AC3Codec::AC3ParseError AC3Codec::parseHeader(uint8_t* buf, const uint8_t* end)
                 gbc.skipBits(6);                  // frmsizecod
         }
 
-        if (m_atmosFramesProbed < ATMOS_PROBE_FRAMES)
-            m_atmosFramesProbed++;
-
+        // ** A REAL OBJECT STREAM CARRIES THE MARKER IN EVERY FRAME OF ITS SUBSTREAM. ** Two hits were enough, from
+        // any frames, and the flag was never cleared: the detection decodes the first frame twice (the search for it,
+        // then the chain), so ONE frame of 300 with the marker named the track "ATMOS (JOC)" in the listing and in the
+        // "Decoding" line. The hits now come from the frames of one substream, the first that carries the marker, one
+        // after another: a frame of that substream without it, or with another object count, starts the count again
+        // and takes the name away. Frames of other substreams are left out of it. The probe ends when one substream
+        // has given ATMOS_PROBE_FRAMES frames (see countAtmosFrame), so what it found stays.
+        int objects = 0;  // the object count of this frame's Type A extension, 0: none
         if (gbc.getBit())  // addbsi exist
         {
             if (gbc.getBits(6) == 1)  // addbsi length
@@ -333,34 +346,54 @@ AC3Codec::AC3ParseError AC3Codec::parseHeader(uint8_t* buf, const uint8_t* end)
                     // must not earn the name. The old test accepted it, which meant a frame whose
                     // walk landed on two zero bytes looked exactly like a valid Type A extension.
                     if (complexity_index_type_a >= 1 && complexity_index_type_a <= 16)
-                    {
-                        // Frames must AGREE, and on the same object count. Reaching this field
-                        // means walking a dozen variable length fields, so one frame landing on
-                        // the pattern says very little; a real object stream carries it in every
-                        // frame with the same count.
-                        if (m_atmosHits == 0 || complexity_index_type_a == m_jocObjects)
-                        {
-                            m_jocObjects = static_cast<uint8_t>(complexity_index_type_a);
-                            m_atmosHits++;
-                        }
-                        else
-                        {
-                            // Frames disagreeing means the walk is landing somewhere else. Start
-                            // again rather than accumulate a majority out of noise.
-                            m_jocObjects = static_cast<uint8_t>(complexity_index_type_a);
-                            m_atmosHits = 1;
-                        }
-                        if (m_atmosHits >= ATMOS_MIN_HITS)
-                            m_isAtmos = true;
-                    }
+                        objects = static_cast<int>(complexity_index_type_a);
                 }
             }
+        }
+        const auto substream = static_cast<uint8_t>(m_strmtyp << 3 | m_substreamid);
+        if (countAtmosFrame(substream))
+        {
+            if (m_atmosHits == 0)
+            {
+                if (objects)
+                {
+                    m_jocSubstream = substream;
+                    m_jocObjects = static_cast<uint8_t>(objects);
+                    m_atmosHits = 1;
+                }
+            }
+            else if (substream == m_jocSubstream)
+            {
+                // Frames must AGREE, and on the same object count. Reaching this field means walking a dozen
+                // variable length fields, so one frame landing on the pattern says very little. Frames
+                // disagreeing means the walk is landing somewhere else: start again rather than accumulate a
+                // majority out of noise.
+                if (objects && objects == m_jocObjects)
+                    m_atmosHits++;
+                else
+                {
+                    m_jocObjects = static_cast<uint8_t>(objects);
+                    m_atmosHits = objects ? 1 : 0;
+                }
+            }
+            m_isAtmos = m_atmosHits >= ATMOS_MIN_HITS;
         }
 
         m_mixinfoexists = pgmscle || extpgmscle || mixdef > 0 || paninfoe;
 
-        if (m_channels == 0)  // no AC3 interleave
+        // The layout of a stream without an AC-3 core comes from its first E-AC-3 frame; with a core, the core frames
+        // give it. The test was m_channels == 0, but the reader that muxes is given the channel count of the listing
+        // pass before its first frame, so a stream without a core never set acmod, lfeon and the rest: it was shown as
+        // "Channels: 6" for 5.1 and described as two mono programs (1+1) in a TS.
+        // ** THE LAYOUT IS THAT OF INDEPENDENT SUBSTREAM 0. ** The descriptor describes it (Table G.3), and it was
+        // taken from the first frame of any kind: a stream cut so that it starts with a dependent frame or a frame of a
+        // further program was described by that frame, as Dolby Surround stereo for a 5.1 program. Such a frame gives
+        // the layout only until a frame of substream 0 comes, so a stream of dependent frames alone still has one.
+        const bool program0 = m_strmtyp != 1 && m_substreamid == 0;
+        if (!m_layoutFromFrame && (program0 || !m_layoutStandIn))
         {
+            m_layoutFromFrame = program0;
+            m_layoutStandIn = true;
             m_acmod = acmod;
             m_lfeon = lfeon;
             m_bsmod = bsmod;
@@ -393,6 +426,7 @@ AC3Codec::AC3ParseError AC3Codec::parseHeader(uint8_t* buf, const uint8_t* end)
         m_bsidBase = m_bsid;  // id except AC3+ frames
         m_strmtyp = 2;
         startRatePeriod();  // the E-AC-3 frames behind this core frame make up the rest of its period
+        countAtmosFrame(ATMOS_AC3_KEY);
         m_samples = AC3_FRAME_SIZE;
 
         gbc.skipBits(5);  // skip bsid, already got it
@@ -405,6 +439,7 @@ AC3Codec::AC3ParseError AC3Codec::parseHeader(uint8_t* buf, const uint8_t* end)
         if (m_acmod == AC3_ACMOD_STEREO)
             m_dsurmod = gbc.getBits<uint8_t>(2);
         m_lfeon = gbc.getBits<uint8_t>(1);
+        m_layoutFromFrame = true;
 
         m_halfratecod = max(m_bsid, 8) - 8;
         m_sample_rate = ff_ac3_freqs[m_fscod] >> m_halfratecod;
@@ -463,7 +498,10 @@ int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)
             return NOT_ENOUGH_BUFFER;
         if (m_state != AC3State::stateDecodeAC3 && buf[0] == 0x0B && buf[1] == 0x77)
         {
-            if (testDecodeTestFrame(buf, end))
+            const AC3ParseError test = testParseHeader(buf, end);
+            if (test == AC3ParseError::NOT_ENOUGH_BUFFER)
+                return NOT_ENOUGH_BUFFER;
+            if (test == AC3ParseError::NO_ERROR)
                 m_state = AC3State::stateDecodeAC3;
         }
 
@@ -500,7 +538,29 @@ int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)
             if (m_bsid <= 10 && !m_bit_rateExt && end - buf >= m_frame_size + 6)
             {
                 const uint8_t* next = buf + m_frame_size;
-                m_nextFrameIsExt = next[0] == 0x0B && next[1] == 0x77 && (next[5] >> 3) > 10;
+                m_nextFrameIsExt = next[0] == 0x0B && next[1] == 0x77 && extendsCore(next);
+            }
+
+            // ** AN AC-3 FRAME IS A CORE ONLY WHERE AN E-AC-3 FRAME OF ITS OWN FOLLOWS IT. ** Once an E-AC-3 frame was
+            // read, every AC-3 frame was taken for the core of the next one and added no time: in a join of an E-AC-3
+            // file and an AC-3 file, in that order, the times of the whole AC-3 part stood still and its sound was
+            // muxed at the end of the first part. A core is followed by its extension or by a further program
+            // (extendsCore); an AC-3 frame followed by an AC-3 frame or by an independent frame of the first program
+            // keeps its time. The header behind it is waited for where the data read so far ends with the frame.
+            // An AC-3 frame is the first program itself: the E-AC-3 frames of a further substream behind it keep the
+            // time, as behind any core, also where an E-AC-3 stream in front of it in a join had a first program.
+            if (m_bsid <= 10)
+                m_eac3FirstProgram = false;
+            m_noExtBehind = false;
+            if (m_bsid <= 10 && m_bit_rateExt)
+            {
+                if (end - buf >= m_frame_size + 6)
+                {
+                    const uint8_t* next = buf + m_frame_size;
+                    m_noExtBehind = next[0] == 0x0B && next[1] == 0x77 && !extendsCore(next);
+                }
+                else if (!getTestMode() && !m_dataEnds)
+                    return NOT_ENOUGH_BUFFER;
             }
         }
 
@@ -557,10 +617,16 @@ int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)
                 return NOT_ENOUGH_BUFFER;
 
             // A TrueHD frame that ends where the data read so far ends has nothing behind it yet: the two bytes of a
-            // sync word were read beyond the data
-            if (end - nextFrame >= 2 && nextFrame[0] == 0x0B && nextFrame[1] == 0x77 &&
-                testDecodeTestFrame(nextFrame, end))
-                m_waitMoreData = false;
+            // sync word were read beyond the data. Where the data ends inside the header behind it, the header is
+            // tested once the rest of it is read.
+            if (end - nextFrame >= 2 && nextFrame[0] == 0x0B && nextFrame[1] == 0x77)
+            {
+                const AC3ParseError next = testParseHeader(nextFrame, end);
+                if (next == AC3ParseError::NOT_ENOUGH_BUFFER && !getTestMode() && !m_dataEnds)
+                    return NOT_ENOUGH_BUFFER;
+                if (next == AC3ParseError::NO_ERROR)
+                    m_waitMoreData = false;
+            }
 
             // With down-to-ac3 a TrueHD frame is skipped: it gives no frame, only bytes to step over. The detection
             // takes a frame of no length for the end of a run of frames, so a raw file of TrueHD with its AC-3 core,
@@ -681,11 +747,13 @@ int AC3Codec::keepDamagedFrame(const uint8_t* buf, const uint8_t* end)
         std::find(m_goodHeaders.begin(), m_goodHeaders.end(), headerKey(buf)) == m_goodHeaders.end())
         return 0;
     const uint8_t* next = buf + m_frame_size;
+    // a frame of a burst, all there, with nothing behind it yet (m_lengthGiven): kept, also as the last of the data
+    const bool alone = m_lengthGiven && next <= end && end - next < 2;
     // At the end of the data no frame follows, and the last frame shifts nothing behind it: it is left out as before.
     // Waiting for more there would have the end of the stream send it as it is, unchecked and unsaid.
-    if (end - next < 2)
+    if (end - next < 2 && !alone)
         return m_dataEnds ? 0 : NOT_ENOUGH_BUFFER;
-    if (next[0] != 0x0B || next[1] != 0x77)
+    if (!alone && (next[0] != 0x0B || next[1] != 0x77))
     {
         if (next[0] != 0x01 || next[1] != 0x10)
             return 0;
@@ -726,8 +794,13 @@ int AC3Codec::keepDamagedFrame(const uint8_t* buf, const uint8_t* end)
     return m_frame_size;
 }
 
+// ** THE HEADER IS READ UP TO END ONLY. ** It is read as 7 bytes, and the end was not looked at: a header cut by the
+// end of the data read was read past the data, into what was behind it (stale bytes, or past the buffer of a short
+// file and of the lead the probe kept).
 AC3Codec::AC3ParseError AC3Codec::testParseHeader(uint8_t* buf, uint8_t* end) const
 {
+    if (end - buf < 7)
+        return AC3ParseError::NOT_ENOUGH_BUFFER;
     BitStreamReader gbc{};
     gbc.setBuffer(buf, buf + 7);
 
@@ -814,7 +887,7 @@ uint64_t AC3Codec::getFrameDuration() const
         return 0;
 
     // AC3 frame in AC3/EAC3 stream: wait for EAC3 frame
-    if ((m_bit_rateExt || m_nextFrameIsExt) && m_bsid <= 10)
+    if ((m_bit_rateExt || m_nextFrameIsExt) && m_bsid <= 10 && !m_noExtBehind)
         return 0;
 
     // Interleaved AC3/TrueHD: wait for end of True HD frame
@@ -831,8 +904,25 @@ uint64_t AC3Codec::getFrameDuration() const
 // already: their rates are read from their headers here, without the codec's state, and the line gives the same rate
 // as the listing. Data that ends before the period does gives what it holds. A stream that begins with an AC-3 frame
 // is described as before: 0 is returned for it.
+// ** THE PERIOD BEGINS AT INDEPENDENT SUBSTREAM 0. ** A stream cut so that it starts with dependent frames, or with
+// a frame of a further program, gave the rate of those frames up to the first frame of substream 0: 1024 kbps for a
+// 7.1 stream of 1664 that starts on its dependent frame, 21504 for one that starts with 21 of them. The period read
+// is the first one that begins at a frame of substream 0, as the listing reads it. Where no such frame comes before
+// an AC-3 frame or the end of the data, the frames are read from the first as before.
 uint32_t AC3Codec::periodRateAhead(const uint8_t* frame, const uint8_t* end)
 {
+    for (const uint8_t* p = frame; end - p >= 6 && p[0] == 0x0B && p[1] == 0x77;)
+    {
+        const int bsid = p[5] >> 3;
+        if (bsid <= 10 || bsid > 16)
+            break;
+        if (p[2] >> 6 != 1 && (p[2] >> 3 & 7) == 0)
+        {
+            frame = p;
+            break;
+        }
+        p += (((p[2] & 0x07) << 8 | p[3]) + 1) << 1;
+    }
     uint32_t sum = 0;
     for (const uint8_t* p = frame; end - p >= 6 && p[0] == 0x0B && p[1] == 0x77;)
     {
@@ -860,12 +950,68 @@ uint32_t AC3Codec::periodRateAhead(const uint8_t* frame, const uint8_t* end)
     return sum;
 }
 
+// ** ATMOS AS THE LISTING FINDS IT. ** The codec of a mux has decoded the first frames more than once by then (the
+// descriptor, then the mux from the first frame), or only the first one (Matroska): what it says of JOC depends on the
+// route, and a stream with the marker in its first two frames alone was "ATMOS (JOC)" on the "Decoding" line of a TS
+// while the listing said E-AC-3. The frames ahead in the data read are probed here by atmosAhead, as the listing
+// probes them. Data that holds fewer frames than the probe needs keeps what the codec has.
 const std::string AC3Codec::describeAt(const uint8_t* frame, const uint8_t* end)
 {
     m_periodRateGiven = periodRateAhead(frame, end);
+    const bool isAtmos = m_isAtmos;
+    const uint8_t jocObjects = m_jocObjects;
+    if (!m_true_hd_mode)
+        atmosAhead(frame, end);
     std::string info = getStreamInfo();
     m_periodRateGiven = 0;
+    m_isAtmos = isAtmos;
+    m_jocObjects = jocObjects;
     return info;
+}
+
+// The probe of the listing and of the "Decoding" line: each frame once and in order, from the first, by a codec of
+// its own, so both say the same of the same data. It stops at the first frame that does not read. A frame that passes
+// its check sum can still hold fields that run past the data read (a made or damaged one), and its bit reader then
+// throws: that ends the probe with nothing found, and never the mux.
+bool AC3Codec::atmosAhead(const uint8_t* frame, const uint8_t* end)
+{
+    if (frame == nullptr)
+        return false;
+    AC3Codec ahead;
+    ahead.m_testMode = true;
+    auto p = const_cast<uint8_t*>(frame);
+    try
+    {
+        // A probe ends at the latest when each substream and the AC-3 frames have given ATMOS_PROBE_FRAMES - 1 frames
+        constexpr int MAX_FRAMES = (ATMOS_AC3_KEY + 1) * (ATMOS_PROBE_FRAMES - 1) + 1;
+        for (int n = 0; n < MAX_FRAMES && !ahead.m_atmosProbed && p < end &&
+                        ahead.parseHeader(p, end) == AC3ParseError::NO_ERROR;
+             ++n)
+            p += ahead.m_frame_size;
+    }
+    catch (BitStreamException&)
+    {
+        return false;
+    }
+    if (!ahead.m_atmosProbed)
+        return false;
+    m_isAtmos = ahead.m_isAtmos;
+    m_jocObjects = ahead.m_jocObjects;
+    return true;
+}
+
+// ** THE PROBE ENDS AT A NUMBER OF FRAMES OF ONE SUBSTREAM, NOT OF ALL. ** It ended after ATMOS_PROBE_FRAMES frames of
+// any kind, so a 7.1 stream of an independent frame and seven dependent ones in each period gave a dependent substream
+// that carries the marker one frame in the probe, and two that agree were out of reach. The frames are counted by
+// substream (AC-3 frames apart), and the probe ends when one of them has given ATMOS_PROBE_FRAMES: about that many
+// periods, whatever the stream is made of. A stream of one substream is probed on the same frames as before.
+bool AC3Codec::countAtmosFrame(const int key)
+{
+    if (m_atmosProbed || key < 0 || key > ATMOS_AC3_KEY)
+        return false;
+    if (++m_atmosFramesSeen[key] >= ATMOS_PROBE_FRAMES)
+        m_atmosProbed = true;
+    return true;
 }
 
 const std::string AC3Codec::getStreamInfo()

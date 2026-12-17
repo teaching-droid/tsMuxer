@@ -470,35 +470,193 @@ std::vector<int> TextSubtitlesRender::fittedSizes(const std::string& text)
     return sizes;
 }
 
+// Where a line of lineWidth pixels starts in a picture of width pixels, left, centre or right (column 0, 1, 2): a
+// twentieth of the width is kept free at the side the lines stand at.
+static int64_t lineLeft(const int column, const int width, const int64_t lineWidth)
+{
+    const int sideMargin = width / 20;
+    const int64_t room = (std::max)(int64_t{0}, width - lineWidth);
+    return column == 0   ? (std::min)(int64_t{sideMargin}, room)
+           : column == 2 ? (std::max)(int64_t{0}, room - sideMargin)
+                         : (width - lineWidth) / 2;
+}
+
+void TextSubtitlesRender::measureLine(const std::string& line, std::vector<Font>& fontStack, TextLine& l)
+{
+    l.parts = processTxtLine(line, fontStack);
+    for (size_t k = 0; k < l.parts.size(); ++k)
+    {
+        setFont(l.parts[k].first);
+        SIZE mSize;
+        getTextSize(l.parts[k].second, &mSize);
+        l.inkRight.push_back(int64_t{mSize.cx} + m_inkOverhang);
+        l.ySize = FFMAX(l.ySize, mSize.cy);
+        // A piece with another after it moves the next one on by its advance; the last piece counts by its size,
+        // as a line of one piece always did, so that the line is still centred on what is drawn.
+        l.xSize.push_back(k + 1 == l.parts.size() ? mSize.cx : getTextAdvance(l.parts[k].second));
+        l.width += l.xSize.back();
+    }
+}
+
+// The pieces of a line drawn from xOffs on; a piece whose ink cannot reach column from (inkRight), nor the line under
+// or through it, which runs on to where the next piece starts, is left out.
+void TextSubtitlesRender::drawLine(const TextLine& l, const int64_t xOffs, const int lineY, const int64_t from)
+{
+    int maxHeight = 0;
+    int maxBaseLine = 0;
+    for (const auto& part : l.parts)
+    {
+        setFont(part.first);
+        maxHeight = FFMAX(maxHeight, getLineSpacing());
+        maxBaseLine = FFMAX(maxBaseLine, getBaseline());
+    }
+    int64_t curX = 0;
+    for (size_t j = 0; j < l.parts.size(); j++)
+    {
+        const int64_t next = curX + l.xSize[j] + xOffs;
+        if (drawnAt(curX + xOffs) + l.inkRight[j] < from && drawnAt(next) < from && next < from)
+        {
+            curX += l.xSize[j];
+            continue;
+        }
+        Font font(l.parts[j].first);
+        setFont(font);
+        // where a piece of the line starts is kept inside the range of an int
+        const int left = static_cast<int>(std::clamp<int64_t>(curX + xOffs, INT_MIN, INT_MAX));
+        RECT rect = {left, lineY + (maxHeight - getLineSpacing()) - (maxBaseLine - getBaseline()), m_width, m_height};
+        m_nextOpts = j + 1 < l.parts.size() ? l.parts[j + 1].first.m_opts : 0;
+        m_nextLeft = static_cast<int>(std::clamp<int64_t>(curX + l.xSize[j] + xOffs, INT_MIN, INT_MAX));
+        drawText(l.parts[j].second, &rect);
+        curX += l.xSize[j];
+    }
+}
+
+// Where the ink of a line placed at left ends: the line is drawn into the picture, moved further left by a few
+// hundred pixels, and its rightmost pixel read. Only ink in the picture's last columns, as many as the line is moved
+// by, can end right of the picture once the line is back in its place: only they are cleared (before and after) and
+// read, in the rows of the line (a line height above it and two below, and twice the border on either side), and
+// only the pieces of the line that can reach them are drawn (with a few pixels to spare: a strike-out line drawn left
+// of the picture's edge ends a little further right than its glyphs are moved). Where none of these pixels has ink,
+// the ink ends inside the picture, and the end given is the picture's width; where the ink reaches the picture's
+// last column, it ends at least that much right of it.
+int64_t TextSubtitlesRender::drawnInkEnd(const TextLine& l, const int64_t left, const int lineY)
+{
+    const int look = (std::min)(256, m_width / 4) / 64 * 64;  // whole 64ths, which FreeType moves the ink by
+    if (look <= 0)
+        return int64_t{m_width} + 1;
+    const int64_t moved = drawnAt(left) - drawnAt(left - look);
+    double border = 0.0;
+    for (const auto& part : l.parts) border = (std::max)(border, static_cast<double>(part.first.m_borderWidth));
+    const int64_t pad =
+        int64_t{l.ySize} + 16 + (border > 0.0 ? static_cast<int64_t>((std::min)(2.0 * border, 1e6)) + 1 : 0);
+    const int top = static_cast<int>(std::clamp<int64_t>(lineY - pad, 0, m_height));
+    const int bottom = static_cast<int>(std::clamp<int64_t>(lineY + 2 * int64_t{l.ySize} + pad, 0, m_height));
+    const int from = static_cast<int>(std::clamp<int64_t>(m_width - moved, 0, m_width));
+    auto* pixel = reinterpret_cast<uint32_t*>(m_pData);
+    const auto clear = [&]
+    {
+        for (int y = top; y < bottom; ++y)
+            memset(pixel + static_cast<size_t>(y) * m_width + from, 0, static_cast<size_t>(m_width - from) * 4);
+    };
+    clear();
+    drawLine(l, left - look, lineY, from - look / 32);
+    flushRasterBuffer();
+    int last = from - 1;
+    for (int y = top; y < bottom && last + 1 < m_width; ++y)
+        for (int x = m_width - 1; x > last; --x)
+            if (pixel[static_cast<size_t>(y) * m_width + x] != 0)
+            {
+                last = x;
+                break;
+            }
+    clear();
+    m_nextOpts = 0;
+    if (last < from)
+        return (std::min)(int64_t{m_width}, int64_t{from} + moved);
+    return (last + 1 < m_width ? last + 1 : m_width) + moved;
+}
+
+// Where a line starts, left, centre or right (lineLeft), and where its ink then ends (*inkEnd). Where the measured
+// widths say its ink could end right of the picture, the line is drawn to see where it ends.
+// ** A LINE AT THE LEFT USES THE FREE TWENTIETH BEFORE IT IS DRAWN SMALLER. ** A line at the left ({\an1}, {\an4},
+// {\an7}) about as wide as the picture starts where the room left of it ends, so its ink ended right of the picture
+// and it was drawn smaller, where a line at the right of the same width was drawn whole. It is moved left as far as
+// its ink reaches past the picture (not past the left edge). A line whose ink ends inside the picture stands where
+// it always stood.
+int64_t TextSubtitlesRender::placeLine(const int column, const TextLine& l, const int lineY, int64_t* inkEnd)
+{
+    int64_t left = lineLeft(column, m_width, l.width);
+    int64_t end = INT64_MIN;
+    int64_t at = left;
+    for (size_t k = 0; k < l.parts.size(); ++k)
+    {
+        end = (std::max)(end, drawnAt(at) + l.inkRight[k]);
+        at += l.xSize[k];
+    }
+    if (l.width <= m_width && end > m_width)
+    {
+        end = drawnInkEnd(l, left, lineY);
+        for (int i = 0; i < 3 && column == 0 && end > m_width && left > 0; ++i)
+        {
+            left = (std::max)(int64_t{0}, left - (end - m_width));
+            end = drawnInkEnd(l, left, lineY);
+        }
+    }
+    *inkEnd = end;
+    return left;
+}
+
 bool TextSubtitlesRender::textFits(const std::string& text)
 {
     vector<Font> fontStack;
+    const int column = (subtitleAlignment(text) - 1) % 3;
     const vector<string> lines = splitStr(text.c_str(), '\n');
     const Font saved = m_font;
     m_initFont = m_font;
     bool fits = true;
-    int curY = 0;
+    // ** THE HEIGHTS OF THE LINES ARE ADDED IN 64 BITS. ** In an int (and through lround, a long of 32 bits on Windows)
+    // a large line spacing made the sum pass the largest whole number and come out small, so a text far taller than
+    // the picture counted as fitting at one size and not at the next: such subtitles were drawn at whatever size came
+    // out of the wrap, without a word. Below that the sums are the same.
+    int64_t curY = 0;
+    int64_t bottom = 0;  // the lowest end of a line so far
     for (auto& line : lines)
     {
-        int ySize = 0;
-        int tWidth = 0;
-        const vector<pair<Font, string>> parts = processTxtLine(line, fontStack);
-        for (size_t k = 0; k < parts.size(); ++k)
+        TextLine l;  // its width in 64 bits too, as in rasterText
+        measureLine(line, fontStack, l);
+        // ** A TEXT WITH A LINE TOO WIDE IS NOT MEASURED TO ITS END. ** Every line was measured, also after one was
+        // wider than the picture, although no line after it can make the text fit. The measuring ends at that line:
+        // the same answer, from fewer measurements for a subtitle that has to be drawn smaller. The fonts of the lines
+        // after it are set, and their text is measured, when the subtitle is measured at a size at which this line
+        // fits, or when it is drawn.
+        // ** A LINE FITS WHERE ITS INK ENDS INSIDE THE PICTURE. ** On Windows the ink of a line ends right of its width
+        // (m_inkOverhang), so a line about as wide as the picture fitted and was drawn with its end cut off by the
+        // picture's right edge ("gjy" at font-size=494 at 720x576: 49 of its 624 columns). The line counts where it is
+        // drawn: where its ink ends inside the picture (placeLine), as before, nothing changes. The ink of every piece
+        // counts, not only the last one's (a space after a closing tag draws nothing), and on Linux and macOS the
+        // glyphs of a piece are drawn a 64th of its place further right, which the width did not count either.
+        int64_t inkEnd = 0;
+        if (l.width <= m_width)
+            placeLine(column, l, static_cast<int>((std::min)(curY, int64_t{1} << 29)), &inkEnd);
+        if (l.width > m_width || inkEnd > m_width)
         {
-            setFont(parts[k].first);
-            SIZE mSize;
-            getTextSize(parts[k].second, &mSize);
-            ySize = FFMAX(ySize, mSize.cy);
-            // A piece with another after it moves the next one on by its advance; the last piece counts by its size,
-            // as a line of one piece always did, so that the line is still centred on what is drawn.
-            tWidth += k + 1 == parts.size() ? mSize.cx : getTextAdvance(parts[k].second);
-        }
-        if (tWidth > m_width)
             fits = false;
-        curY += lround(static_cast<float>(ySize) * m_font.m_lineSpacing);
+            break;
+        }
+        bottom = (std::max)(bottom, curY + l.ySize);
+        curY += llround(static_cast<float>(l.ySize) * m_font.m_lineSpacing);
     }
     m_font = saved;
-    return fits && curY <= m_height;
+    // ** THE LAST LINE IS AS TALL AS ITSELF. ** The spacing was added after the last line too, so a text fitted only
+    // where the picture had room for one more spacing below it ("Hi" at line-spacing=2 drawn at 87 %; one line at
+    // line-spacing=1000 fitting at no size) and, below a spacing of 1, its last line counted less tall than it is.
+    // ** SO IS EVERY OTHER LINE. ** The lines are drawn so: each next line one spacing lower, each as tall as itself.
+    // At a spacing of 1 or more the last line ends lowest, but below 1 an earlier line can end lower: one taller than
+    // the last ("<font size="+6">Ig</font>" over "sm" at line-spacing=0.2), or any line above a last line that draws
+    // nothing. Such a text counted as fitting by its last line and was drawn with the lower line cut off by the
+    // picture. A text fits where the lowest end of its lines is inside the picture; at a spacing of 1 or more that is
+    // the end of the last line, as before.
+    return fits && bottom <= m_height;
 }
 
 // ** WHERE A SUBTITLE STANDS: {\an1} TO {\an9}. ** An SRT file made from an ASS script says with {\an<digit>} where
@@ -541,57 +699,37 @@ bool TextSubtitlesRender::rasterText(const std::string& text)
 {
     // left, centre or right: a twentieth of the width is kept free at the side the lines stand at
     const int column = (subtitleAlignment(text) - 1) % 3;
-    const int sideMargin = m_width / 20;
     bool forced = false;
-    memset(m_pData, 0, static_cast<size_t>(m_width) * m_height * 4);
     vector<Font> fontStack;
     const vector<string> lines = splitStr(text.c_str(), '\n');
-    int curY = 0;
+    int64_t curY = 0;  // in 64 bits, as in textFits
     m_initFont = m_font;
-    for (auto& i : lines)
+    // ** THE LINES ARE PLACED FIRST, THEN DRAWN. ** Where a line stands can depend on where its ink ends, which is
+    // seen by drawing it (placeLine), so every line is placed before the picture is cleared and the lines are drawn.
+    // ** THE WIDTH OF A LINE IS ADDED IN 64 BITS. ** A piece is measured at most 2^24 pixels wide, but a crafted
+    // line of 128 such pieces (font tags) passed what an int holds: its width came out negative, so it counted as
+    // fitting (textFits), and it was placed by that width. Below that the sums are the same; where a piece of such
+    // a line starts is kept inside the range of an int.
+    vector<TextLine> laid(lines.size());
+    vector<int64_t> xOffs(lines.size());
+    vector<int> lineY(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i)
     {
-        vector<pair<Font, string>> txtParts = processTxtLine(i, fontStack);
-        for (const auto& j : txtParts)
+        measureLine(lines[i], fontStack, laid[i]);
+        for (const auto& j : laid[i].parts)
         {
             if (j.first.m_opts & Font::FORCED)
                 forced = true;
         }
-
-        int ySize = 0;
-        int tWidth = 0;
-        int maxHeight = 0;
-        int maxBaseLine = 0;
-        vector<int> xSize;
-        for (size_t k = 0; k < txtParts.size(); ++k)
-        {
-            setFont(txtParts[k].first);
-            SIZE mSize;
-            getTextSize(txtParts[k].second, &mSize);
-            ySize = FFMAX(ySize, mSize.cy);
-            maxHeight = FFMAX(maxHeight, getLineSpacing());
-            maxBaseLine = FFMAX(maxBaseLine, getBaseline());
-            // as in textFits: the advance of a piece another follows, the size of the last
-            xSize.push_back(k + 1 == txtParts.size() ? mSize.cx : getTextAdvance(txtParts[k].second));
-            tWidth += xSize.back();
-        }
-        const int room = FFMAX(0, m_width - tWidth);
-        const int xOffs = column == 0   ? FFMIN(sideMargin, room)
-                          : column == 2 ? FFMAX(0, room - sideMargin)
-                                        : (m_width - tWidth) / 2;
-        int curX = 0;
-        for (size_t j = 0; j < txtParts.size(); j++)
-        {
-            Font font(txtParts[j].first);
-            setFont(font);
-
-            RECT rect = {curX + xOffs, curY + (maxHeight - getLineSpacing()) - (maxBaseLine - getBaseline()), m_width,
-                         m_height};
-            drawText(txtParts[j].second, &rect);
-
-            curX += xSize[j];
-        }
-        curY += lround(static_cast<float>(ySize) * m_font.m_lineSpacing);
+        // a line that far down is below the picture: its place is kept inside the range of an int
+        lineY[i] = static_cast<int>((std::min)(curY, int64_t{1} << 29));
+        int64_t inkEnd = 0;
+        xOffs[i] = placeLine(column, laid[i], lineY[i], &inkEnd);
+        curY += llround(static_cast<float>(laid[i].ySize) * m_font.m_lineSpacing);
     }
+    memset(m_pData, 0, static_cast<size_t>(m_width) * m_height * 4);
+    for (size_t i = 0; i < lines.size(); ++i) drawLine(laid[i], xOffs[i], lineY[i], INT64_MIN);
+    m_nextOpts = 0;
     flushRasterBuffer();
     m_font = m_initFont;
 

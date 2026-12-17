@@ -139,6 +139,7 @@ class SRTStreamReader final : public AbstractStreamReader
     int m_invalidUtf8Cues = 0;  // kept as text or drawn: subtitles whose bytes were not all valid UTF-8
     int m_unseenCues = 0;       // drawn: subtitles with text, none of which lands inside the picture
     int m_shrunkCues = 0;       // drawn: subtitles too large for the picture, drawn at the largest size that fits
+    int m_unfitCues = 0;        // drawn: subtitles that fit the picture at no size, drawn at the smallest size
     bool m_unseenReported = false;
     // a subtitle that ends where or before it starts was said
     bool m_noLengthReported = false;

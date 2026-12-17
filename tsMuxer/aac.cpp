@@ -371,6 +371,66 @@ std::string AACCodec::sbrParam(const uint8_t* config, const int size)
     return out;
 }
 
+// ** AAC THAT AN ADTS HEADER CANNOT DESCRIBE IS NOT MUXED AS IF IT COULD. ** The AAC of a Matroska or MP4 file is read
+// through ADTS headers made from its AudioSpecificConfig, and a config they cannot name was written as another one:
+// channel configuration 12, which ffmpeg writes for 7.1, as 7 (another order of the speakers), ER AAC LC as AAC Main,
+// LD and ELD as SSR, frames of 960 samples timed as 1024, a rate off the table as another rate, all without a word,
+// and channel configuration 11 or 13 gave no frames at all. The LATM reader refuses the same configs (latm.cpp).
+std::string AACCodec::adtsProblem(const uint8_t* config, const int size)
+{
+    if (config == nullptr || size < 2)
+        return {};
+    try
+    {
+        BitStreamReader reader{};
+        // the reader takes a buffer it may write to, and only reads it
+        auto* buffer = const_cast<uint8_t*>(config);
+        reader.setBuffer(buffer, buffer + size);
+        const auto objectType = [&]
+        {
+            const auto type = reader.getBits<unsigned>(5);
+            return type == 31 ? 32 + reader.getBits<unsigned>(6) : type;
+        };
+        // a rate of the table, by its index or written out (48000 written out is read as index 3 today)
+        const auto rateFits = [&](const unsigned index)
+        {
+            if (index < 13)
+                return true;
+            if (index != 15)
+                return false;
+            const int rate = reader.getBits<int>(24);
+            for (int i = 0; i < 13; ++i)
+                if (aac_sample_rates[i] == rate)
+                    return true;
+            return false;
+        };
+        unsigned type = objectType();
+        const bool rateOk = rateFits(reader.getBits<unsigned>(4));  // of HE-AAC: the core's rate, which ADTS gives
+        const unsigned channelCfg = reader.getBits<unsigned>(4);
+        if (type == 5 || type == 29)  // HE-AAC, HE-AAC v2: the output rate, then the core
+        {
+            if (reader.getBits<unsigned>(4) == 15)
+                reader.skipBits(24);
+            type = objectType();
+        }
+        if (type < 1 || type > 4)
+            return "its audio object type is " + std::to_string(type) +
+                   ", and only AAC Main, LC, SSR and LTP fit an ADTS header";
+        if (channelCfg > 7)
+            return "its channel configuration is " + std::to_string(channelCfg) +
+                   ", and an ADTS header names only the configurations 0 to 7";
+        if (!rateOk)
+            return "its sample rate is not one of the table of AAC, and an ADTS header cannot give it";
+        if (reader.getBit())  // frameLengthFlag of the GASpecificConfig
+            return "its frames hold 960 samples, and only frames of 1024 samples are read";
+        return {};
+    }
+    catch (BitStreamException&)
+    {
+        return {};
+    }
+}
+
 void AACCodec::readConfig(uint8_t* buff, const int size)
 {
     BitStreamReader reader{};

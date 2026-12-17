@@ -14,6 +14,12 @@ class FLACStreamReader final : public SimplePacketizerReader
 
    public:
     FLACStreamReader();
+    // A demux of a part of the source (--cut-start, --cut-end): the STREAMINFO of its CodecPrivate is the whole
+    // source's, so its total of samples and its MD5 are written as 0, unknown (writeAdditionData)
+    void setPartOnly() { m_partOnly = true; }
+    // And the part is a join of files (with setPartOnly): its frames are not all of one block size where its first
+    // file ends with a shorter frame (writeAdditionData)
+    void setJoined() { m_joined = true; }
     ~FLACStreamReader() override = default;
 
     int getMaxFrameSize() override
@@ -50,9 +56,25 @@ class FLACStreamReader final : public SimplePacketizerReader
     int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
 
+   public:
+    // A demux: each frame's number as the frames (or samples) written before it, rewritten where it is not
+    int prepareDemuxPacket(uint8_t* data, int size, const uint8_t** outData) override;
+
    private:
     bool m_testMode;
     bool m_firstFrame;
+    bool m_partOnly = false;
+    bool m_joined = false;
+    // A demux: written as a stream of blocks of any size (the frames numbered by their first sample), the frames and
+    // samples written so far, and the frame bytes rewritten (prepareDemuxPacket)
+    bool m_variableOut = false;
+    uint64_t m_framesOut = 0;
+    uint64_t m_samplesOut = 0;
+    int m_oddOut = 0;    // the samples of the frame written last where only the last frame may have its size
+    int m_blockOut = 0;  // the block size of the first frame written
+    bool m_oddSaid = false;
+    bool m_joinedHeader = false;  // the header of a later file of a join was stepped over (decodeFrame)
+    std::vector<uint8_t> m_demuxFrame;
 
     int m_sampleRate;
     uint8_t m_channels;
@@ -77,6 +99,8 @@ class FLACStreamReader final : public SimplePacketizerReader
         int sampleSizeCode = 0;
         uint64_t number = 0;  // frame number (fixed block size) or first sample number (variable block size)
         int blockSize = 0;
+        int numberLen = 0;  // the bytes of the coded number, from the fifth byte of the header on
+        int headerLen = 0;  // the bytes of the header, its CRC-8 included
     };
 
     // Detection only: the frame accepted last, so that the next one can be checked to follow it.

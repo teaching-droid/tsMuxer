@@ -33,7 +33,15 @@ Docker and Podman map to your own user.
 ## Stopping a job
 
 `docker stop`, or Ctrl+C in a container started with `-it`, asks the program to stop: the job ends with exit code 4
-(130 for Ctrl+C), and its unfinished output is removed.
+(130 for Ctrl+C), and its unfinished output is removed. A job ended hard (`docker kill`, out of memory) cannot remove
+it: it stays under a name with `.tsmuxer-new-<number>`, and the next run of the same output removes it first.
+
+## Two runs of one output
+
+While a job runs, it holds a lock on `<output>.tsmuxer-lock` beside its output, or inside the mounted folder when that
+folder itself is the output. A second job of the same output, in another container on the same mount too, ends at once
+with exit code 3 and writes nothing. The lock file goes when the job ends; one that a job ended hard left is taken on
+by the next run of that output.
 
 ## Your own ffmpeg
 

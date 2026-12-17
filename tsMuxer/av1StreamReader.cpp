@@ -44,13 +44,50 @@ void AV1StreamReader::updateStreamFps(void*, uint8_t*, uint8_t*, int)
     // The manual FPS override is applied via setFPS() from the meta file.
 }
 
+// ** A CUT WITHOUT A KEY FRAME SAYS SO (#57). ** The track gave no frame, and the mux said that the usual reason is a
+// codec on the meta line that is not the file's: the frames were AV1, of a group of pictures whose start is not there.
+std::string AV1StreamReader::emptyTrackReason() const
+{
+    if (m_framesWithoutSeq == 0)
+        return {};
+    std::ostringstream text;
+    text << "Its " << m_framesWithoutSeq
+         << " AV1 frames come after the point where the track begins but before any sequence header and key frame, "
+            "so none of them can be decoded: they belong to a group of pictures whose start is not in the file.";
+    return text.str();
+}
+
 void AV1StreamReader::incTimings()
 {
+    // the units left out before the first sequence header (convertPending): the first one kept keeps its own time
+    if (m_totalFrameNum == 0 && m_unitsBeforeSeq > 0)
+    {
+        m_curDts += m_unitsBeforeSeq * m_pcrIncPerFrame;
+        m_unitsBeforeSeq = 0;
+    }
     if (m_totalFrameNum++ > 0)
         m_curDts += m_pcrIncPerFrame;
     m_curPts = m_curDts;  // AV1: PTS is always present
     m_frameNum++;
     m_firstFrame = false;
+    // ** THE PICTURE AFTER LOST DATA GOES ON AT ITS OWN TIME. ** (MPEGStreamReader::lossMove) After lost packets of a
+    // transport stream every frame came early by the frames lost, to the end. At the first temporal unit after the
+    // loss that shows a key frame the clock goes on at its PES time, and the units after it with it.
+    if (const int64_t move = lossMove(m_unitByte, m_unitKey, m_curPts, m_curDts); move > 0)
+    {
+        m_curDts += move;
+        m_curPts += move;
+    }
+}
+
+void AV1StreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs, const int64_t gapNs)
+{
+    // the data of a stream converted on read (low overhead, IVF, Annex B) is not the data handed on: its places differ.
+    // Before the first block is read, the framing is not known yet: the marks wait for it (setBuffer).
+    if (gapNs == AbstractDemuxer::PES_MARK && m_framing == Av1Framing::UNDECIDED)
+        m_marksBeforeFraming.push_back(Jump{atByte, toNs, atNs});
+    else if (gapNs != AbstractDemuxer::PES_MARK || m_framing == Av1Framing::START_CODES)
+        MPEGStreamReader::addTimeJump(atByte, toNs, atNs, gapNs);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +244,26 @@ size_t AV1StreamReader::convertPending(const bool lastBlock)
         broken = false;
         return true;
     };
+    // Start code, then the OBU header with obu_has_size_field cleared, then the payload
+    // with emulation prevention: byte for byte what matroskaParser and movDemuxer build.
+    const auto writeObu =
+        [dstEnd](uint8_t* out, const uint8_t* obu, const Av1ObuHeader& h, const uint8_t* pl, const int64_t plLen)
+    {
+        *out++ = 0x00;
+        *out++ = 0x00;
+        *out++ = 0x01;
+        *out++ = static_cast<uint8_t>(obu[0] & ~0x02);
+        if (h.obu_extension_flag)
+            *out++ = obu[1];
+        if (plLen > 0)
+        {
+            const int encoded = av1_add_emulation_prevention(pl, pl + plLen, out, static_cast<size_t>(dstEnd - out));
+            if (encoded < 0)
+                THROW(ERR_COMMON_SMALL_BUFFER, "Not enough buffer to convert an AV1 OBU of " << plLen << " bytes")
+            out += encoded;
+        }
+        return out;
+    };
     // an OBU larger than this is no OBU of a picture: the size is that of damaged bytes (a picture is far smaller)
     static constexpr int64_t MAX_OBU_SIZE = 64 * 1024 * 1024;
     while (!broken && src < end)
@@ -240,27 +297,83 @@ size_t AV1StreamReader::convertPending(const bool lastBlock)
         if (payload + payloadLen > end)
             break;  // this OBU is split across blocks, carry it whole to the next one
 
-        // Start code, then the OBU header with obu_has_size_field cleared, then the payload
-        // with emulation prevention: byte for byte what matroskaParser and movDemuxer build.
-        *dst++ = 0x00;
-        *dst++ = 0x00;
-        *dst++ = 0x01;
-        *dst++ = static_cast<uint8_t>(src[0] & ~0x02);
-        if (hdr.obu_extension_flag)
-            *dst++ = src[1];
-
-        if (payloadLen > 0)
+        // ** A CUT BEGINS AT ITS FIRST SEQUENCE HEADER (#57). ** The frames of a cut before it belong to a group of
+        // pictures whose key frame is left out: they cannot be decoded. The transport stream leaves out the PES before
+        // the first that opens with one (TSDemuxer::skipsLeadingPes), but the rest of a PES cut in the middle comes
+        // ahead of every PES, and its whole OBUs were read: a frame of them opened the output, in front of the key
+        // frame. They are left out here, as the MPEG-2 reader leaves out what comes before its first sequence header.
+        // The temporal delimiter right before the sequence header is kept, with it.
+        if (m_beforeSeq)
         {
-            const int encoded =
-                av1_add_emulation_prevention(payload, payload + payloadLen, dst, static_cast<size_t>(dstEnd - dst));
-            if (encoded < 0)
-                THROW(ERR_COMMON_SMALL_BUFFER, "Not enough buffer to convert an AV1 OBU of " << payloadLen << " bytes")
-            dst += encoded;
+            const uint8_t* next = payload + payloadLen;
+            if (type == static_cast<int>(Av1ObuType::SEQUENCE_HEADER))
+            {
+                // the delimiter, metadata (HDR10 light levels, say) and padding after the last frame left out belong
+                // to the unit the sequence header opens: written ahead of it
+                for (size_t at = 0; at < m_seqLead.size();)
+                {
+                    const uint8_t* const obu = m_seqLead.data() + at;
+                    const uint8_t* const leadEnd = m_seqLead.data() + m_seqLead.size();
+                    Av1ObuHeader leadHdr;
+                    const int leadHdrLen = leadHdr.parse(obu, leadEnd);
+                    int leadLebLen = 0;
+                    const int64_t leadLen = leadHdrLen > 0 ? decodeLeb128(obu + leadHdrLen, leadEnd, leadLebLen) : -1;
+                    if (leadLen < 0 || obu + leadHdrLen + leadLebLen + leadLen > leadEnd)
+                        break;
+                    dst = writeObu(dst, obu, leadHdr, obu + leadHdrLen + leadLebLen, leadLen);
+                    at += static_cast<size_t>(leadHdrLen + leadLebLen + leadLen);
+                }
+                m_lowLeftOut -= static_cast<int64_t>(m_seqLead.size());
+                m_seqLead.clear();
+                m_beforeSeq = false;
+            }
+            else
+            {
+                if (type == static_cast<int>(Av1ObuType::TEMPORAL_DELIMITER))
+                    m_seqLead.assign(src, next);
+                else if (type == static_cast<int>(Av1ObuType::METADATA) ||
+                         type == static_cast<int>(Av1ObuType::PADDING))
+                    m_seqLead.insert(m_seqLead.end(), src, next);  // also without a delimiter, in a stream of none
+                else
+                    m_seqLead.clear();
+                // A frame shown is a temporal unit of its own time (one per unit, of the base layer): the first unit
+                // kept is that many frames later. Whether a frame is shown is its first bits, readable without the
+                // sequence header: show_existing_frame, then frame_type and show_frame (in a stream that is not a
+                // still picture).
+                if ((type == static_cast<int>(Av1ObuType::FRAME) ||
+                     type == static_cast<int>(Av1ObuType::FRAME_HEADER)) &&
+                    payloadLen > 0 && (!hdr.obu_extension_flag || hdr.spatial_id == 0))
+                {
+                    ++m_leftBeforeSeq;
+                    if ((payload[0] & 0x80) || (payload[0] & 0x10))
+                        ++m_unitsBeforeSeq;
+                }
+                m_lowLeftOut += next - src;
+                src = next;
+                continue;
+            }
         }
+        if (m_leftBeforeSeq > 0)
+        {
+            LTRACE(LT_INFO, 2,
+                   "AV1: the stream begins with " << m_leftBeforeSeq
+                                                  << " frames before its first sequence header, which cannot be "
+                                                     "decoded without it: they are left out");
+            m_leftBeforeSeq = 0;
+        }
+
+        dst = writeObu(dst, src, hdr, payload, payloadLen);
         src = payload + payloadLen;
     }
 
     m_pending.erase(m_pending.begin(), m_pending.begin() + (src - m_pending.data()));
+
+    // a cut with no sequence header after it: nothing of the track can be decoded (emptyTrackReason)
+    if (lastBlock && m_beforeSeq && m_leftBeforeSeq > 0)
+    {
+        m_framesWithoutSeq = m_leftBeforeSeq;
+        m_leftBeforeSeq = 0;
+    }
 
     if (broken)
     {
@@ -509,7 +622,12 @@ void AV1StreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
                     LTRACE(LT_INFO, 2,
                            "AV1 elementary stream in the low overhead format, converting OBU framing on read");
             }
+            m_beforeSeq = m_framing == Av1Framing::LOW_OVERHEAD && m_declaredAv1;
         }
+        for (const Jump& mark : m_marksBeforeFraming)
+            if (m_framing == Av1Framing::START_CODES)
+                MPEGStreamReader::addTimeJump(mark.atByte, mark.toNs, mark.atNs, AbstractDemuxer::PES_MARK);
+        m_marksBeforeFraming.clear();
     }
 
     if (m_framing == Av1Framing::IVF || m_framing == Av1Framing::ANNEX_B)
@@ -692,6 +810,14 @@ CheckStreamRez AV1StreamReader::checkStream(uint8_t* buffer, const int len)
         static constexpr int MAX_DECLARED_LEAD = 4 * 1024 * 1024;
         if (!m_declaredAv1)
             return rez;
+        // nothing handed on yet: all of the first block came before the first sequence header, and was left out
+        // (convertPending). Its OBUs were read as a chain already, which is how the track was found to be AV1; it was
+        // stopped as "not AV1" where a long group of pictures came first (#57).
+        if (scanLen == 0 && m_beforeSeq)
+        {
+            m_notAv1 = false;
+            return rez;
+        }
         const uint8_t* leadEnd = buffer + (std::min)(scanLen, MAX_DECLARED_LEAD);
         uint8_t* first = buffer;
         while (first + 3 <= leadEnd && !(first[0] == 0 && first[1] == 0 && first[2] == 1)) ++first;
@@ -829,6 +955,8 @@ int AV1StreamReader::intDecodeNAL(uint8_t* buff)
     int shownLayer = -1;  // the spatial layer of the shown frame of this temporal unit, -1 before one
     m_spsPpsFound = false;
     m_lastIFrame = false;
+    m_unitByte = byteOf(buff);
+    m_unitKey = false;
 
     const uint8_t* prevPos = nullptr;
     uint8_t* curPos = buff;
@@ -945,6 +1073,10 @@ int AV1StreamReader::intDecodeNAL(uint8_t* buff)
                     {
                         m_lastIFrame = true;
                     }
+                    // a key frame shown: a decoder can begin here (lossMove)
+                    if (!frmHdr.show_existing_frame && frmHdr.frame_type == Av1FrameType::KEY_FRAME &&
+                        frmHdr.show_frame)
+                        m_unitKey = true;
                 }
             }
             if (!frameFound)

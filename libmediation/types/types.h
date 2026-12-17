@@ -8,6 +8,7 @@
 #include <cstring>
 #include <regex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -196,5 +197,13 @@ std::vector<wchar_t> toWide(const std::string&);
 std::string windowsPath(const std::string&);
 std::string toUtf8(const wchar_t*);
 #endif
+
+// The system's words for an error, in UTF-8. On Windows the library gives them in the system's own code page where
+// the English texts are not there: they are asked of the system in UTF-16 and turned. Used where a refused link and a
+// save-srt file that could not take its name say the reason; other lines still take the library's text.
+std::string systemErrorText(const std::error_code& ec);
+
+// A UTF-8 path as std::filesystem is given it: on Windows a long one in the form of windowsPath, else as it is
+std::u8string filesystemName(const std::string& utf8Path);
 
 #endif  //_T_TYPES_H_

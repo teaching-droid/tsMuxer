@@ -145,6 +145,12 @@ bool VorbisStreamReader::parseSetup(const uint8_t* data, const int size)
                         bits.skip(5);
             }
             const uint32_t lookup = bits.get(4);
+            // ** A CODEBOOK OF VECTORS WITHOUT DIMENSIONS IS A SETUP HEADER THAT CANNOT BE READ. ** For lookup type 1
+            // the number of values is the largest r whose dimensions-th power is at most the entries: with dimensions
+            // 0 every power is 1, so no r was ever the last, and a setup header of 25 bytes kept the program there for
+            // good. Vectors of no values are no codebook to look up, and such a header is now refused as a damaged one.
+            if (lookup == 1 && dimensions == 0)
+                return false;
             if (lookup == 1 || lookup == 2)
             {
                 bits.skip(64);  // minimum and delta

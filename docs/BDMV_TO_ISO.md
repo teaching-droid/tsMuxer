@@ -1,6 +1,6 @@
 # BDMV folder to burnable ISO
 
-This guide shows how to turn a BDMV disc folder into a BD-ROM ISO that is safe to burn onto multi-layer media. It was written with tsMuxeR GUI 2.11.0 and updated through 2.13; the screenshots show exactly what you see on screen.
+This guide shows how to turn a BDMV disc folder into a BD-ROM ISO that is safe to burn onto multi-layer media. The screenshots show exactly what you see on screen.
 
 ## What this tab does
 
@@ -109,7 +109,7 @@ The same checkbox is on the Input tab, in the dual-layer group beside the meta f
 
 `Also fill before the break` adds a second, smaller guard in front of the break (default 4 MB). The standard guard is asymmetric on purpose, because most defects sit at the start of the next layer; turn this on only for media that also fail just before the break.
 
-`Keep original file order (seamless branching)` prevents the files from being rearranged. Normally the largest file is placed first, which gives the guard the best position; if your disc relies on seamless branching, where the stream files must stay in their original order, tick this instead.
+`Keep original file order (seamless branching)` prevents the files from being rearranged. Normally the largest stream file is placed first, right after the navigation files, which gives the guard the best position; if your disc relies on seamless branching, where the stream files must stay in their original order, tick this instead.
 
 ![Advanced options](img/en/08_advanced.png)
 

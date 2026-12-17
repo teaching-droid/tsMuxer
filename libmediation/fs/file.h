@@ -3,6 +3,7 @@
 #ifndef LIBMEDIATION_FILE_H
 #define LIBMEDIATION_FILE_H
 
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +22,36 @@ int64_t sizeOf(const std::string& name);
 void forget(const std::string& name);
 bool rename(const std::string& from, const std::string& to);
 }  // namespace dryRun
+
+// ** A FILE KNOWN TO BE ANOTHER ONE IS NOT TAKEN FOR THE JOB'S OWN. ** A job that failed removed its unfinished output
+// by the name alone, so a file another program had put under that name while the job ran went in its place. The own
+// numbers of each file this program opens for writing are recorded, asked of the open file, with the name it was
+// opened by: the file's number, which a local file system keeps for the file's life, the device or volume it is on,
+// and on Linux the time the file was made, where the file system gives it, so that a number given again to a new
+// file, after another program removed the old one, tells another file (APFS, HFS+ and NTFS practically do not give a
+// number again). They are recorded only on such a file system (on Linux ext2 to ext4, XFS, Btrfs, F2FS, ZFS and tmpfs;
+// APFS and HFS+ on macOS; NTFS and ReFS on a local disk on Windows): on a network share, a FAT or exFAT drive, a FUSE
+// mount or a drive of a program the number of one file can change, and nothing is told there. A device number is the
+// drive's only while it is mounted: where a name now opens a file on another device or volume than the files written
+// by it, nothing is told either. A file written through a symbolic link is recorded by the name of the link, so the
+// name it leads to is not told.
+namespace writtenFiles
+{
+// Of the file a name opens: 1 it is a file this program opened for writing; 0 it is another file, on the device or
+// volume of a file this program did open by that name for writing; -1 it cannot be told (no such open, another
+// device, or a file system that is not asked).
+int madeHere(const std::string& name);
+// This program has tried to remove the file of a name, and gone says whether the removal was done: the numbers of the
+// files written by that name are let go of, since another file may get them next, but those another name written by
+// still opens or cannot be asked, and where the removal failed, the one the name still opens (where the name cannot
+// be asked then for another reason than "not there", none). It is said by deleteFile, by the clean-up of a failed job
+// and by the check of a Matroska output's path. Nothing is let go by: folders removed whole (the temporary folder of a
+// disc or demux job, the disc of --inner-only, the empty files of a cut-off disc), the temporary files of a finished
+// job, a removal by a name the file was not written by (a part the job renamed, the file behind a link), and a removal
+// by another program. A file given such a number later counts as this program's where no time of making is recorded,
+// and goes as without this record.
+void removed(const std::string& name, bool gone);
+}  // namespace writtenFiles
 
 class AbstractStream
 {
@@ -52,6 +83,14 @@ class AbstractOutputStream : public AbstractStream
     virtual int write(const void* buffer, uint32_t count) = 0;
     int write(const std::vector<std::uint8_t>& data) { return write(data.data(), static_cast<uint32_t>(data.size())); }
     virtual void sync() = 0;
+};
+
+// A write the system refused (a full drive, a lock, a lost drive): about the output, whatever writes. The TS writer
+// thread turned it into an output error, a Matroska output and the others that write directly let it through as an
+// error about the source, so a full drive ended with exit code 2, not 3 (#74). main counts it as an output error.
+struct FileWriteError : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
 };
 
 //! A class which represents an interface for working with files.

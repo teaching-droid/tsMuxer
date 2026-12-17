@@ -128,9 +128,10 @@ void TrueHDAC3MergeReader::extractAc3FramesFromAccum()
         }
         if (m_ac3Parser.isEAC3())
         {
-            THROW(ERR_INVALID_CODEC_FORMAT,
-                  "merge-ac3-track: E-AC-3 is not supported as the TrueHD core; use a classic AC-3 track or "
-                  "transcode with ffmpeg -c:a ac3 (see tsMuxer --help).")
+            THROW(ERR_INVALID_CODEC_FORMAT, (m_mergeAc3Pid ? "merge-ac3-track" : "merge-ac3-file")
+                                                << ": E-AC-3 is not supported as the TrueHD core; use a classic AC-3 "
+                                                << (m_mergeAc3Pid ? "track" : "file")
+                                                << " or transcode with ffmpeg -c:a ac3 (see tsMuxer --help).")
         }
         if (m_ac3CoreSampleRate == 0)
             checkCoreRate(m_ac3Parser.frameSampleRate());

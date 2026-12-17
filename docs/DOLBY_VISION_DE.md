@@ -4,8 +4,6 @@ tsMuxeR kann eine Dual-Layer-Disc mit Dolby Vision in einer einzigen Matroska-Da
 die Disc aus dieser Datei wieder erstellen. Diese Seite erklärt, was die Optionen bewirken und was
 dabei erhalten bleibt und was nicht.
 
-Aktualisiert bis 3.0.0.
-
 ## Wie eine Dual-Layer-Disc mit Dolby Vision aufgebaut ist
 
 Eine solche Disc verteilt das Bild auf **zwei** Videostreams:

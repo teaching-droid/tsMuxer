@@ -5,6 +5,7 @@
 
 #include <map>
 #include <set>
+#include <vector>
 
 #include "abstractDemuxer.h"
 #include "hevc.h"
@@ -80,6 +81,17 @@ class HEVCStreamReader final : public MPEGStreamReader
     [[nodiscard]] bool hasMasteringDisplay() const { return m_hdr->hasMasteringDisplay; }
     [[nodiscard]] bool getColourDesc(uint8_t& primaries, uint8_t& transfer, uint8_t& matrix) const override;
     bool getInterlaced() override { return false; }
+    [[nodiscard]] VideoCoding getVideoCoding() const override
+    {
+        VideoCoding c;
+        if (!m_sps)
+            return c;
+        c.profile = m_sps->profile_idc;
+        c.level = m_sps->level_idc / 3;  // general_level_idc is 30 times the level
+        c.bitDepth = static_cast<int>(m_sps->bit_depth_luma_minus8) + 8;
+        c.chroma = static_cast<int>(m_sps->chromaFormat);
+        return c;
+    }
     // Each picture is a field (VUI field_seq_flag), for a Matroska output to say so; the disc path is left as it was
     [[nodiscard]] bool fieldCoded() const { return m_sps && m_sps->field_seq_flag; }
     bool m_fieldsOnDiscSaid = false;  // the warning that a disc takes no HEVC fields was given
@@ -99,9 +111,8 @@ class HEVCStreamReader final : public MPEGStreamReader
 
    public:
     void checkFileEnd(const std::string& fileName) override;
-    // the base of a made Dolby Vision layer keeps the pictures before the first parameter sets
-    // (m_keepPicturesBeforeSets)
-    void keepPicturesBeforeSets() { m_keepPicturesBeforeSets = true; }
+    // the reader of a made Dolby Vision layer does not say the pictures it leaves out (m_quietBeforeSets)
+    void quietBeforeSets() { m_quietBeforeSets = true; }
 
    protected:
     bool skipNal(uint8_t* nal) override;
@@ -118,10 +129,16 @@ class HEVCStreamReader final : public MPEGStreamReader
     // (skipNal). m_auLeftOut: the access unit read last is such a one.
     void passPictureLeftOut();
     bool m_auLeftOut = false;
-    // The base of a Dolby Vision second layer this mux makes (METADemuxer::addDvLayers) keeps such pictures as before:
-    // the layer is made picture by picture as the reader counted them before (HevcDolbyVisionFilter::notePicture), and
-    // with them left out every picture of the layer had the data of a picture 12 places away in a test.
-    bool m_keepPicturesBeforeSets = false;
+    // The parameter sets the stream has given whole so far as the mux reads it (intDecodeNAL), VPS 1, SPS 2, PPS 4: not
+    // those the check of the first buffer read ahead (checkStream, from getTSDescriptor)
+    unsigned m_setsRead = 0;
+    // The picture's own delimiter comes after its parameter sets and one is written in front of them: the own one is
+    // left out as it is read (writeAdditionData, skipNal)
+    bool m_skipSourceAud = false;
+    // The reader of a Dolby Vision second layer this mux makes (METADemuxer::addDvLayers): the pictures it leaves out
+    // in front of the first parameter sets are written for the pictures its track leaves out there
+    // (HevcDolbyVisionFilter::writeBareLayerPicture), which the reader of the track says; they are not said twice.
+    bool m_quietBeforeSets = false;
     int m_picturesLeftOutBeforeSets = 0;
     int toFullPicOrder(const HevcSliceHeader* slice, unsigned pic_bits);
     // The place a period that begins at the picture being read begins at (toFullPicOrder)
@@ -131,10 +148,27 @@ class HEVCStreamReader final : public MPEGStreamReader
     int depthOfPeriod(uint8_t* nal, uint8_t* end, int firstLsb = 0) const;
     // The full order a picture would get as the next of the period (toFullPicOrder, without moving its state)
     [[nodiscard]] int nextFullPicOrder(const HevcSliceHeader* slice) const;
+    // The step of the order counts from one picture to the next, from the first picture of the stream on (its first
+    // slice at nal): 1 (the counts are halved) where they all step by two, 0 where one steps by an odd number, -1
+    // where more data is needed and can come. m_orderShift: what it gave, -1 before it was asked.
+    int orderShiftAhead(uint8_t* nal, uint8_t* end) const;
+    // The same where the count begins anew, told again only where the parameter sets are not those of the last time
+    // (m_orderShiftSps); takeOrderShift keeps what it gave, and says it once where the counts step by two
+    int orderShiftAt(uint8_t* nal, uint8_t* end);
+    void takeOrderShift(int shift);
+    int m_orderShift = -1;
+    std::vector<uint8_t> m_orderShiftSps;
+    bool m_orderShiftSaid = false;
+    bool m_depthUnhalved = false;  // a look at the stream (checkStream) found a depth before the step was known
+    [[nodiscard]] int orderShift() const { return m_orderShift > 0 ? m_orderShift : 0; }
     std::set<int> m_periodOrders;  // the full orders given since the last IDR or BLA picture, for a join
     // How many places after the next free one a later file of a join may go on from the file before (intDecodeNAL)
     static constexpr int MAX_JOIN_PLACES = 16;
     bool m_joinRestart = false;  // the picture being read begins a later file of a join as a stream of its own
+    // the picture being read: where its first slice begins in the data given, and whether it is an IRAP picture (for
+    // lossMove, at incTimings)
+    int64_t m_pictureByte = -1;
+    bool m_pictureIrap = false;
     static void storeBuffer(MemoryBlock& dst, const uint8_t* data, const uint8_t* dataEnd);
     void captureHdrSei(const uint8_t* nal, const uint8_t* nalEnd);
     // A mastering display SEI makes the stream HDR10 unless its SPS says SDR or HLG (see the definition)

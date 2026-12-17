@@ -145,6 +145,7 @@ class MovDemuxer final : public IOContextDemuxer
    public:
     void addTouchingCue(const int pid, const int64_t ms) { m_touchingCues[pid].push_back(ms); }
     std::vector<int64_t> takeTouchingCues(int pid) override;
+    std::vector<TimeJump> takeTimeJumps(int pid) override;
     void addNextCueStart(const int pid, const int64_t ms, const int64_t nextMs)
     {
         m_nextCueStarts[pid].emplace_back(ms, nextMs);
@@ -162,11 +163,31 @@ class MovDemuxer final : public IOContextDemuxer
     [[nodiscard]] int64_t trackStartFromVideoNs(int32_t pid) const;
     void longFirstSamples();
     void pictureLengths();
+    // A hole in the times of a picture track, where no sample is lost (pictureHoles, holeRun): by track, the marks of
+    // its samples (the kind, the time), and the samples whose lengths make a clean hole, with the length of the
+    // pictures around it
+    void pictureHoles();
+    void holeRun(int trackIndex);
+    std::map<int, std::map<size_t, std::pair<int64_t, int64_t>>> m_holeMarks;
+    std::map<int, std::map<size_t, int64_t>> m_holeSamples;
     void aacWithoutConfig();
-    std::map<int32_t, int64_t> m_emptyEditUnits;  // leading empty edits per track, in movie units (mov_read_elst)
-    std::map<int32_t, int64_t> m_editMediaTime;   // where a track's first edit starts in its media (mov_read_elst)
-    std::map<int32_t, int64_t> m_editDuration;    // how long that edit plays, in the movie's time scale
-    std::map<int32_t, int64_t> m_codecDelayNs;    // an audio track's edit list start, as CodecDelay for Matroska
+    // A fragment lost: each picture and sound track keeps its time after it (fragmentHoles, fragmentRun)
+    void fragmentHoles();
+    void fragmentRun(int trackIndex, size_t chunk);
+    [[nodiscard]] bool keepsFragmentTimes(int index) const;
+    static bool takesLossMarks(const struct MOVStreamContext* st);
+    std::map<int, int64_t> m_handedBytes;  // the bytes handed on for a track with a lost fragment or a hole so far
+    std::map<int, size_t> m_runsHanded;    // its chunks handed on so far
+    struct RunAt
+    {
+        int64_t followNs = -1;  // after a lost fragment: the times of the runs are handed on up to this one
+    };
+    std::map<int, RunAt> m_runBefore;
+    std::map<int, std::vector<TimeJump>> m_lossJumps;  // by track, see takeTimeJumps
+    std::map<int32_t, int64_t> m_emptyEditUnits;       // leading empty edits per track, in movie units (mov_read_elst)
+    std::map<int32_t, int64_t> m_editMediaTime;        // where a track's first edit starts in its media (mov_read_elst)
+    std::map<int32_t, int64_t> m_editDuration;         // how long that edit plays, in the movie's time scale
+    std::map<int32_t, int64_t> m_codecDelayNs;         // an audio track's edit list start, as CodecDelay for Matroska
     int64_t m_videoLeadNs = 0;     // what the first video track's edit list skips beyond its first composition offset
     int32_t m_videoLeadTrack = 0;  // the track m_videoLeadNs is taken from (0: none)
     // A fragmented file: where each track's first fragment starts (tfdt) and the composition offset of its first
@@ -174,6 +195,8 @@ class MovDemuxer final : public IOContextDemuxer
     std::map<int32_t, int64_t> m_firstTfdt;
     std::map<int32_t, int64_t> m_firstCompositionOffset;
     std::map<int32_t, int64_t> m_videoMediaTime;
+    int64_t m_countOnlySamples = 0;  // the samples of the open file's runs without fields of their own (mov_read_trun)
+    int m_boxDepth = 0;              // how deep mov_read_default is in the boxes
     // the edits that play something, per track: their duration in movie units and their start in media units
     std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> m_playedEdits;
     int mov_read_tfdt(MOVAtom atom);

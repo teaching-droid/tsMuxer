@@ -156,23 +156,27 @@ class HevcDolbyVisionFilter final : public SubTrackFilter
     //  - A first picture that is no key picture stands after the pictures that follow it and are shown before it.
     //  - A picture whose slice header cannot be read (or that begins without saying so) takes the slot of the
     //    picture at the same place of the group before, or the count of the pictures so far.
-    // The reader knows the parameter sets of the track before the mux begins (it has looked at the file) and counts
-    // the pictures in front of the first parameter sets of the stream too. The filter sees them only where they
-    // come, so the pictures wait in a queue, with the beginning of their first slice, until they can be read. They
-    // also wait where a slot depends on the pictures that follow (the leading pictures of a period).
+    //  - A picture in front of the first whole VPS, SPS and PPS of the stream (a cut inside a group of pictures, or a
+    //    damaged first parameter set) cannot be decoded and is left out: it is counted and has no slot, and the
+    //    first picture after the parameter sets begins the count as the first picture of a stream does.
+    // The pictures wait in a queue, with the beginning of their first slice, where a slot depends on the pictures
+    // that follow (the leading pictures of a period).
     //
     // The layer then gets, slot by slot: the RPU of the track's picture of that slot; where the track has none (a
     // picture it leaves out), the RPU of the slot before; a picture of a slot below 0 (shown before the start, as the
-    // leading pictures of a first key picture are) gets none, and neither does a second picture of one slot.
+    // leading pictures of a first key picture are) gets none, and neither does a second picture of one slot. Where
+    // the track left pictures out in front of its first parameter sets, the slots before the first one it keeps get
+    // pictures without parameter sets (as many as it left out, at most), which the reader of the layer leaves out in
+    // the same way, so that the layer begins where the track begins (writeBareLayerPicture).
     struct Picture
     {
         std::vector<uint8_t> head;  // the beginning of its first slice, as far as a slice header is read
         int nalType = 0;
         bool firstSlice = false;  // the slice says it is the first of its picture
-        bool parsed = false;      // readable and lsb are set (the parameter sets were there)
         bool readable = false;    // its slice header was read
         bool refused = false;     // its first slice is one the reader does not take: the picture begins at the next
         bool moreSlices = false;  // it has more slices than its first
+        bool beforeSets = false;  // it came in front of the first whole parameter sets: the reader leaves it out
         int lsb = 0;              // the part of the picture order count the slice header carries
         int range = 0;            // the room of that part, by the SPS the header was read with
         std::vector<uint8_t> rpu;
@@ -187,13 +191,13 @@ class HevcDolbyVisionFilter final : public SubTrackFilter
     // The layer's pictures of the slots that are certain: all but the latest `keep`; the bytes handed on
     int64_t handOnSlots(DemuxedData& demuxedData, size_t keep);
     int64_t writeLayerPicture(DemuxedData& demuxedData, const std::vector<uint8_t>& rpu);
+    // A picture of the layer without its parameter sets and without an RPU, for a slot before the first one the track
+    // keeps: the reader of the layer leaves it out, and its time passes
+    int64_t writeBareLayerPicture(DemuxedData& demuxedData);
 
     std::unique_ptr<HevcSpsUnit> m_orderSps;  // the parameter sets the slice headers are read with: the last of each
     std::unique_ptr<HevcPpsUnit> m_orderPps;
-    bool m_orderVps = false;  // a VPS was met
-    // The kinds of parameter set (VPS 1, SPS 2, PPS 4) of which a damaged one came before any whole one: the reader
-    // has none of that kind then, and counts no picture until a whole one comes (keepLastGoodUnit)
-    unsigned m_lostSets = 0;
+    bool m_orderVps = false;       // a whole VPS was met
     bool m_auOpen = true;          // the next slice begins a picture whatever it says (see above)
     bool m_currentQueued = false;  // the picture whose units are coming is the last of the queue
     // the reader's state, as toFullPicOrder and incTimings keep it
@@ -219,6 +223,8 @@ class HevcDolbyVisionFilter final : public SubTrackFilter
     int64_t m_gaps = 0;               // places where the slots jump too far to be filled
     int64_t m_orderGuessed = 0;       // pictures whose slice header could not be read
     int64_t m_rpuWithoutPicture = 0;  // RPUs that belong to no picture: left out
+    int64_t m_passed = 0;             // pictures in front of the first parameter sets: left out, with their RPUs
+    bool m_layerBegun = false;        // a picture of the layer with its parameter sets was written
 };
 
 #endif  // HEVC_DOLBY_VISION_FILTER_H_

@@ -153,6 +153,8 @@ class TSMuxer final : public AbstractMuxer
     void insertHeldPCRIfDue();
     void warnV3Video(MPEGStreamReader* video);
     void warnDiscVideo(MPEGStreamReader* video);
+    void warnDiscVideoCoding(MPEGStreamReader* video, const char* disc, bool uhd);
+    void warnPipVideo(MPEGStreamReader* video);
     void pcrInsideTablesIfDue();
     void refuseLongNonVideoPes() const;
     void noteLateArrival();
@@ -225,6 +227,7 @@ class TSMuxer final : public AbstractMuxer
     bool m_m2tsMode;
     int m_curFileNum;
     bool m_bluRayMode;
+    bool m_avchdMode = false;  // --avchd: m_bluRayMode is set too
     bool m_hdmvDescriptors;
     // 64 bit: a split size is a byte count and 4 GiB is a perfectly ordinary one. As a uint32_t it
     // wrapped, so 4 GiB became 0 and turned splitting off, and 4.5 GB became 205 MB.
@@ -270,7 +273,7 @@ class TSMuxer final : public AbstractMuxer
     int64_t m_worstLateness;   // the largest such lateness, 90 kHz
     // --bitrate: the output measured in windows of at least a second of the clock (noteCbrRate)
     bool m_cbrGiven;                // --bitrate was given (--maxbitrate alone also sets m_cbrBitrate)
-    bool m_ceilingFromBitrate;      // --bitrate holds the clock and is the ceiling of the late count (K18)
+    bool m_ceilingFromBitrate;      // --bitrate holds the clock and is the ceiling of the late count
     int64_t m_cbrWinBits;           // bits of content (not the null packets of the padding) in the current window
     int64_t m_cbrWinTicks;          // its length so far, 90 kHz
     int64_t m_cbrWinStart;          // the PCR it began at
@@ -347,6 +350,9 @@ class TSMuxer final : public AbstractMuxer
     int m_v3VideoPendingIndex = -1;
     MPEGStreamReader* m_discVideoPending = nullptr;  // the primary video of a disc, checked at its first packet
     int m_discVideoPendingIndex = -1;
+    MPEGStreamReader* m_discMainVideo = nullptr;  // the primary video of a disc, for the rate of a picture in picture
+    // The picture in picture videos of a disc (stream index, reader), each checked at its first packet
+    std::vector<std::pair<int, MPEGStreamReader*>> m_pipVideoPending;
     uint16_t m_DVvideoTrackCnt;
     // The PIDs of the base layers that carry no Dolby Vision of their own, in order: the n-th enhancement layer
     // belongs to the n-th of them (setDoViBaseLayerPid)
@@ -401,7 +407,11 @@ class TSMuxer final : public AbstractMuxer
     std::vector<std::vector<int32_t>> m_interleaveInfo;  // ssif interliave info, should be written to CLPI
     bool m_masterMode;
     bool m_subMode;
-    bool m_sitHevc = false;  // an HEVC track, for the SIT outside a disc
+    bool m_sitHevc = false;           // an HEVC track, for the SIT outside a disc
+    bool m_negativeTimeSaid = false;  // a time below 0 was written (buildPesHeader)
+    // the time, in 90 kHz, that packets carrying only a PCR may still fill between packets far apart (muxPacket)
+    int64_t m_pcrFillLeft = INT64_C(7) * 24 * 3600 * 90000;
+    bool m_pcrFillSaid = false;  // a gap longer than that was said
     PriorityDataInfo m_priorityData;
     int64_t m_timeOffset;
     int64_t m_lastSITPCR;

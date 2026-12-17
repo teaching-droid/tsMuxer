@@ -19,7 +19,8 @@
 // objects it never defines. This filter follows the epoch as a decoder does (its windows, palettes and objects) and
 // writes each forced picture as a display set that is complete on its own: an epoch start with the forced objects
 // alone, their palette, their object data and the windows; a palette update where only the colours change (a fade);
-// and a set without objects where the forced picture goes away. Sets without a forced object give nothing.
+// a normal case where the picture shows again, in the same epoch of the source, an object it wrote already (see
+// finishSet); and a set without objects where the forced picture goes away. Sets without a forced object give nothing.
 class PgsForcedFilter
 {
    public:
@@ -47,7 +48,17 @@ class PgsForcedFilter
         std::vector<std::vector<uint8_t>> segments;  // its object definition segments, in order
         uint16_t width = 0;
         uint16_t height = 0;
+        // FNV-1a over its segments and their bytes, made as they come (add): what the shown picture is compared by
+        uint64_t hash = 14695981039346656037ull;
+        uint64_t bytes = 0;
+        void add(const std::vector<uint8_t>& segment)
+        {
+            segments.push_back(segment);
+            for (const uint8_t b : segment) hash = (hash ^ b) * 1099511628211ull;
+            bytes += segment.size();
+        }
     };
+    using Version = std::pair<uint64_t, uint64_t>;       // of an object: its hash and size
     std::vector<Segment> m_set;                          // the display set being read, from its composition on
     std::map<uint16_t, Object> m_objects;                // the objects of the epoch, by id
     std::map<uint8_t, std::vector<uint8_t>> m_palettes;  // its palettes, by id: the palette definition segment
@@ -60,9 +71,22 @@ class PgsForcedFilter
     int64_t m_sourceSets = 0;
     int64_t m_forcedPictures = 0;
     int64_t m_plainPictures = 0;
+    // What a decoder of the stream written holds: the epoch of the source its own epoch began in, the version of each
+    // object it holds and its palettes; and how often each version of an object was written in the epoch of the source
+    // being read.
+    int64_t m_sourceEpoch = 0;
+    bool m_writtenEpoch = false;
+    int64_t m_writtenEpochOf = 0;
+    std::map<uint16_t, Version> m_writtenObjects;
+    std::map<uint8_t, std::vector<uint8_t>> m_writtenPalettes;
+    std::map<Version, int> m_sent;
+    int64_t m_sentEpoch = -1;
 
     void finishSet(std::deque<Segment>& out);
     void write(std::deque<Segment>& out, std::vector<Segment>& set);
+    // the source set as it is, about to be written: what a decoder of the stream written then holds
+    void takeAsItIs(const std::vector<Segment>& set);
+    std::map<Version, int>& sentInEpoch();
 };
 
 // ** THE FORCED PICTURES OF A TRACK, WRITTEN BESIDE IT. ** A demux and a Matroska output write the forced pictures of
@@ -85,11 +109,17 @@ class PgsForcedTrack
     [[nodiscard]] int64_t plainPictures() const { return m_filter.plainPictures(); }
 
    private:
+    // a forced picture held is a display set with its objects, some tens of KB; a track of forced pictures alone as
+    // long as this is given up, as a DVD subtitle track is (VobSubForcedTrack)
+    static constexpr size_t MAX_HELD_BYTES = 64 * 1024 * 1024;
     PgsForcedFilter m_filter;
     std::vector<uint8_t> m_segment;  // the segment being gathered
     int64_t m_segmentPts = 0;
     int64_t m_segmentDts = 0;
     std::deque<PgsForcedFilter::Segment> m_held;  // forced pictures of a track not yet known to have the other kind
+    size_t m_heldBytes = 0;
+    bool m_givenUp = false;
+    bool m_warnedGivenUp = false;
     bool m_written = false;
     void hand(std::deque<PgsForcedFilter::Segment>& made, std::deque<PgsForcedFilter::Segment>& out);
 };

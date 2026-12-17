@@ -4,82 +4,82 @@
 <context>
     <name>Ac3CoreDialog</name>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="115"/>
+        <location filename="../ac3CoreDialog.cpp" line="121"/>
         <source>%1 does not start here.</source>
         <translation>%1 はここでは起動しません。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="118"/>
+        <location filename="../ac3CoreDialog.cpp" line="125"/>
         <source>%1 cannot read TrueHD.</source>
         <translation>%1 は TrueHD を読み込めません。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="121"/>
+        <location filename="../ac3CoreDialog.cpp" line="129"/>
         <source>%1 cannot write AC-3.</source>
         <translation>%1 は AC-3 を書き込めません。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="129"/>
+        <location filename="../ac3CoreDialog.cpp" line="137"/>
         <source>ffmpeg was not found beside tsMuxeR or on the PATH.</source>
         <translation>ffmpeg は tsMuxeR と同じ場所にも PATH 上にも見つかりませんでした。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="137"/>
+        <location filename="../ac3CoreDialog.cpp" line="145"/>
         <source>TrueHD track without an AC-3 core</source>
         <translation>AC-3 コアのない TrueHD トラック</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="149"/>
+        <location filename="../ac3CoreDialog.cpp" line="157"/>
         <source>Use an AC-3 track of the file as the core:</source>
         <translation>ファイルの AC-3 トラックをコアとして使用:</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="157"/>
+        <location filename="../ac3CoreDialog.cpp" line="165"/>
         <source>Create an AC-3 core</source>
         <translation>AC-3 コアを作成</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="163"/>
+        <location filename="../ac3CoreDialog.cpp" line="171"/>
         <source>Choose ffmpeg...</source>
         <translation>ffmpeg を選択...</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="170"/>
+        <location filename="../ac3CoreDialog.cpp" line="178"/>
         <source>Continue without a core</source>
         <translation>コアなしで続行</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="189"/>
+        <location filename="../ac3CoreDialog.cpp" line="199"/>
         <source>640 kbit/s, 48 kHz, at most 5.1 channels. Made with %1.</source>
         <translation>640 kbit/s、48 kHz、最大 5.1 チャンネル。%1 で作成します。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="197"/>
+        <location filename="../ac3CoreDialog.cpp" line="206"/>
         <source>Choose ffmpeg</source>
         <translation>ffmpeg を選択</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="229"/>
+        <location filename="../ac3CoreDialog.cpp" line="238"/>
         <source>Creating the AC-3 core</source>
         <translation>AC-3 コアを作成中</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="240"/>
+        <location filename="../ac3CoreDialog.cpp" line="249"/>
         <source>Starting...</source>
         <translation>起動中...</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="297"/>
+        <location filename="../ac3CoreDialog.cpp" line="307"/>
         <source>%1 of %2</source>
         <translation>%1 / %2</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="307"/>
+        <location filename="../ac3CoreDialog.cpp" line="319"/>
         <source>The AC-3 core could not be created.</source>
         <translation>AC-3 コアを作成できませんでした。</translation>
     </message>
     <message>
-        <location filename="../ac3CoreDialog.cpp" line="316"/>
+        <location filename="../ac3CoreDialog.cpp" line="327"/>
         <source>ffmpeg could not be started.</source>
         <translation>ffmpeg を起動できませんでした。</translation>
     </message>
@@ -87,22 +87,22 @@
 <context>
     <name>FontSettingsTableModel</name>
     <message>
-        <location filename="../fontsettingstablemodel.cpp" line="134"/>
+        <location filename="../fontsettingstablemodel.cpp" line="163"/>
         <source>Name:</source>
         <translation>フォント名:</translation>
     </message>
     <message>
-        <location filename="../fontsettingstablemodel.cpp" line="134"/>
+        <location filename="../fontsettingstablemodel.cpp" line="163"/>
         <source>Size:</source>
         <translation>サイズ:</translation>
     </message>
     <message>
-        <location filename="../fontsettingstablemodel.cpp" line="134"/>
+        <location filename="../fontsettingstablemodel.cpp" line="163"/>
         <source>Color:</source>
         <translation>色:</translation>
     </message>
     <message>
-        <location filename="../fontsettingstablemodel.cpp" line="135"/>
+        <location filename="../fontsettingstablemodel.cpp" line="164"/>
         <source>Options:</source>
         <translation>オプション:</translation>
     </message>
@@ -110,2436 +110,2436 @@
 <context>
     <name>LangCodesModel</name>
     <message>
-        <location filename="../lang_codes.cpp" line="33"/>
+        <location filename="../lang_codes.cpp" line="37"/>
         <source>common</source>
         <translation>主要</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="38"/>
+        <location filename="../lang_codes.cpp" line="42"/>
         <source>all</source>
         <translation>すべて</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="65"/>
-        <location filename="../lang_codes.cpp" line="545"/>
+        <location filename="../lang_codes.cpp" line="79"/>
+        <location filename="../lang_codes.cpp" line="559"/>
         <source>Undetermined</source>
         <translation>未定</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="72"/>
-        <location filename="../lang_codes.cpp" line="171"/>
+        <location filename="../lang_codes.cpp" line="86"/>
+        <location filename="../lang_codes.cpp" line="185"/>
         <source>Chinese</source>
         <translation>中国語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="73"/>
-        <location filename="../lang_codes.cpp" line="203"/>
+        <location filename="../lang_codes.cpp" line="87"/>
+        <location filename="../lang_codes.cpp" line="217"/>
         <source>Dutch; Flemish</source>
         <translation>オランダ語・フラマン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="74"/>
-        <location filename="../lang_codes.cpp" line="211"/>
+        <location filename="../lang_codes.cpp" line="88"/>
+        <location filename="../lang_codes.cpp" line="225"/>
         <source>English</source>
         <translation>英語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="75"/>
-        <location filename="../lang_codes.cpp" line="224"/>
+        <location filename="../lang_codes.cpp" line="89"/>
+        <location filename="../lang_codes.cpp" line="238"/>
         <source>Finnish</source>
         <translation>フィンランド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="76"/>
-        <location filename="../lang_codes.cpp" line="227"/>
+        <location filename="../lang_codes.cpp" line="90"/>
+        <location filename="../lang_codes.cpp" line="241"/>
         <source>French</source>
         <translation>フランス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="77"/>
-        <location filename="../lang_codes.cpp" line="242"/>
+        <location filename="../lang_codes.cpp" line="91"/>
+        <location filename="../lang_codes.cpp" line="256"/>
         <source>German</source>
         <translation>ドイツ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="78"/>
-        <location filename="../lang_codes.cpp" line="293"/>
+        <location filename="../lang_codes.cpp" line="92"/>
+        <location filename="../lang_codes.cpp" line="307"/>
         <source>Italian</source>
         <translation>イタリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="79"/>
-        <location filename="../lang_codes.cpp" line="294"/>
+        <location filename="../lang_codes.cpp" line="93"/>
+        <location filename="../lang_codes.cpp" line="308"/>
         <source>Japanese</source>
         <translation>日本語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="80"/>
-        <location filename="../lang_codes.cpp" line="410"/>
+        <location filename="../lang_codes.cpp" line="94"/>
+        <location filename="../lang_codes.cpp" line="424"/>
         <source>Norwegian</source>
         <translation>ノルウェー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="81"/>
-        <location filename="../lang_codes.cpp" line="439"/>
+        <location filename="../lang_codes.cpp" line="95"/>
+        <location filename="../lang_codes.cpp" line="453"/>
         <source>Portuguese</source>
         <translation>ポルトガル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="82"/>
-        <location filename="../lang_codes.cpp" line="453"/>
+        <location filename="../lang_codes.cpp" line="96"/>
+        <location filename="../lang_codes.cpp" line="467"/>
         <source>Russian</source>
         <translation>ロシア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="83"/>
-        <location filename="../lang_codes.cpp" line="498"/>
+        <location filename="../lang_codes.cpp" line="97"/>
+        <location filename="../lang_codes.cpp" line="512"/>
         <source>Spanish; Castilian</source>
         <translation>スペイン語・カスティーリャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="84"/>
-        <location filename="../lang_codes.cpp" line="506"/>
+        <location filename="../lang_codes.cpp" line="98"/>
+        <location filename="../lang_codes.cpp" line="520"/>
         <source>Swedish</source>
         <translation>スウェーデン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="89"/>
+        <location filename="../lang_codes.cpp" line="103"/>
         <source>Abkhazian</source>
         <translation>アブハズ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="90"/>
+        <location filename="../lang_codes.cpp" line="104"/>
         <source>Acehnese, Achinese</source>
         <translation>アチェ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="91"/>
+        <location filename="../lang_codes.cpp" line="105"/>
         <source>Acoli</source>
         <translation>アチョリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="92"/>
+        <location filename="../lang_codes.cpp" line="106"/>
         <source>Adangme</source>
         <translation>アダングメ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="93"/>
+        <location filename="../lang_codes.cpp" line="107"/>
         <source>Adyghe; Adygei</source>
         <translation>アディゲ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="94"/>
+        <location filename="../lang_codes.cpp" line="108"/>
         <source>Afar</source>
         <translation>アファル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="95"/>
+        <location filename="../lang_codes.cpp" line="109"/>
         <source>Afrihili</source>
         <translation>アフリヒリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="96"/>
+        <location filename="../lang_codes.cpp" line="110"/>
         <source>Afrikaans</source>
         <translation>アフリカーンス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="98"/>
+        <location filename="../lang_codes.cpp" line="112"/>
         <source>Ainu</source>
         <translation>アイヌ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="99"/>
+        <location filename="../lang_codes.cpp" line="113"/>
         <source>Akan</source>
         <translation>アカン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="100"/>
+        <location filename="../lang_codes.cpp" line="114"/>
         <source>Akkadian</source>
         <translation>アッカド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="101"/>
+        <location filename="../lang_codes.cpp" line="115"/>
         <source>Albanian</source>
         <translation>アルバニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="102"/>
+        <location filename="../lang_codes.cpp" line="116"/>
         <source>Aleut</source>
         <translation>アレウト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="103"/>
+        <location filename="../lang_codes.cpp" line="117"/>
         <source>Algonquian languages</source>
         <translation>アルゴンキン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="105"/>
+        <location filename="../lang_codes.cpp" line="119"/>
         <source>Amharic</source>
         <translation>アムハラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="106"/>
+        <location filename="../lang_codes.cpp" line="120"/>
         <source>Angika</source>
         <translation>アンギカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="107"/>
+        <location filename="../lang_codes.cpp" line="121"/>
         <source>Apache languages</source>
         <translation>アパッチ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="108"/>
+        <location filename="../lang_codes.cpp" line="122"/>
         <source>Arabic</source>
         <translation>アラビア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="109"/>
+        <location filename="../lang_codes.cpp" line="123"/>
         <source>Aragonese</source>
         <translation>アラゴン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="110"/>
+        <location filename="../lang_codes.cpp" line="124"/>
         <source>Aramaic</source>
         <translation>アラム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="111"/>
+        <location filename="../lang_codes.cpp" line="125"/>
         <source>Arapaho</source>
         <translation>アラパホ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="113"/>
+        <location filename="../lang_codes.cpp" line="127"/>
         <source>Arawak</source>
         <translation>アラワク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="114"/>
+        <location filename="../lang_codes.cpp" line="128"/>
         <source>Armenian</source>
         <translation>アルメニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="115"/>
+        <location filename="../lang_codes.cpp" line="129"/>
         <source>Aromanian; Arumanian; Macedo-Romanian</source>
         <translation>アルーマニア語・マケドルーマニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="117"/>
+        <location filename="../lang_codes.cpp" line="131"/>
         <source>Assamese</source>
         <translation>アッサム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="118"/>
+        <location filename="../lang_codes.cpp" line="132"/>
         <source>Asturian; Bable</source>
         <translation>アストゥリアス語・バブレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="119"/>
+        <location filename="../lang_codes.cpp" line="133"/>
         <source>Athapascan languages</source>
         <translation>アサバスカ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="120"/>
+        <location filename="../lang_codes.cpp" line="134"/>
         <source>Australian languages</source>
         <translation>オーストラリア諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="122"/>
+        <location filename="../lang_codes.cpp" line="136"/>
         <source>Avaric</source>
         <translation>アヴァル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="123"/>
+        <location filename="../lang_codes.cpp" line="137"/>
         <source>Avestan</source>
         <translation>アヴェスタ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="124"/>
+        <location filename="../lang_codes.cpp" line="138"/>
         <source>Awadhi</source>
         <translation>アワディー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="125"/>
+        <location filename="../lang_codes.cpp" line="139"/>
         <source>Aymara</source>
         <translation>アイマラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="126"/>
+        <location filename="../lang_codes.cpp" line="140"/>
         <source>Azerbaijani</source>
         <translation>アゼルバイジャン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="127"/>
+        <location filename="../lang_codes.cpp" line="141"/>
         <source>Balinese</source>
         <translation>バリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="129"/>
+        <location filename="../lang_codes.cpp" line="143"/>
         <source>Baluchi</source>
         <translation>バローチー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="130"/>
+        <location filename="../lang_codes.cpp" line="144"/>
         <source>Bambara</source>
         <translation>バンバラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="131"/>
+        <location filename="../lang_codes.cpp" line="145"/>
         <source>Bamileke languages</source>
         <translation>バミレケ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="132"/>
+        <location filename="../lang_codes.cpp" line="146"/>
         <source>Banda</source>
         <translation>バンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="134"/>
+        <location filename="../lang_codes.cpp" line="148"/>
         <source>Basa</source>
         <translation>バサ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="135"/>
+        <location filename="../lang_codes.cpp" line="149"/>
         <source>Bashkir</source>
         <translation>バシキール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="136"/>
+        <location filename="../lang_codes.cpp" line="150"/>
         <source>Basque</source>
         <translation>バスク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="137"/>
+        <location filename="../lang_codes.cpp" line="151"/>
         <source>Batak (Indonesia)</source>
         <translation>バタク語（インドネシア）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="138"/>
+        <location filename="../lang_codes.cpp" line="152"/>
         <source>Beja</source>
         <translation>ベジャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="139"/>
+        <location filename="../lang_codes.cpp" line="153"/>
         <source>Belarusian</source>
         <translation>ベラルーシ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="140"/>
+        <location filename="../lang_codes.cpp" line="154"/>
         <source>Bemba</source>
         <translation>ベンバ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="141"/>
+        <location filename="../lang_codes.cpp" line="155"/>
         <source>Bengali</source>
         <translation>ベンガル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="143"/>
+        <location filename="../lang_codes.cpp" line="157"/>
         <source>Bhojpuri</source>
         <translation>ボージプリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="144"/>
+        <location filename="../lang_codes.cpp" line="158"/>
         <source>Bihari</source>
         <translation>ビハール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="145"/>
+        <location filename="../lang_codes.cpp" line="159"/>
         <source>Bikol languages</source>
         <translation>ビコール諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="146"/>
+        <location filename="../lang_codes.cpp" line="160"/>
         <source>Bini</source>
         <translation>ビニ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="147"/>
+        <location filename="../lang_codes.cpp" line="161"/>
         <source>Bislama</source>
         <translation>ビスラマ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="148"/>
+        <location filename="../lang_codes.cpp" line="162"/>
         <source>Blin; Bilin</source>
         <translation>ビリン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="149"/>
+        <location filename="../lang_codes.cpp" line="163"/>
         <source>Bosnian</source>
         <translation>ボスニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="151"/>
+        <location filename="../lang_codes.cpp" line="165"/>
         <source>Breton</source>
         <translation>ブルトン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="152"/>
+        <location filename="../lang_codes.cpp" line="166"/>
         <source>Buginese</source>
         <translation>ブギ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="153"/>
+        <location filename="../lang_codes.cpp" line="167"/>
         <source>Bulgarian</source>
         <translation>ブルガリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="154"/>
+        <location filename="../lang_codes.cpp" line="168"/>
         <source>Buriat</source>
         <translation>ブリヤート語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="155"/>
+        <location filename="../lang_codes.cpp" line="169"/>
         <source>Burmese</source>
         <translation>ビルマ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="156"/>
+        <location filename="../lang_codes.cpp" line="170"/>
         <source>Caddo</source>
         <translation>カドー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="158"/>
+        <location filename="../lang_codes.cpp" line="172"/>
         <source>Catalan; Valencian</source>
         <translation>カタルーニャ語・バレンシア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="160"/>
+        <location filename="../lang_codes.cpp" line="174"/>
         <source>Cebuano</source>
         <translation>セブアノ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="163"/>
+        <location filename="../lang_codes.cpp" line="177"/>
         <source>Chagatai</source>
         <translation>チャガタイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="164"/>
+        <location filename="../lang_codes.cpp" line="178"/>
         <source>Chamic languages</source>
         <translation>チャム諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="165"/>
+        <location filename="../lang_codes.cpp" line="179"/>
         <source>Chamorro</source>
         <translation>チャモロ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="166"/>
+        <location filename="../lang_codes.cpp" line="180"/>
         <source>Chechen</source>
         <translation>チェチェン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="167"/>
+        <location filename="../lang_codes.cpp" line="181"/>
         <source>Cherokee</source>
         <translation>チェロキー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="168"/>
+        <location filename="../lang_codes.cpp" line="182"/>
         <source>Cheyenne</source>
         <translation>シャイアン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="169"/>
+        <location filename="../lang_codes.cpp" line="183"/>
         <source>Chibcha</source>
         <translation>チブチャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="170"/>
+        <location filename="../lang_codes.cpp" line="184"/>
         <source>Chichewa; Chewa; Nyanja</source>
         <translation>チチェワ語・チェワ語・ニャンジャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="172"/>
+        <location filename="../lang_codes.cpp" line="186"/>
         <source>Chinook jargon</source>
         <translation>チヌーク混成語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="174"/>
+        <location filename="../lang_codes.cpp" line="188"/>
         <source>Choctaw</source>
         <translation>チョクトー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="175"/>
+        <location filename="../lang_codes.cpp" line="189"/>
         <source>Church Slavonic; Church Slavic; Old Church Slavonic; Old Slavonic; Old Bulgarian</source>
         <translation>教会スラヴ語・古代教会スラヴ語・古代ブルガリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="177"/>
+        <location filename="../lang_codes.cpp" line="191"/>
         <source>Chuukese</source>
         <translation>チューク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="178"/>
+        <location filename="../lang_codes.cpp" line="192"/>
         <source>Chuvash</source>
         <translation>チュヴァシ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="179"/>
+        <location filename="../lang_codes.cpp" line="193"/>
         <source>Coptic</source>
         <translation>コプト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="180"/>
+        <location filename="../lang_codes.cpp" line="194"/>
         <source>Cornish</source>
         <translation>コーンウォール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="181"/>
+        <location filename="../lang_codes.cpp" line="195"/>
         <source>Corsican</source>
         <translation>コルシカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="182"/>
+        <location filename="../lang_codes.cpp" line="196"/>
         <source>Cree</source>
         <translation>クリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="183"/>
+        <location filename="../lang_codes.cpp" line="197"/>
         <source>Creek; Muskogean</source>
         <translation>クリーク語・マスコギ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="188"/>
+        <location filename="../lang_codes.cpp" line="202"/>
         <source>Crimean Tatar (Crimean Turkish)</source>
         <translation>クリミア・タタール語（クリミア・トルコ語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="189"/>
+        <location filename="../lang_codes.cpp" line="203"/>
         <source>Croatian</source>
         <translation>クロアチア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="191"/>
+        <location filename="../lang_codes.cpp" line="205"/>
         <source>Czech</source>
         <translation>チェコ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="192"/>
+        <location filename="../lang_codes.cpp" line="206"/>
         <source>Dakota</source>
         <translation>ダコタ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="193"/>
+        <location filename="../lang_codes.cpp" line="207"/>
         <source>Danish</source>
         <translation>デンマーク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="194"/>
+        <location filename="../lang_codes.cpp" line="208"/>
         <source>Dargwa</source>
         <translation>ダルグワ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="196"/>
+        <location filename="../lang_codes.cpp" line="210"/>
         <source>Delaware</source>
         <translation>デラウェア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="197"/>
+        <location filename="../lang_codes.cpp" line="211"/>
         <source>Dinka</source>
         <translation>ディンカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="198"/>
+        <location filename="../lang_codes.cpp" line="212"/>
         <source>Divehi; Dhivehi; Maldivian</source>
         <translation>ディベヒ語（モルディブ語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="199"/>
+        <location filename="../lang_codes.cpp" line="213"/>
         <source>Dogri</source>
         <translation>ドーグリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="200"/>
+        <location filename="../lang_codes.cpp" line="214"/>
         <source>Dogrib</source>
         <translation>ドグリブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="202"/>
+        <location filename="../lang_codes.cpp" line="216"/>
         <source>Duala</source>
         <translation>ドゥアラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="204"/>
+        <location filename="../lang_codes.cpp" line="218"/>
         <source>Dutch, Middle (ca. 1050-1350)</source>
         <translation>中期オランダ語（1050～1350年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="205"/>
+        <location filename="../lang_codes.cpp" line="219"/>
         <source>Dyula</source>
         <translation>ジュラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="206"/>
+        <location filename="../lang_codes.cpp" line="220"/>
         <source>Dzongkha</source>
         <translation>ゾンカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="207"/>
+        <location filename="../lang_codes.cpp" line="221"/>
         <source>Efik</source>
         <translation>エフィク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="208"/>
+        <location filename="../lang_codes.cpp" line="222"/>
         <source>Egyptian (Ancient)</source>
         <translation>古代エジプト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="209"/>
+        <location filename="../lang_codes.cpp" line="223"/>
         <source>Ekajuk</source>
         <translation>エカジュク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="210"/>
+        <location filename="../lang_codes.cpp" line="224"/>
         <source>Elamite</source>
         <translation>エラム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="212"/>
+        <location filename="../lang_codes.cpp" line="226"/>
         <source>English, Middle (ca. 1100-1500)</source>
         <translation>中英語（1100～1500年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="213"/>
+        <location filename="../lang_codes.cpp" line="227"/>
         <source>English, Old (ca. 450-1100)</source>
         <translation>古英語（450～1100年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="214"/>
+        <location filename="../lang_codes.cpp" line="228"/>
         <source>Erzya</source>
         <translation>エルジャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="215"/>
+        <location filename="../lang_codes.cpp" line="229"/>
         <source>Esperanto</source>
         <translation>エスペラント</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="216"/>
+        <location filename="../lang_codes.cpp" line="230"/>
         <source>Estonian</source>
         <translation>エストニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="217"/>
+        <location filename="../lang_codes.cpp" line="231"/>
         <source>Ewe</source>
         <translation>エウェ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="218"/>
+        <location filename="../lang_codes.cpp" line="232"/>
         <source>Ewondo</source>
         <translation>エウォンド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="219"/>
+        <location filename="../lang_codes.cpp" line="233"/>
         <source>Fang</source>
         <translation>ファン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="220"/>
+        <location filename="../lang_codes.cpp" line="234"/>
         <source>Fanti</source>
         <translation>ファンティ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="221"/>
+        <location filename="../lang_codes.cpp" line="235"/>
         <source>Faroese</source>
         <translation>フェロー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="222"/>
+        <location filename="../lang_codes.cpp" line="236"/>
         <source>Fijian</source>
         <translation>フィジー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="223"/>
+        <location filename="../lang_codes.cpp" line="237"/>
         <source>Filipino</source>
         <translation>フィリピノ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="226"/>
+        <location filename="../lang_codes.cpp" line="240"/>
         <source>Fon</source>
         <translation>フォン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="228"/>
+        <location filename="../lang_codes.cpp" line="242"/>
         <source>French, Middle (ca. 1400-1600)</source>
         <translation>中期フランス語（1400～1600年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="229"/>
+        <location filename="../lang_codes.cpp" line="243"/>
         <source>French, Old (842-ca. 1400)</source>
         <translation>古フランス語（842～1400年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="230"/>
+        <location filename="../lang_codes.cpp" line="244"/>
         <source>Frisian, Eastern</source>
         <translation>東フリジア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="231"/>
+        <location filename="../lang_codes.cpp" line="245"/>
         <source>Frisian, Northern</source>
         <translation>北フリジア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="232"/>
+        <location filename="../lang_codes.cpp" line="246"/>
         <source>Frisian, Western</source>
         <translation>西フリジア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="233"/>
+        <location filename="../lang_codes.cpp" line="247"/>
         <source>Friulian</source>
         <translation>フリウリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="234"/>
+        <location filename="../lang_codes.cpp" line="248"/>
         <source>Fulah</source>
         <translation>フラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="235"/>
+        <location filename="../lang_codes.cpp" line="249"/>
         <source>Ga</source>
         <translation>ガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="236"/>
+        <location filename="../lang_codes.cpp" line="250"/>
         <source>Galician</source>
         <translation>ガリシア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="237"/>
+        <location filename="../lang_codes.cpp" line="251"/>
         <source>Ganda</source>
         <translation>ガンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="238"/>
+        <location filename="../lang_codes.cpp" line="252"/>
         <source>Gayo</source>
         <translation>ガヨ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="239"/>
+        <location filename="../lang_codes.cpp" line="253"/>
         <source>Gbaya</source>
         <translation>グバヤ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="240"/>
+        <location filename="../lang_codes.cpp" line="254"/>
         <source>Ge&apos;ez</source>
         <translation>ゲエズ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="241"/>
+        <location filename="../lang_codes.cpp" line="255"/>
         <source>Georgian</source>
         <translation>ジョージア語（グルジア語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="243"/>
+        <location filename="../lang_codes.cpp" line="257"/>
         <source>German, Alemannic</source>
         <translation>アレマン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="244"/>
+        <location filename="../lang_codes.cpp" line="258"/>
         <source>German, Low; Low German; Saxon, Low; Low Saxon</source>
         <translation>低地ドイツ語・低地ザクセン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="245"/>
+        <location filename="../lang_codes.cpp" line="259"/>
         <source>German, Middle High (ca. 1050-1500)</source>
         <translation>中高ドイツ語（1050～1500年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="246"/>
+        <location filename="../lang_codes.cpp" line="260"/>
         <source>German, Old High (ca. 750-1050)</source>
         <translation>古高ドイツ語（750～1050年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="248"/>
+        <location filename="../lang_codes.cpp" line="262"/>
         <source>Gilbertese; Kiribati</source>
         <translation>ギルバート語・キリバス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="249"/>
+        <location filename="../lang_codes.cpp" line="263"/>
         <source>Gondi</source>
         <translation>ゴーンディー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="250"/>
+        <location filename="../lang_codes.cpp" line="264"/>
         <source>Gorontalo</source>
         <translation>ゴロンタロ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="251"/>
+        <location filename="../lang_codes.cpp" line="265"/>
         <source>Gothic</source>
         <translation>ゴート語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="252"/>
+        <location filename="../lang_codes.cpp" line="266"/>
         <source>Grebo</source>
         <translation>グレボ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="253"/>
+        <location filename="../lang_codes.cpp" line="267"/>
         <source>Greek, Ancient (to 1453)</source>
         <translation>古代ギリシャ語（1453年まで）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="254"/>
+        <location filename="../lang_codes.cpp" line="268"/>
         <source>Greek, Modern (1453)</source>
         <translation>現代ギリシャ語（1453年以降）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="255"/>
+        <location filename="../lang_codes.cpp" line="269"/>
         <source>Greenlandic; Kalaallisut</source>
         <translation>グリーンランド語、カラーリット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="256"/>
+        <location filename="../lang_codes.cpp" line="270"/>
         <source>Guarani</source>
         <translation>グアラニー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="257"/>
+        <location filename="../lang_codes.cpp" line="271"/>
         <source>Gujarati</source>
         <translation>グジャラート語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="258"/>
+        <location filename="../lang_codes.cpp" line="272"/>
         <source>Gwich&apos;in</source>
         <translation>グウィッチン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="259"/>
+        <location filename="../lang_codes.cpp" line="273"/>
         <source>Haida</source>
         <translation>ハイダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="260"/>
+        <location filename="../lang_codes.cpp" line="274"/>
         <source>Haitian Creole; Haitian</source>
         <translation>ハイチ・クレオール語、ハイチ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="261"/>
+        <location filename="../lang_codes.cpp" line="275"/>
         <source>Hausa</source>
         <translation>ハウサ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="262"/>
+        <location filename="../lang_codes.cpp" line="276"/>
         <source>Hawaiian</source>
         <translation>ハワイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="263"/>
+        <location filename="../lang_codes.cpp" line="277"/>
         <source>Hebrew</source>
         <translation>ヘブライ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="264"/>
+        <location filename="../lang_codes.cpp" line="278"/>
         <source>Herero</source>
         <translation>ヘレロ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="265"/>
+        <location filename="../lang_codes.cpp" line="279"/>
         <source>Hiligaynon</source>
         <translation>ヒリガイノン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="266"/>
+        <location filename="../lang_codes.cpp" line="280"/>
         <source>Himachali</source>
         <translation>ヒマーチャリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="267"/>
+        <location filename="../lang_codes.cpp" line="281"/>
         <source>Hindi</source>
         <translation>ヒンディー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="268"/>
+        <location filename="../lang_codes.cpp" line="282"/>
         <source>Hiri Motu</source>
         <translation>ヒリモツ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="269"/>
+        <location filename="../lang_codes.cpp" line="283"/>
         <source>Hittite</source>
         <translation>ヒッタイト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="270"/>
+        <location filename="../lang_codes.cpp" line="284"/>
         <source>Hmong</source>
         <translation>フモン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="271"/>
+        <location filename="../lang_codes.cpp" line="285"/>
         <source>Hungarian</source>
         <translation>ハンガリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="272"/>
+        <location filename="../lang_codes.cpp" line="286"/>
         <source>Hupa</source>
         <translation>フパ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="273"/>
+        <location filename="../lang_codes.cpp" line="287"/>
         <source>Iban</source>
         <translation>イバン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="274"/>
+        <location filename="../lang_codes.cpp" line="288"/>
         <source>Icelandic</source>
         <translation>アイスランド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="275"/>
+        <location filename="../lang_codes.cpp" line="289"/>
         <source>Ido</source>
         <translation>イド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="276"/>
+        <location filename="../lang_codes.cpp" line="290"/>
         <source>Igbo</source>
         <translation>イボ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="277"/>
+        <location filename="../lang_codes.cpp" line="291"/>
         <source>Ijo</source>
         <translation>イジョ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="278"/>
+        <location filename="../lang_codes.cpp" line="292"/>
         <source>Iloko</source>
         <translation>イロカノ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="279"/>
+        <location filename="../lang_codes.cpp" line="293"/>
         <source>Inari Sami</source>
         <translation>イナリ・サーミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="282"/>
+        <location filename="../lang_codes.cpp" line="296"/>
         <source>Indonesian</source>
         <translation>インドネシア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="283"/>
+        <location filename="../lang_codes.cpp" line="297"/>
         <source>Ingush</source>
         <translation>イングーシ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="284"/>
+        <location filename="../lang_codes.cpp" line="298"/>
         <source>Interlingua (International Auxiliary Language Association)</source>
         <translation>インターリングア（国際補助語協会）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="285"/>
+        <location filename="../lang_codes.cpp" line="299"/>
         <source>Interlingue</source>
         <translation>インターリングエ</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="286"/>
+        <location filename="../lang_codes.cpp" line="300"/>
         <source>Inuktitut</source>
         <translation>イヌクティトゥット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="287"/>
+        <location filename="../lang_codes.cpp" line="301"/>
         <source>Inupiaq</source>
         <translation>イヌピアック語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="288"/>
+        <location filename="../lang_codes.cpp" line="302"/>
         <source>Iranian (Other)</source>
         <translation>イラン諸語（その他）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="289"/>
+        <location filename="../lang_codes.cpp" line="303"/>
         <source>Irish</source>
         <translation>アイルランド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="290"/>
+        <location filename="../lang_codes.cpp" line="304"/>
         <source>Irish, Middle (900-1200)</source>
         <translation>中期アイルランド語（900年～1200年）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="291"/>
+        <location filename="../lang_codes.cpp" line="305"/>
         <source>Irish, Old (to 900)</source>
         <translation>古アイルランド語（900年まで）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="292"/>
+        <location filename="../lang_codes.cpp" line="306"/>
         <source>Iroquoian languages</source>
         <translation>イロコイ語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="295"/>
+        <location filename="../lang_codes.cpp" line="309"/>
         <source>Javanese</source>
         <translation>ジャワ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="296"/>
+        <location filename="../lang_codes.cpp" line="310"/>
         <source>Judeo-Arabic</source>
         <translation>ユダヤ・アラビア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="297"/>
+        <location filename="../lang_codes.cpp" line="311"/>
         <source>Judeo-Persian</source>
         <translation>ユダヤ・ペルシャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="298"/>
+        <location filename="../lang_codes.cpp" line="312"/>
         <source>Kabardian</source>
         <translation>カバルド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="299"/>
+        <location filename="../lang_codes.cpp" line="313"/>
         <source>Kabyle</source>
         <translation>カビル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="300"/>
+        <location filename="../lang_codes.cpp" line="314"/>
         <source>Kachin</source>
         <translation>カチン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="301"/>
+        <location filename="../lang_codes.cpp" line="315"/>
         <source>Kalmyk; Oirat</source>
         <translation>カルムイク語、オイラト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="302"/>
+        <location filename="../lang_codes.cpp" line="316"/>
         <source>Kamba</source>
         <translation>カンバ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="303"/>
+        <location filename="../lang_codes.cpp" line="317"/>
         <source>Kannada</source>
         <translation>カンナダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="304"/>
+        <location filename="../lang_codes.cpp" line="318"/>
         <source>Kanuri</source>
         <translation>カヌリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="305"/>
+        <location filename="../lang_codes.cpp" line="319"/>
         <source>Karachay-Balkar</source>
         <translation>カラチャイ・バルカル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="306"/>
+        <location filename="../lang_codes.cpp" line="320"/>
         <source>Kara-Kalpak</source>
         <translation>カラカルパク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="307"/>
+        <location filename="../lang_codes.cpp" line="321"/>
         <source>Karelian</source>
         <translation>カレリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="308"/>
+        <location filename="../lang_codes.cpp" line="322"/>
         <source>Karen</source>
         <translation>カレン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="309"/>
+        <location filename="../lang_codes.cpp" line="323"/>
         <source>Kashmiri</source>
         <translation>カシミール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="310"/>
+        <location filename="../lang_codes.cpp" line="324"/>
         <source>Kashubian</source>
         <translation>カシューブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="311"/>
+        <location filename="../lang_codes.cpp" line="325"/>
         <source>Kawi</source>
         <translation>カウィ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="312"/>
+        <location filename="../lang_codes.cpp" line="326"/>
         <source>Kazakh</source>
         <translation>カザフ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="313"/>
+        <location filename="../lang_codes.cpp" line="327"/>
         <source>Khasi</source>
         <translation>カシ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="314"/>
+        <location filename="../lang_codes.cpp" line="328"/>
         <source>Khmer</source>
         <translation>クメール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="97"/>
+        <location filename="../lang_codes.cpp" line="111"/>
         <source>Afro-Asiatic languages</source>
         <translation>アフロ・アジア語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="104"/>
+        <location filename="../lang_codes.cpp" line="118"/>
         <source>Altaic languages</source>
         <translation>アルタイ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="112"/>
+        <location filename="../lang_codes.cpp" line="126"/>
         <source>Araucanian, Mapuche</source>
         <translation>アラウカン語、マプチェ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="116"/>
+        <location filename="../lang_codes.cpp" line="130"/>
         <source>Artificial languages</source>
         <translation>人工言語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="121"/>
+        <location filename="../lang_codes.cpp" line="135"/>
         <source>Austronesian languages</source>
         <translation>オーストロネシア語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="128"/>
+        <location filename="../lang_codes.cpp" line="142"/>
         <source>Baltic languages</source>
         <translation>バルト諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="133"/>
+        <location filename="../lang_codes.cpp" line="147"/>
         <source>Bantu languages</source>
         <translation>バントゥー諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="142"/>
+        <location filename="../lang_codes.cpp" line="156"/>
         <source>Berber languages</source>
         <translation>ベルベル諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="150"/>
+        <location filename="../lang_codes.cpp" line="164"/>
         <source>Braj</source>
         <translation>ブラジ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="157"/>
+        <location filename="../lang_codes.cpp" line="171"/>
         <source>Carib, Galibi</source>
         <translation>カリブ語、ガリビ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="159"/>
+        <location filename="../lang_codes.cpp" line="173"/>
         <source>Caucasian languages</source>
         <translation>コーカサス諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="161"/>
+        <location filename="../lang_codes.cpp" line="175"/>
         <source>Celtic languages</source>
         <translation>ケルト諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="162"/>
+        <location filename="../lang_codes.cpp" line="176"/>
         <source>Central American Indian languages</source>
         <translation>中央アメリカ・インディアン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="173"/>
+        <location filename="../lang_codes.cpp" line="187"/>
         <source>Chipewyan, Dene Suline</source>
         <translation>チペワイアン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="184"/>
+        <location filename="../lang_codes.cpp" line="198"/>
         <source>Creoles and Pidgins languages</source>
         <translation>クレオール語・ピジン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="185"/>
+        <location filename="../lang_codes.cpp" line="199"/>
         <source>Creoles and Pidgins, English-based languages</source>
         <translation>クレオール語・ピジン語（英語系）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="186"/>
+        <location filename="../lang_codes.cpp" line="200"/>
         <source>Creoles and Pidgins, French-based languages</source>
         <translation>クレオール語・ピジン語（フランス語系）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="187"/>
+        <location filename="../lang_codes.cpp" line="201"/>
         <source>Creoles and Pidgins, Portuguese-based languages</source>
         <translation>クレオール語・ピジン語（ポルトガル語系）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="190"/>
+        <location filename="../lang_codes.cpp" line="204"/>
         <source>Cushitic languages</source>
         <translation>クシ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="195"/>
+        <location filename="../lang_codes.cpp" line="209"/>
         <source>Dayak languages</source>
         <translation>ダヤク諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="201"/>
+        <location filename="../lang_codes.cpp" line="215"/>
         <source>Dravidian languages</source>
         <translation>ドラヴィダ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="225"/>
+        <location filename="../lang_codes.cpp" line="239"/>
         <source>Finno-Ugrian languages</source>
         <translation>フィン・ウゴル諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="247"/>
+        <location filename="../lang_codes.cpp" line="261"/>
         <source>Germanic languages</source>
         <translation>ゲルマン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="280"/>
+        <location filename="../lang_codes.cpp" line="294"/>
         <source>Indic languages</source>
         <translation>インド諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="281"/>
+        <location filename="../lang_codes.cpp" line="295"/>
         <source>Indo-European languages</source>
         <translation>インド・ヨーロッパ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="315"/>
+        <location filename="../lang_codes.cpp" line="329"/>
         <source>Khoisan languages</source>
         <translation>コイサン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="316"/>
+        <location filename="../lang_codes.cpp" line="330"/>
         <source>Khotanese</source>
         <translation>コータン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="317"/>
+        <location filename="../lang_codes.cpp" line="331"/>
         <source>Kikuyu</source>
         <translation>キクユ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="318"/>
+        <location filename="../lang_codes.cpp" line="332"/>
         <source>Kimbundu</source>
         <translation>キンブンドゥ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="319"/>
+        <location filename="../lang_codes.cpp" line="333"/>
         <source>Kinyarwanda</source>
         <translation>キニヤルワンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="320"/>
+        <location filename="../lang_codes.cpp" line="334"/>
         <source>Kirghiz</source>
         <translation>キルギス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="321"/>
+        <location filename="../lang_codes.cpp" line="335"/>
         <source>Klingon</source>
         <translation>クリンゴン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="322"/>
+        <location filename="../lang_codes.cpp" line="336"/>
         <source>Komi</source>
         <translation>コミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="323"/>
+        <location filename="../lang_codes.cpp" line="337"/>
         <source>Kongo</source>
         <translation>コンゴ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="324"/>
+        <location filename="../lang_codes.cpp" line="338"/>
         <source>Konkani</source>
         <translation>コンカニ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="325"/>
+        <location filename="../lang_codes.cpp" line="339"/>
         <source>Korean</source>
         <translation>韓国語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="326"/>
+        <location filename="../lang_codes.cpp" line="340"/>
         <source>Kosraean</source>
         <translation>コスラエ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="327"/>
+        <location filename="../lang_codes.cpp" line="341"/>
         <source>Kpelle</source>
         <translation>クペレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="328"/>
+        <location filename="../lang_codes.cpp" line="342"/>
         <source>Kru</source>
         <translation>クルー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="329"/>
+        <location filename="../lang_codes.cpp" line="343"/>
         <source>Kuanyama; Kwanyama</source>
         <translation>クワニャマ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="330"/>
+        <location filename="../lang_codes.cpp" line="344"/>
         <source>Kumyk</source>
         <translation>クムク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="331"/>
+        <location filename="../lang_codes.cpp" line="345"/>
         <source>Kurdish</source>
         <translation>クルド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="332"/>
+        <location filename="../lang_codes.cpp" line="346"/>
         <source>Kurukh</source>
         <translation>クルク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="333"/>
+        <location filename="../lang_codes.cpp" line="347"/>
         <source>Kutenai</source>
         <translation>クテナイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="334"/>
+        <location filename="../lang_codes.cpp" line="348"/>
         <source>Ladino</source>
         <translation>ラディノ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="335"/>
+        <location filename="../lang_codes.cpp" line="349"/>
         <source>Lahnda</source>
         <translation>ラフンダー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="336"/>
+        <location filename="../lang_codes.cpp" line="350"/>
         <source>Lamba</source>
         <translation>ランバ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="337"/>
+        <location filename="../lang_codes.cpp" line="351"/>
         <source>Lao</source>
         <translation>ラオ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="338"/>
+        <location filename="../lang_codes.cpp" line="352"/>
         <source>Latin</source>
         <translation>ラテン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="339"/>
+        <location filename="../lang_codes.cpp" line="353"/>
         <source>Latvian</source>
         <translation>ラトビア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="340"/>
+        <location filename="../lang_codes.cpp" line="354"/>
         <source>Lezghian</source>
         <translation>レズギ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="341"/>
+        <location filename="../lang_codes.cpp" line="355"/>
         <source>Limburgish; Limburger; Limburgan</source>
         <translation>リンブルフ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="342"/>
+        <location filename="../lang_codes.cpp" line="356"/>
         <source>Lingala</source>
         <translation>リンガラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="343"/>
+        <location filename="../lang_codes.cpp" line="357"/>
         <source>Lithuanian</source>
         <translation>リトアニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="344"/>
+        <location filename="../lang_codes.cpp" line="358"/>
         <source>Lojban</source>
         <translation>ロジバン</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="345"/>
+        <location filename="../lang_codes.cpp" line="359"/>
         <source>Lozi</source>
         <translation>ロジ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="346"/>
+        <location filename="../lang_codes.cpp" line="360"/>
         <source>Luba-Katanga</source>
         <translation>ルバ・カタンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="347"/>
+        <location filename="../lang_codes.cpp" line="361"/>
         <source>Luba-Lulua</source>
         <translation>ルバ・ルルア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="348"/>
+        <location filename="../lang_codes.cpp" line="362"/>
         <source>Luise-o</source>
         <translation>ルイセーニョ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="349"/>
+        <location filename="../lang_codes.cpp" line="363"/>
         <source>Lule Sami</source>
         <translation>ルレ・サーミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="350"/>
+        <location filename="../lang_codes.cpp" line="364"/>
         <source>Lunda</source>
         <translation>ルンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="351"/>
+        <location filename="../lang_codes.cpp" line="365"/>
         <source>Luo (Kenya and Tanzania)</source>
         <translation>ルオ語（ケニア・タンザニア）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="352"/>
+        <location filename="../lang_codes.cpp" line="366"/>
         <source>Lushai</source>
         <translation>ルシャイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="353"/>
+        <location filename="../lang_codes.cpp" line="367"/>
         <source>Luxembourgish; Letzeburgesch</source>
         <translation>ルクセンブルク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="354"/>
+        <location filename="../lang_codes.cpp" line="368"/>
         <source>Macedonian</source>
         <translation>マケドニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="355"/>
+        <location filename="../lang_codes.cpp" line="369"/>
         <source>Madurese</source>
         <translation>マドゥラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="356"/>
+        <location filename="../lang_codes.cpp" line="370"/>
         <source>Magahi</source>
         <translation>マガヒー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="357"/>
+        <location filename="../lang_codes.cpp" line="371"/>
         <source>Maithili</source>
         <translation>マイティリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="358"/>
+        <location filename="../lang_codes.cpp" line="372"/>
         <source>Makasar</source>
         <translation>マカッサル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="359"/>
+        <location filename="../lang_codes.cpp" line="373"/>
         <source>Malagasy</source>
         <translation>マダガスカル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="360"/>
+        <location filename="../lang_codes.cpp" line="374"/>
         <source>Malay</source>
         <translation>マレー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="361"/>
+        <location filename="../lang_codes.cpp" line="375"/>
         <source>Malayalam</source>
         <translation>マラヤーラム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="362"/>
+        <location filename="../lang_codes.cpp" line="376"/>
         <source>Maltese</source>
         <translation>マルタ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="363"/>
+        <location filename="../lang_codes.cpp" line="377"/>
         <source>Manchu</source>
         <translation>満州語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="364"/>
+        <location filename="../lang_codes.cpp" line="378"/>
         <source>Mandar</source>
         <translation>マンダル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="365"/>
+        <location filename="../lang_codes.cpp" line="379"/>
         <source>Mandingo</source>
         <translation>マンディンゴ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="366"/>
+        <location filename="../lang_codes.cpp" line="380"/>
         <source>Manipuri</source>
         <translation>マニプリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="367"/>
+        <location filename="../lang_codes.cpp" line="381"/>
         <source>Manobo languages</source>
         <translation>マノボ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="368"/>
+        <location filename="../lang_codes.cpp" line="382"/>
         <source>Manx</source>
         <translation>マン島語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="369"/>
+        <location filename="../lang_codes.cpp" line="383"/>
         <source>Maori</source>
         <translation>マオリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="370"/>
+        <location filename="../lang_codes.cpp" line="384"/>
         <source>Marathi</source>
         <translation>マラーティー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="371"/>
+        <location filename="../lang_codes.cpp" line="385"/>
         <source>Mari</source>
         <translation>マリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="372"/>
+        <location filename="../lang_codes.cpp" line="386"/>
         <source>Marshallese</source>
         <translation>マーシャル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="373"/>
+        <location filename="../lang_codes.cpp" line="387"/>
         <source>Marwari</source>
         <translation>マールワーリー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="374"/>
+        <location filename="../lang_codes.cpp" line="388"/>
         <source>Masai</source>
         <translation>マサイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="375"/>
+        <location filename="../lang_codes.cpp" line="389"/>
         <source>Mayan languages</source>
         <translation>マヤ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="376"/>
+        <location filename="../lang_codes.cpp" line="390"/>
         <source>Mende</source>
         <translation>メンデ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="377"/>
+        <location filename="../lang_codes.cpp" line="391"/>
         <source>Mi&apos;kmaq; Micmac</source>
         <translation>ミクマク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="378"/>
+        <location filename="../lang_codes.cpp" line="392"/>
         <source>Minangkabau</source>
         <translation>ミナンカバウ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="379"/>
+        <location filename="../lang_codes.cpp" line="393"/>
         <source>Miscellaneous</source>
         <translation>その他の言語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="380"/>
+        <location filename="../lang_codes.cpp" line="394"/>
         <source>Mirandese</source>
         <translation>ミランダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="381"/>
+        <location filename="../lang_codes.cpp" line="395"/>
         <source>Mohawk</source>
         <translation>モホーク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="382"/>
+        <location filename="../lang_codes.cpp" line="396"/>
         <source>Moksha</source>
         <translation>モクシャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="383"/>
+        <location filename="../lang_codes.cpp" line="397"/>
         <source>Mon-Khmer languages</source>
         <translation>モン・クメール諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="402"/>
+        <location filename="../lang_codes.cpp" line="416"/>
         <source>Niger-Kordofanian languages</source>
         <translation>ニジェール・コルドファン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="403"/>
+        <location filename="../lang_codes.cpp" line="417"/>
         <source>Nilo-Saharan languages</source>
         <translation>ナイル・サハラ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="408"/>
+        <location filename="../lang_codes.cpp" line="422"/>
         <source>North American Indian languages</source>
         <translation>北米インディアン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="432"/>
+        <location filename="../lang_codes.cpp" line="446"/>
         <source>Papuan languages</source>
         <translation>パプア諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="435"/>
+        <location filename="../lang_codes.cpp" line="449"/>
         <source>Philippine languages</source>
         <translation>フィリピン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="449"/>
+        <location filename="../lang_codes.cpp" line="463"/>
         <source>Romance languages</source>
         <translation>ロマンス諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="456"/>
+        <location filename="../lang_codes.cpp" line="470"/>
         <source>Sami languages</source>
         <translation>サーミ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="467"/>
+        <location filename="../lang_codes.cpp" line="481"/>
         <source>Semitic languages</source>
         <translation>セム諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="479"/>
+        <location filename="../lang_codes.cpp" line="493"/>
         <source>Sino-Tibetan languages</source>
         <translation>シナ・チベット諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="483"/>
+        <location filename="../lang_codes.cpp" line="497"/>
         <source>Slavic languages</source>
         <translation>スラブ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="495"/>
+        <location filename="../lang_codes.cpp" line="509"/>
         <source>South American Indian languages</source>
         <translation>南米インディアン諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="511"/>
+        <location filename="../lang_codes.cpp" line="525"/>
         <source>Tai languages</source>
         <translation>タイ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="384"/>
+        <location filename="../lang_codes.cpp" line="398"/>
         <source>Mongo</source>
         <translation>モンゴ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="385"/>
+        <location filename="../lang_codes.cpp" line="399"/>
         <source>Mongolian</source>
         <translation>モンゴル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="386"/>
+        <location filename="../lang_codes.cpp" line="400"/>
         <source>Montenegrin</source>
         <translation>モンテネグロ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="387"/>
+        <location filename="../lang_codes.cpp" line="401"/>
         <source>Moroccan Tamazight</source>
         <translation>モロッコ・タマジクト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="388"/>
+        <location filename="../lang_codes.cpp" line="402"/>
         <source>Mossi</source>
         <translation>モシ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="389"/>
+        <location filename="../lang_codes.cpp" line="403"/>
         <source>Multiple languages</source>
         <translation>複数言語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="390"/>
+        <location filename="../lang_codes.cpp" line="404"/>
         <source>Munda languages</source>
         <translation>ムンダ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="391"/>
+        <location filename="../lang_codes.cpp" line="405"/>
         <source>Nahuatl</source>
         <translation>ナワトル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="392"/>
+        <location filename="../lang_codes.cpp" line="406"/>
         <source>Nauruan</source>
         <translation>ナウル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="393"/>
+        <location filename="../lang_codes.cpp" line="407"/>
         <source>Navajo; Navaho</source>
         <translation>ナバホ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="394"/>
+        <location filename="../lang_codes.cpp" line="408"/>
         <source>Ndebele, North</source>
         <translation>北ンデベレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="395"/>
+        <location filename="../lang_codes.cpp" line="409"/>
         <source>Ndebele, South</source>
         <translation>南ンデベレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="396"/>
+        <location filename="../lang_codes.cpp" line="410"/>
         <source>Ndonga</source>
         <translation>ンドンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="397"/>
+        <location filename="../lang_codes.cpp" line="411"/>
         <source>Neapolitan</source>
         <translation>ナポリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="398"/>
+        <location filename="../lang_codes.cpp" line="412"/>
         <source>Nepal Bhasa; Newari</source>
         <translation>ネワール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="399"/>
+        <location filename="../lang_codes.cpp" line="413"/>
         <source>Nepali</source>
         <translation>ネパール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="400"/>
+        <location filename="../lang_codes.cpp" line="414"/>
         <source>Newari Classical; Newari Old; Nepal Bhasa Classical</source>
         <translation>古典ネワール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="401"/>
+        <location filename="../lang_codes.cpp" line="415"/>
         <source>Nias</source>
         <translation>ニアス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="404"/>
+        <location filename="../lang_codes.cpp" line="418"/>
         <source>Niuean</source>
         <translation>ニウエ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="405"/>
+        <location filename="../lang_codes.cpp" line="419"/>
         <source>N&apos;Ko</source>
         <translation>ンコ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="406"/>
+        <location filename="../lang_codes.cpp" line="420"/>
         <source>Nogai</source>
         <translation>ノガイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="407"/>
+        <location filename="../lang_codes.cpp" line="421"/>
         <source>Norse, Old</source>
         <translation>古ノルド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="409"/>
+        <location filename="../lang_codes.cpp" line="423"/>
         <source>Northern Sami</source>
         <translation>北サーミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="411"/>
+        <location filename="../lang_codes.cpp" line="425"/>
         <source>Norwegian Bokmål</source>
         <translation>ノルウェー語（ブークモール）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="412"/>
+        <location filename="../lang_codes.cpp" line="426"/>
         <source>Norwegian Nynorsk</source>
         <translation>ノルウェー語（ニーノシュク）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="413"/>
+        <location filename="../lang_codes.cpp" line="427"/>
         <source>Nubian languages</source>
         <translation>ヌビア諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="414"/>
+        <location filename="../lang_codes.cpp" line="428"/>
         <source>Nyamwezi</source>
         <translation>ニャムウェジ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="415"/>
+        <location filename="../lang_codes.cpp" line="429"/>
         <source>Nyankole</source>
         <translation>ニャンコーレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="416"/>
+        <location filename="../lang_codes.cpp" line="430"/>
         <source>Nyoro</source>
         <translation>ニョロ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="417"/>
+        <location filename="../lang_codes.cpp" line="431"/>
         <source>Nzima</source>
         <translation>ンゼマ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="418"/>
+        <location filename="../lang_codes.cpp" line="432"/>
         <source>Occitan (post 1500); Provençal</source>
         <translation>オック語（1500年以降）、プロヴァンス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="419"/>
+        <location filename="../lang_codes.cpp" line="433"/>
         <source>Ojibwa, Anishinaabe languages</source>
         <translation>オジブワ語（アニシナアベ諸語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="420"/>
+        <location filename="../lang_codes.cpp" line="434"/>
         <source>Oriya</source>
         <translation>オリヤー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="421"/>
+        <location filename="../lang_codes.cpp" line="435"/>
         <source>Oromo</source>
         <translation>オロモ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="422"/>
+        <location filename="../lang_codes.cpp" line="436"/>
         <source>Osage</source>
         <translation>オセージ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="423"/>
+        <location filename="../lang_codes.cpp" line="437"/>
         <source>Ossetian; Ossetic</source>
         <translation>オセット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="424"/>
+        <location filename="../lang_codes.cpp" line="438"/>
         <source>Otomian languages</source>
         <translation>オトミ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="425"/>
+        <location filename="../lang_codes.cpp" line="439"/>
         <source>Ottoman Turkish (1500-1928)</source>
         <translation>オスマントルコ語（1500-1928）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="426"/>
+        <location filename="../lang_codes.cpp" line="440"/>
         <source>Pahlavi (Middle Persian)</source>
         <translation>パフラヴィー語（中期ペルシア語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="427"/>
+        <location filename="../lang_codes.cpp" line="441"/>
         <source>Palauan</source>
         <translation>パラオ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="428"/>
+        <location filename="../lang_codes.cpp" line="442"/>
         <source>Pali</source>
         <translation>パーリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="429"/>
+        <location filename="../lang_codes.cpp" line="443"/>
         <source>Pampanga</source>
         <translation>パンパンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="430"/>
+        <location filename="../lang_codes.cpp" line="444"/>
         <source>Pangasinan</source>
         <translation>パンガシナン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="431"/>
+        <location filename="../lang_codes.cpp" line="445"/>
         <source>Papiamento</source>
         <translation>パピアメント語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="433"/>
+        <location filename="../lang_codes.cpp" line="447"/>
         <source>Persian</source>
         <translation>ペルシア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="434"/>
+        <location filename="../lang_codes.cpp" line="448"/>
         <source>Persian, Old (ca. 600-400 BC)</source>
         <translation>古代ペルシア語（紀元前600-400年頃）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="436"/>
+        <location filename="../lang_codes.cpp" line="450"/>
         <source>Phoenician</source>
         <translation>フェニキア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="437"/>
+        <location filename="../lang_codes.cpp" line="451"/>
         <source>Pohnpeian</source>
         <translation>ポンペイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="438"/>
+        <location filename="../lang_codes.cpp" line="452"/>
         <source>Polish</source>
         <translation>ポーランド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="440"/>
+        <location filename="../lang_codes.cpp" line="454"/>
         <source>Prakrit languages</source>
         <translation>プラークリット諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="441"/>
+        <location filename="../lang_codes.cpp" line="455"/>
         <source>Provençal, Old (to 1500)</source>
         <translation>古プロヴァンス語（1500年まで）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="442"/>
+        <location filename="../lang_codes.cpp" line="456"/>
         <source>Punjabi; Panjabi</source>
         <translation>パンジャブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="443"/>
+        <location filename="../lang_codes.cpp" line="457"/>
         <source>Pushto</source>
         <translation>パシュトゥー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="444"/>
+        <location filename="../lang_codes.cpp" line="458"/>
         <source>Quechuan languages</source>
         <translation>ケチュア諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="445"/>
+        <location filename="../lang_codes.cpp" line="459"/>
         <source>Raeto-Romance</source>
         <translation>ロマンシュ語（レト・ロマン語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="446"/>
+        <location filename="../lang_codes.cpp" line="460"/>
         <source>Rajasthani</source>
         <translation>ラージャスターン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="447"/>
+        <location filename="../lang_codes.cpp" line="461"/>
         <source>Rapanui</source>
         <translation>ラパヌイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="448"/>
+        <location filename="../lang_codes.cpp" line="462"/>
         <source>Rarotongan</source>
         <translation>ラロトンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="450"/>
+        <location filename="../lang_codes.cpp" line="464"/>
         <source>Romanian</source>
         <translation>ルーマニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="451"/>
+        <location filename="../lang_codes.cpp" line="465"/>
         <source>Romany</source>
         <translation>ロマニ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="452"/>
+        <location filename="../lang_codes.cpp" line="466"/>
         <source>Rundi</source>
         <translation>ルンディ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="454"/>
+        <location filename="../lang_codes.cpp" line="468"/>
         <source>Salishan languages</source>
         <translation>セイリッシュ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="455"/>
+        <location filename="../lang_codes.cpp" line="469"/>
         <source>Samaritan Aramaic</source>
         <translation>サマリア・アラム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="457"/>
+        <location filename="../lang_codes.cpp" line="471"/>
         <source>Samoan</source>
         <translation>サモア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="458"/>
+        <location filename="../lang_codes.cpp" line="472"/>
         <source>Sandawe</source>
         <translation>サンダウェ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="459"/>
+        <location filename="../lang_codes.cpp" line="473"/>
         <source>Sango</source>
         <translation>サンゴ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="460"/>
+        <location filename="../lang_codes.cpp" line="474"/>
         <source>Sanskrit</source>
         <translation>サンスクリット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="461"/>
+        <location filename="../lang_codes.cpp" line="475"/>
         <source>Santali</source>
         <translation>サンタル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="462"/>
+        <location filename="../lang_codes.cpp" line="476"/>
         <source>Sardinian</source>
         <translation>サルデーニャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="463"/>
+        <location filename="../lang_codes.cpp" line="477"/>
         <source>Sasak</source>
         <translation>ササク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="464"/>
+        <location filename="../lang_codes.cpp" line="478"/>
         <source>Scots</source>
         <translation>スコットランド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="465"/>
+        <location filename="../lang_codes.cpp" line="479"/>
         <source>Scottish Gaelic; Gaelic</source>
         <translation>スコットランド・ゲール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="466"/>
+        <location filename="../lang_codes.cpp" line="480"/>
         <source>Selkup</source>
         <translation>セリクプ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="468"/>
+        <location filename="../lang_codes.cpp" line="482"/>
         <source>Serbian</source>
         <translation>セルビア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="469"/>
+        <location filename="../lang_codes.cpp" line="483"/>
         <source>Serer</source>
         <translation>セレル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="470"/>
+        <location filename="../lang_codes.cpp" line="484"/>
         <source>Shan</source>
         <translation>シャン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="471"/>
+        <location filename="../lang_codes.cpp" line="485"/>
         <source>Shona</source>
         <translation>ショナ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="472"/>
+        <location filename="../lang_codes.cpp" line="486"/>
         <source>Sichuan Yi</source>
         <translation>四川イ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="473"/>
+        <location filename="../lang_codes.cpp" line="487"/>
         <source>Sicilian</source>
         <translation>シチリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="474"/>
+        <location filename="../lang_codes.cpp" line="488"/>
         <source>Sidamo</source>
         <translation>シダモ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="475"/>
+        <location filename="../lang_codes.cpp" line="489"/>
         <source>Sign languages</source>
         <translation>手話</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="476"/>
+        <location filename="../lang_codes.cpp" line="490"/>
         <source>Siksika</source>
         <translation>シクシカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="477"/>
+        <location filename="../lang_codes.cpp" line="491"/>
         <source>Sindhi</source>
         <translation>シンド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="478"/>
+        <location filename="../lang_codes.cpp" line="492"/>
         <source>Sinhalese; Sinhala</source>
         <translation>シンハラ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="480"/>
+        <location filename="../lang_codes.cpp" line="494"/>
         <source>Siouan languages</source>
         <translation>スー諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="481"/>
+        <location filename="../lang_codes.cpp" line="495"/>
         <source>Skolt Sami</source>
         <translation>スコルト・サーミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="482"/>
+        <location filename="../lang_codes.cpp" line="496"/>
         <source>Slave (Athapascan)</source>
         <translation>スレイビー語（アサバスカ諸語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="484"/>
+        <location filename="../lang_codes.cpp" line="498"/>
         <source>Slovak</source>
         <translation>スロバキア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="485"/>
+        <location filename="../lang_codes.cpp" line="499"/>
         <source>Slovenian</source>
         <translation>スロベニア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="486"/>
+        <location filename="../lang_codes.cpp" line="500"/>
         <source>Sogdian</source>
         <translation>ソグド語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="487"/>
+        <location filename="../lang_codes.cpp" line="501"/>
         <source>Somali</source>
         <translation>ソマリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="488"/>
+        <location filename="../lang_codes.cpp" line="502"/>
         <source>Songhai</source>
         <translation>ソンガイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="489"/>
+        <location filename="../lang_codes.cpp" line="503"/>
         <source>Soninke</source>
         <translation>ソニンケ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="490"/>
+        <location filename="../lang_codes.cpp" line="504"/>
         <source>Sorbian languages</source>
         <translation>ソルブ諸語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="491"/>
+        <location filename="../lang_codes.cpp" line="505"/>
         <source>Sorbian, Lower</source>
         <translation>低地ソルブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="492"/>
+        <location filename="../lang_codes.cpp" line="506"/>
         <source>Sorbian, Upper</source>
         <translation>高地ソルブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="493"/>
+        <location filename="../lang_codes.cpp" line="507"/>
         <source>Sotho; Northern; Pedi; Sepedi</source>
         <translation>北ソト語（ペディ語）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="494"/>
+        <location filename="../lang_codes.cpp" line="508"/>
         <source>Sotho, Southern</source>
         <translation>南ソト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="496"/>
+        <location filename="../lang_codes.cpp" line="510"/>
         <source>Southern Altai</source>
         <translation>南アルタイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="497"/>
+        <location filename="../lang_codes.cpp" line="511"/>
         <source>Southern Sami</source>
         <translation>南サーミ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="499"/>
+        <location filename="../lang_codes.cpp" line="513"/>
         <source>Sranan Tongo</source>
         <translation>スラナン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="500"/>
+        <location filename="../lang_codes.cpp" line="514"/>
         <source>Sukuma</source>
         <translation>スクマ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="501"/>
+        <location filename="../lang_codes.cpp" line="515"/>
         <source>Sumerian</source>
         <translation>シュメール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="502"/>
+        <location filename="../lang_codes.cpp" line="516"/>
         <source>Sundanese</source>
         <translation>スンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="503"/>
+        <location filename="../lang_codes.cpp" line="517"/>
         <source>Susu</source>
         <translation>スス語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="504"/>
+        <location filename="../lang_codes.cpp" line="518"/>
         <source>Swahili</source>
         <translation>スワヒリ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="505"/>
+        <location filename="../lang_codes.cpp" line="519"/>
         <source>Swati</source>
         <translation>スワジ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="507"/>
+        <location filename="../lang_codes.cpp" line="521"/>
         <source>Syriac</source>
         <translation>シリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="508"/>
+        <location filename="../lang_codes.cpp" line="522"/>
         <source>Syriac Classical</source>
         <translation>古典シリア語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="509"/>
+        <location filename="../lang_codes.cpp" line="523"/>
         <source>Tagalog</source>
         <translation>タガログ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="510"/>
+        <location filename="../lang_codes.cpp" line="524"/>
         <source>Tahitian</source>
         <translation>タヒチ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="512"/>
+        <location filename="../lang_codes.cpp" line="526"/>
         <source>Tajik</source>
         <translation>タジク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="513"/>
+        <location filename="../lang_codes.cpp" line="527"/>
         <source>Tamashek</source>
         <translation>タマシェク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="514"/>
+        <location filename="../lang_codes.cpp" line="528"/>
         <source>Tamil</source>
         <translation>タミル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="515"/>
+        <location filename="../lang_codes.cpp" line="529"/>
         <source>Tatar</source>
         <translation>タタール語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="516"/>
+        <location filename="../lang_codes.cpp" line="530"/>
         <source>Telugu</source>
         <translation>テルグ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="517"/>
+        <location filename="../lang_codes.cpp" line="531"/>
         <source>Tereno</source>
         <translation>テレノ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="518"/>
+        <location filename="../lang_codes.cpp" line="532"/>
         <source>Tetum, Lia-Tetun</source>
         <translation>テトゥン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="519"/>
+        <location filename="../lang_codes.cpp" line="533"/>
         <source>Thai</source>
         <translation>タイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="520"/>
+        <location filename="../lang_codes.cpp" line="534"/>
         <source>Tibetan</source>
         <translation>チベット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="521"/>
+        <location filename="../lang_codes.cpp" line="535"/>
         <source>Tigre</source>
         <translation>ティグレ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="522"/>
+        <location filename="../lang_codes.cpp" line="536"/>
         <source>Tigrinya</source>
         <translation>ティグリニャ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="523"/>
+        <location filename="../lang_codes.cpp" line="537"/>
         <source>Timne</source>
         <translation>テムネ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="524"/>
+        <location filename="../lang_codes.cpp" line="538"/>
         <source>Tiv</source>
         <translation>ティブ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="525"/>
+        <location filename="../lang_codes.cpp" line="539"/>
         <source>Tlingit</source>
         <translation>トリンギット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="526"/>
+        <location filename="../lang_codes.cpp" line="540"/>
         <source>Tok Pisin</source>
         <translation>トク・ピシン</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="527"/>
+        <location filename="../lang_codes.cpp" line="541"/>
         <source>Tokelau</source>
         <translation>トケラウ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="528"/>
+        <location filename="../lang_codes.cpp" line="542"/>
         <source>Tonga (Malawi)</source>
         <translation>トンガ語（マラウイ）</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="529"/>
+        <location filename="../lang_codes.cpp" line="543"/>
         <source>Tongan</source>
         <translation>トンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="530"/>
+        <location filename="../lang_codes.cpp" line="544"/>
         <source>Tsimshian</source>
         <translation>ツィムシアン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="531"/>
+        <location filename="../lang_codes.cpp" line="545"/>
         <source>Tsonga</source>
         <translation>ツォンガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="532"/>
+        <location filename="../lang_codes.cpp" line="546"/>
         <source>Tswana</source>
         <translation>ツワナ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="533"/>
+        <location filename="../lang_codes.cpp" line="547"/>
         <source>Tumbuka</source>
         <translation>トゥンブカ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="534"/>
+        <location filename="../lang_codes.cpp" line="548"/>
         <source>Tupi languages</source>
         <translation>トゥピ語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="535"/>
+        <location filename="../lang_codes.cpp" line="549"/>
         <source>Turkish</source>
         <translation>トルコ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="536"/>
+        <location filename="../lang_codes.cpp" line="550"/>
         <source>Turkmen</source>
         <translation>トルクメン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="537"/>
+        <location filename="../lang_codes.cpp" line="551"/>
         <source>Tuvalu</source>
         <translation>ツバル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="538"/>
+        <location filename="../lang_codes.cpp" line="552"/>
         <source>Tuvinian</source>
         <translation>トゥヴァ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="539"/>
+        <location filename="../lang_codes.cpp" line="553"/>
         <source>Twi</source>
         <translation>トウィ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="540"/>
+        <location filename="../lang_codes.cpp" line="554"/>
         <source>Udmurt</source>
         <translation>ウドムルト語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="541"/>
+        <location filename="../lang_codes.cpp" line="555"/>
         <source>Ugaritic</source>
         <translation>ウガリット語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="542"/>
+        <location filename="../lang_codes.cpp" line="556"/>
         <source>Uighur; Uyghur</source>
         <translation>ウイグル語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="543"/>
+        <location filename="../lang_codes.cpp" line="557"/>
         <source>Ukrainian</source>
         <translation>ウクライナ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="544"/>
+        <location filename="../lang_codes.cpp" line="558"/>
         <source>Umbundu</source>
         <translation>ウンブンドゥ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="546"/>
+        <location filename="../lang_codes.cpp" line="560"/>
         <source>Urdu</source>
         <translation>ウルドゥー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="547"/>
+        <location filename="../lang_codes.cpp" line="561"/>
         <source>Uzbek</source>
         <translation>ウズベク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="548"/>
+        <location filename="../lang_codes.cpp" line="562"/>
         <source>Vai</source>
         <translation>ヴァイ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="549"/>
+        <location filename="../lang_codes.cpp" line="563"/>
         <source>Venda</source>
         <translation>ヴェンダ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="550"/>
+        <location filename="../lang_codes.cpp" line="564"/>
         <source>Vietnamese</source>
         <translation>ベトナム語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="551"/>
+        <location filename="../lang_codes.cpp" line="565"/>
         <source>Volapük</source>
         <translation>ヴォラピュク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="552"/>
+        <location filename="../lang_codes.cpp" line="566"/>
         <source>Votic</source>
         <translation>ヴォート語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="553"/>
+        <location filename="../lang_codes.cpp" line="567"/>
         <source>Wakashan languages</source>
         <translation>ワカシュ語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="554"/>
+        <location filename="../lang_codes.cpp" line="568"/>
         <source>Walamo</source>
         <translation>ワラモ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="555"/>
+        <location filename="../lang_codes.cpp" line="569"/>
         <source>Walloon</source>
         <translation>ワロン語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="556"/>
+        <location filename="../lang_codes.cpp" line="570"/>
         <source>Waray</source>
         <translation>ワライ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="557"/>
+        <location filename="../lang_codes.cpp" line="571"/>
         <source>Washo</source>
         <translation>ワショ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="558"/>
+        <location filename="../lang_codes.cpp" line="572"/>
         <source>Welsh</source>
         <translation>ウェールズ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="559"/>
+        <location filename="../lang_codes.cpp" line="573"/>
         <source>Wolof</source>
         <translation>ウォロフ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="560"/>
+        <location filename="../lang_codes.cpp" line="574"/>
         <source>Xhosa</source>
         <translation>コサ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="561"/>
+        <location filename="../lang_codes.cpp" line="575"/>
         <source>Yakut</source>
         <translation>ヤクート語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="562"/>
+        <location filename="../lang_codes.cpp" line="576"/>
         <source>Yao</source>
         <translation>ヤオ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="563"/>
+        <location filename="../lang_codes.cpp" line="577"/>
         <source>Yapese</source>
         <translation>ヤップ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="564"/>
+        <location filename="../lang_codes.cpp" line="578"/>
         <source>Yiddish</source>
         <translation>イディッシュ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="565"/>
+        <location filename="../lang_codes.cpp" line="579"/>
         <source>Yoruba</source>
         <translation>ヨルバ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="566"/>
+        <location filename="../lang_codes.cpp" line="580"/>
         <source>Yupik languages</source>
         <translation>ユピック語族</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="567"/>
+        <location filename="../lang_codes.cpp" line="581"/>
         <source>Zande</source>
         <translation>ザンデ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="568"/>
+        <location filename="../lang_codes.cpp" line="582"/>
         <source>Zaza; Dimili; Dimli; Kirdki; Kirmanjki; Zazaki</source>
         <translation>ザザ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="569"/>
+        <location filename="../lang_codes.cpp" line="583"/>
         <source>Zapotec</source>
         <translation>サポテク語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="570"/>
+        <location filename="../lang_codes.cpp" line="584"/>
         <source>Zenaga</source>
         <translation>ゼナガ語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="571"/>
+        <location filename="../lang_codes.cpp" line="585"/>
         <source>Zhuang; Chuang</source>
         <translation>チワン語</translation>
     </message>
@@ -2552,12 +2552,12 @@
         <translation>言語内容なし；該当なし</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="572"/>
+        <location filename="../lang_codes.cpp" line="587"/>
         <source>Zulu</source>
         <translation>ズールー語</translation>
     </message>
     <message>
-        <location filename="../lang_codes.cpp" line="573"/>
+        <location filename="../lang_codes.cpp" line="588"/>
         <source>Zuni</source>
         <translation>ズニ語</translation>
     </message>
@@ -2565,46 +2565,46 @@
 <context>
     <name>MuxForm</name>
     <message>
-        <location filename="../muxForm.cpp" line="88"/>
+        <location filename="../muxForm.cpp" line="97"/>
         <source>File names, disc titles, track names and chapter names are replaced by placeholders. This is the text that is attached.</source>
         <translation>ファイル名、ディスクタイトル、トラック名、チャプター名はプレースホルダーに置き換えられています。これが添付されるテキストです。</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="101"/>
+        <location filename="../muxForm.cpp" line="110"/>
         <source>Save...</source>
         <translation>保存...</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="104"/>
+        <location filename="../muxForm.cpp" line="113"/>
         <source>Copy</source>
         <translation>コピー</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="120"/>
-        <location filename="../muxForm.cpp" line="125"/>
-        <location filename="../muxForm.cpp" line="129"/>
-        <location filename="../muxForm.cpp" line="136"/>
-        <location filename="../muxForm.cpp" line="139"/>
+        <location filename="../muxForm.cpp" line="149"/>
+        <location filename="../muxForm.cpp" line="154"/>
+        <location filename="../muxForm.cpp" line="158"/>
+        <location filename="../muxForm.cpp" line="165"/>
+        <location filename="../muxForm.cpp" line="168"/>
         <source>Save report</source>
         <translation>レポートを保存</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="120"/>
+        <location filename="../muxForm.cpp" line="149"/>
         <source>tsMuxeR wrote no report for this job.</source>
         <translation>tsMuxeR はこのジョブのレポートを書き出していません。</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="129"/>
+        <location filename="../muxForm.cpp" line="158"/>
         <source>Text files (*.txt)</source>
         <translation>テキストファイル (*.txt)</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="136"/>
+        <location filename="../muxForm.cpp" line="165"/>
         <source>The report could not be saved as &quot;%1&quot;.</source>
         <translation>レポートを「%1」として保存できませんでした。</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="140"/>
+        <location filename="../muxForm.cpp" line="169"/>
         <source>The report is saved as &quot;%1&quot;. Attach this file to the problem report.</source>
         <translation>レポートを「%1」として保存しました。このファイルを問題報告に添付してください。</translation>
     </message>
@@ -2612,27 +2612,27 @@
 <context>
     <name>QObject</name>
     <message>
-        <location filename="../muxForm.cpp" line="56"/>
+        <location filename="../muxForm.cpp" line="175"/>
         <source>Progress: </source>
         <translation>進捗: </translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="86"/>
+        <location filename="../muxForm.cpp" line="210"/>
         <source>Only the first %1 lines are shown here. tsMuxeR goes on, and the last lines are shown when it ends.</source>
         <translation>ここには最初の %1 行のみ表示します。tsMuxeR は処理を続け、終了時に最後の行を表示します。</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="100"/>
+        <location filename="../muxForm.cpp" line="224"/>
         <source>Lines not shown: %1. The last of them:</source>
         <translation>表示しなかった行: %1。そのうち最後の行:</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="111"/>
+        <location filename="../muxForm.cpp" line="238"/>
         <source>tsMuxeR successfully finished</source>
         <translation>tsMuxeRは正常に完了しました</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="113"/>
+        <location filename="../muxForm.cpp" line="242"/>
         <source>tsMuxeR finished with error code %1</source>
         <translation>tsMuxeRはエラーコード %1 で終了しました</translation>
     </message>
@@ -2641,12 +2641,12 @@
         <translation>スキャンが終了しました。警告の行数: %1</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="126"/>
+        <location filename="../muxForm.cpp" line="274"/>
         <source>terminating tsMuxeR...</source>
         <translation>tsMuxeRを終了しています...</translation>
     </message>
     <message>
-        <location filename="../muxForm.cpp" line="129"/>
+        <location filename="../muxForm.cpp" line="315"/>
         <source>tsMuxeR is terminated</source>
         <translation>tsMuxeRを終了しました</translation>
     </message>
@@ -2658,138 +2658,138 @@
 <context>
     <name>SampleDialog</name>
     <message>
-        <location filename="../sampleDialog.cpp" line="57"/>
+        <location filename="../sampleDialog.cpp" line="62"/>
         <source>Make a sample for a problem report</source>
         <translation>問題報告用のサンプルを作成</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="59"/>
+        <location filename="../sampleDialog.cpp" line="64"/>
         <source>A part of the source, copied as it is, to attach to a problem report in place of the whole file. The .zip holds the sample and a report of making it, and stays under 25 MB, the most a file on GitHub may be.</source>
         <translation>ソースの一部をそのままコピーしたもので、ファイル全体の代わりに問題報告に添付します。.zip にはサンプルとその作成レポートが含まれ、GitHub のファイル上限である 25 MB 未満に収まります。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="67"/>
+        <location filename="../sampleDialog.cpp" line="72"/>
         <source>Source:</source>
         <translation>ソース:</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="70"/>
-        <location filename="../sampleDialog.cpp" line="115"/>
+        <location filename="../sampleDialog.cpp" line="75"/>
+        <location filename="../sampleDialog.cpp" line="121"/>
         <source>...</source>
         <translation>...</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="76"/>
+        <location filename="../sampleDialog.cpp" line="82"/>
         <source>Take:</source>
         <translation>取得範囲:</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="78"/>
+        <location filename="../sampleDialog.cpp" line="84"/>
         <source>the start</source>
         <translation>先頭</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="79"/>
+        <location filename="../sampleDialog.cpp" line="85"/>
         <source>the end</source>
         <translation>末尾</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="80"/>
+        <location filename="../sampleDialog.cpp" line="86"/>
         <source>around this time (where the problem is):</source>
         <translation>この時刻の前後 (問題のある箇所):</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="93"/>
+        <location filename="../sampleDialog.cpp" line="99"/>
         <source>Size:</source>
         <translation>サイズ:</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="97"/>
+        <location filename="../sampleDialog.cpp" line="103"/>
         <source> MB</source>
         <translation> MB</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="100"/>
+        <location filename="../sampleDialog.cpp" line="106"/>
         <source>(the .zip stays under 25 MB)</source>
         <translation>(.zip は 25 MB 未満)</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="104"/>
+        <location filename="../sampleDialog.cpp" line="110"/>
         <source>Add the report of the last job</source>
         <translation>最後のジョブのレポートを追加</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="109"/>
+        <location filename="../sampleDialog.cpp" line="115"/>
         <source>There is no report of a job: tick &quot;Write a report of each mux for a problem report&quot; in the options and run the job again to have one.</source>
         <translation>ジョブのレポートがありません。オプションで「問題報告用に、多重化ごとにレポートを書き出す」にチェックを入れ、ジョブをもう一度実行してください。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="113"/>
+        <location filename="../sampleDialog.cpp" line="119"/>
         <source>Save as:</source>
         <translation>保存先:</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="127"/>
+        <location filename="../sampleDialog.cpp" line="134"/>
         <source>Show report</source>
         <translation>レポートを表示</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="129"/>
+        <location filename="../sampleDialog.cpp" line="136"/>
         <source>Make sample</source>
         <translation>サンプルを作成</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="157"/>
+        <location filename="../sampleDialog.cpp" line="165"/>
         <source>An MP4 or QuickTime file keeps the place of every frame in one index, so only its start can be taken. Mux it to MKV first to take another part.</source>
         <translation>MP4 または QuickTime ファイルは全フレームの位置を 1 つのインデックスに保持しているため、先頭しか取得できません。別の部分を取得するには、まず MKV に多重化してください。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="161"/>
+        <location filename="../sampleDialog.cpp" line="169"/>
         <source>A video stream on its own holds no times. Take its start or its end.</source>
         <translation>単独のビデオストリームには時刻情報がありません。先頭か末尾を取得してください。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="169"/>
+        <location filename="../sampleDialog.cpp" line="191"/>
         <source>Source of the sample</source>
         <translation>サンプルのソース</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="177"/>
+        <location filename="../sampleDialog.cpp" line="199"/>
         <source>Save the sample as</source>
         <translation>サンプルの保存先</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="177"/>
+        <location filename="../sampleDialog.cpp" line="199"/>
         <source>Zip files (*.zip)</source>
         <translation>Zip ファイル (*.zip)</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="186"/>
+        <location filename="../sampleDialog.cpp" line="208"/>
         <source>Report of the last job</source>
         <translation>最後のジョブのレポート</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="206"/>
+        <location filename="../sampleDialog.cpp" line="232"/>
         <source>Making the sample...</source>
         <translation>サンプルを作成中...</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="216"/>
+        <location filename="../sampleDialog.cpp" line="340"/>
         <source>No sample was made.</source>
         <translation>サンプルは作成されませんでした。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="229"/>
+        <location filename="../sampleDialog.cpp" line="353"/>
         <source>Report of making the sample</source>
         <translation>サンプル作成のレポート</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="234"/>
+        <location filename="../sampleDialog.cpp" line="357"/>
         <source>The sample is saved as &quot;%1&quot;. Attach this .zip file to the problem report.</source>
         <translation>サンプルを「%1」として保存しました。この .zip ファイルを問題報告に添付してください。</translation>
     </message>
     <message>
-        <location filename="../sampleDialog.cpp" line="234"/>
+        <location filename="../sampleDialog.cpp" line="253"/>
         <source>tsMuxeR could not be started, so no sample was made.</source>
         <translation>tsMuxeR を起動できなかったため、サンプルは作成されませんでした。</translation>
     </message>
@@ -2913,33 +2913,33 @@ Build the ISO anyway?</source>
 このままISOを作成しますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="41"/>
+        <location filename="../tsmuxerwindow.ui" line="42"/>
         <source>Input</source>
         <translation>入力</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="54"/>
+        <location filename="../tsmuxerwindow.ui" line="55"/>
         <source>Input files:</source>
         <translation>入力ファイル:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="99"/>
+        <location filename="../tsmuxerwindow.ui" line="100"/>
         <source>add</source>
         <translation>追加</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="115"/>
+        <location filename="../tsmuxerwindow.ui" line="116"/>
         <source>join</source>
         <translation>結合</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="147"/>
-        <location filename="../tsmuxerwindow.ui" line="272"/>
+        <location filename="../tsmuxerwindow.ui" line="148"/>
+        <location filename="../tsmuxerwindow.ui" line="312"/>
         <source>remove</source>
         <translation>削除</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="175"/>
+        <location filename="../tsmuxerwindow.ui" line="205"/>
         <source>Tracks:</source>
         <translation>トラック:</translation>
     </message>
@@ -2949,116 +2949,116 @@ Build the ISO anyway?</source>
         <translation>  #</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="208"/>
+        <location filename="../tsmuxerwindow.ui" line="238"/>
         <source>source file</source>
         <translation>ソースファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="213"/>
+        <location filename="../tsmuxerwindow.ui" line="243"/>
         <source>codec</source>
         <translation>コーデック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="218"/>
+        <location filename="../tsmuxerwindow.ui" line="248"/>
         <source>lang</source>
         <translation>言語</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="223"/>
+        <location filename="../tsmuxerwindow.ui" line="263"/>
         <source>track info</source>
         <translation>トラック情報</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="236"/>
+        <location filename="../tsmuxerwindow.ui" line="276"/>
         <source>up</source>
         <translation>上へ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="246"/>
+        <location filename="../tsmuxerwindow.ui" line="286"/>
         <source>down</source>
         <translation>下へ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="325"/>
-        <location filename="../tsmuxerwindow.ui" line="642"/>
-        <location filename="../tsmuxerwindow.ui" line="864"/>
-        <location filename="../tsmuxerwindow.cpp" line="142"/>
+        <location filename="../tsmuxerwindow.ui" line="375"/>
+        <location filename="../tsmuxerwindow.ui" line="717"/>
+        <location filename="../tsmuxerwindow.ui" line="1050"/>
+        <location filename="../tsmuxerwindow.cpp" line="321"/>
         <source>General track options</source>
         <translation>トラックの全般オプション</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="343"/>
+        <location filename="../tsmuxerwindow.ui" line="393"/>
         <source>Change fps:</source>
         <translation>fps変更:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="409"/>
+        <location filename="../tsmuxerwindow.ui" line="459"/>
         <source>Remove pulldown</source>
         <translation>プルダウン除去</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="416"/>
+        <location filename="../tsmuxerwindow.ui" line="466"/>
         <source>Secondary (PIP)</source>
         <translation>セカンダリ (PIP)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="520"/>
+        <location filename="../tsmuxerwindow.ui" line="585"/>
         <source>AR</source>
         <translation>アスペクト比</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="540"/>
+        <location filename="../tsmuxerwindow.ui" line="605"/>
         <source>As source</source>
         <translation>ソースと同じ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="545"/>
+        <location filename="../tsmuxerwindow.ui" line="610"/>
         <source>1:1 (Square)</source>
         <translation>1:1 (スクエア)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="568"/>
+        <location filename="../tsmuxerwindow.ui" line="633"/>
         <source>Change level:</source>
         <translation>レベル変更:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="581"/>
+        <location filename="../tsmuxerwindow.ui" line="646"/>
         <source>Continually insert SPS/PPS</source>
         <translation>SPS/PPSを常に挿入</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="621"/>
+        <location filename="../tsmuxerwindow.ui" line="696"/>
         <source>Do not change SEI and VUI data</source>
         <translation>SEI/VUIデータを変更しない</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="626"/>
+        <location filename="../tsmuxerwindow.ui" line="701"/>
         <source>Insert SEI and VUI data if absent</source>
         <translation>SEI/VUIデータがない場合は挿入</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="631"/>
+        <location filename="../tsmuxerwindow.ui" line="706"/>
         <source>Always rebuild  SEI and VUI data</source>
         <translation>SEI/VUIデータを常に再構築</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="673"/>
+        <location filename="../tsmuxerwindow.ui" line="748"/>
         <source>Delay (in ms):</source>
         <translation>遅延 (ms):</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="747"/>
-        <location filename="../tsmuxerwindow.cpp" line="1584"/>
+        <location filename="../tsmuxerwindow.ui" line="824"/>
+        <location filename="../tsmuxerwindow.cpp" line="4879"/>
         <source>Keep the core, drop the HD part</source>
         <translation>コアを残し、HD 部分を破棄</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="754"/>
+        <location filename="../tsmuxerwindow.ui" line="854"/>
         <source>Secondary</source>
         <translation>セカンダリ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="761"/>
+        <location filename="../tsmuxerwindow.ui" line="861"/>
         <source>Bind to video FPS</source>
         <translation>映像のFPSに合わせる</translation>
     </message>
@@ -3083,562 +3083,562 @@ Build the ISO anyway?</source>
         <translation>字幕をオフにしてもディスクが表示する字幕です。強制字幕とそれ以外の字幕を含むトラックでは、Matroska ファイルと分離出力で Forced という名前の独立したトラックとしても書き出します。どの出力でも強制字幕だけを取り出せます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="768"/>
+        <location filename="../tsmuxerwindow.ui" line="868"/>
         <source>3d offset:</source>
         <translation>3Dオフセット:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="601"/>
-        <location filename="../tsmuxerwindow.ui" line="805"/>
+        <location filename="../tsmuxerwindow.ui" line="676"/>
+        <location filename="../tsmuxerwindow.ui" line="937"/>
         <source>Language:</source>
         <translation>言語:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="873"/>
-        <location filename="../tsmuxerwindow.ui" line="1134"/>
+        <location filename="../tsmuxerwindow.ui" line="1059"/>
+        <location filename="../tsmuxerwindow.ui" line="1326"/>
         <source>General</source>
         <translation>全般</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="881"/>
+        <location filename="../tsmuxerwindow.ui" line="1067"/>
         <source>Bitrate</source>
         <translation>ビットレート</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="894"/>
+        <location filename="../tsmuxerwindow.ui" line="1080"/>
         <source>Mux VBR</source>
         <translation>VBRで多重化</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="908"/>
+        <location filename="../tsmuxerwindow.ui" line="1094"/>
         <source>Restricted VBR</source>
         <translation>制限付きVBR</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="927"/>
+        <location filename="../tsmuxerwindow.ui" line="1113"/>
         <source>Max bitrate, kbps</source>
         <translation>最大ビットレート (kbps)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="959"/>
+        <location filename="../tsmuxerwindow.ui" line="1148"/>
         <source>Min bitrate, kbps</source>
         <translation>最小ビットレート (kbps)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1014"/>
+        <location filename="../tsmuxerwindow.ui" line="1203"/>
         <source>Mux CBR</source>
         <translation>CBRで多重化</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1033"/>
+        <location filename="../tsmuxerwindow.ui" line="1222"/>
         <source>Bitrate, kbps</source>
         <translation>ビットレート (kbps)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1078"/>
+        <location filename="../tsmuxerwindow.ui" line="1270"/>
         <source>VBV Buffer size, ms</source>
         <translation>VBVバッファサイズ (ms)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1140"/>
+        <location filename="../tsmuxerwindow.ui" line="1332"/>
         <source>Play sound at end</source>
         <translation>終了時にサウンドを再生</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1150"/>
+        <location filename="../tsmuxerwindow.ui" line="1342"/>
         <source>Generate HDMV compatible TS</source>
         <translation>HDMV互換のTSを生成</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1163"/>
+        <location filename="../tsmuxerwindow.ui" line="1355"/>
         <source>Restore cropped video to full size</source>
         <translation>クロップされた映像をフルサイズに復元</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1"/>
+        <location filename="../tsmuxerwindow.ui" line="1362"/>
         <source>A Blu-ray playlist can play only part of a clip. Ticked, only that part is muxed, cut at the key pictures around it, as a player plays it. Unticked, every clip is muxed whole, as earlier versions did.</source>
         <translation>Blu-ray のプレイリストはクリップの一部だけを再生することがあります。チェックすると、プレーヤーが再生するとおり、その部分だけを前後のキーピクチャで切って多重化します。チェックしないと、以前のバージョンと同じく各クリップ全体を多重化します。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1"/>
+        <location filename="../tsmuxerwindow.ui" line="1365"/>
         <source>Mux only the parts of a playlist&apos;s clips that it plays</source>
         <translation>プレイリストが再生するクリップの部分だけを多重化する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1"/>
+        <location filename="../tsmuxerwindow.cpp" line="8847"/>
         <source>Remove the playlist and add it again: its length and chapters were read for the other choice.</source>
         <translation>プレイリストを削除してから追加し直してください。長さとチャプターは別の設定で読み込まれています。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1"/>
+        <location filename="../tsmuxerwindow.cpp" line="9904"/>
         <source>The constant bitrate of %1 kbit/s is above the read rate limit of %2 kbit/s, so the stream is held at %2 kbit/s. Mux it so?</source>
         <translation>固定ビットレート %1 kbit/s が読み出しレートの上限 %2 kbit/s を超えているため、ストリームは %2 kbit/s に抑えられます。このまま多重化しますか?</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1173"/>
+        <location filename="../tsmuxerwindow.ui" line="1415"/>
         <source>Default output folder</source>
         <translation>デフォルトの出力フォルダー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1179"/>
+        <location filename="../tsmuxerwindow.ui" line="1421"/>
         <source>Use the latest output folder name</source>
         <translation>前回の出力フォルダー名を使用</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1189"/>
+        <location filename="../tsmuxerwindow.ui" line="1431"/>
         <source>Place output folder to a input folder</source>
         <translation>出力フォルダーを入力フォルダー内に配置</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1215"/>
+        <location filename="../tsmuxerwindow.ui" line="1599"/>
         <source>Blu-ray</source>
         <translation>Blu-ray</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1221"/>
+        <location filename="../tsmuxerwindow.ui" line="1605"/>
         <source>Chapters</source>
         <translation>チャプター</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1230"/>
+        <location filename="../tsmuxerwindow.ui" line="1614"/>
         <source>No chapters</source>
         <translation>チャプターなし</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1239"/>
+        <location filename="../tsmuxerwindow.ui" line="1623"/>
         <source>Insert chapter every</source>
         <translation>チャプターを挿入する間隔:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1262"/>
+        <location filename="../tsmuxerwindow.ui" line="1646"/>
         <source>minutes</source>
         <translation>分</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1271"/>
+        <location filename="../tsmuxerwindow.ui" line="1655"/>
         <source>Custom chapters list</source>
         <translation>カスタムチャプターリスト</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1278"/>
+        <location filename="../tsmuxerwindow.ui" line="1662"/>
         <source>Chapters:</source>
         <translation>チャプター:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1301"/>
+        <location filename="../tsmuxerwindow.ui" line="1685"/>
         <source>Options</source>
         <translation>オプション</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1307"/>
+        <location filename="../tsmuxerwindow.ui" line="1691"/>
         <source>Add blank playlist for cropped video</source>
         <translation>クロップされた映像用に空のプレイリストを追加</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1335"/>
+        <location filename="../tsmuxerwindow.ui" line="1719"/>
         <source>Blank playlist</source>
         <translation>空のプレイリスト</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1373"/>
+        <location filename="../tsmuxerwindow.ui" line="1757"/>
         <source>Force BD-ROM V3 format</source>
         <translation>BD-ROM V3形式を強制</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1385"/>
+        <location filename="../tsmuxerwindow.ui" line="1803"/>
         <source>First MPLS file</source>
         <translation>先頭のMPLSファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1408"/>
+        <location filename="../tsmuxerwindow.ui" line="1826"/>
         <source>First M2TS file</source>
         <translation>先頭のM2TSファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1438"/>
+        <location filename="../tsmuxerwindow.ui" line="1856"/>
         <source>Start mux time</source>
         <translation>多重化開始時刻</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1464"/>
+        <location filename="../tsmuxerwindow.ui" line="1882"/>
         <source>45 kHz clock:</source>
         <translation>45 kHzクロック:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1489"/>
+        <location filename="../tsmuxerwindow.ui" line="1907"/>
         <source>3D settings</source>
         <translation>3D設定</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1495"/>
+        <location filename="../tsmuxerwindow.ui" line="1913"/>
         <source>Use base video stream for right eye</source>
         <translation>ベース映像ストリームを右目用に使用</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1511"/>
+        <location filename="../tsmuxerwindow.ui" line="1929"/>
         <source>PIP settings</source>
         <translation>PIP設定</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1519"/>
+        <location filename="../tsmuxerwindow.ui" line="1937"/>
         <source>Corner</source>
         <translation>表示位置</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1547"/>
+        <location filename="../tsmuxerwindow.ui" line="1965"/>
         <source>Top Left</source>
         <translation>左上</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1552"/>
+        <location filename="../tsmuxerwindow.ui" line="1970"/>
         <source>Top Right</source>
         <translation>右上</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1557"/>
+        <location filename="../tsmuxerwindow.ui" line="1975"/>
         <source>Bottom Right</source>
         <translation>右下</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1562"/>
+        <location filename="../tsmuxerwindow.ui" line="1980"/>
         <source>Bottom Left</source>
         <translation>左下</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1609"/>
+        <location filename="../tsmuxerwindow.ui" line="2027"/>
         <source>Horizontal offset</source>
         <translation>水平オフセット</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1570"/>
+        <location filename="../tsmuxerwindow.ui" line="1988"/>
         <source>Size</source>
         <translation>サイズ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1581"/>
+        <location filename="../tsmuxerwindow.ui" line="1999"/>
         <source>Not scaled</source>
         <translation>等倍</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1586"/>
+        <location filename="../tsmuxerwindow.ui" line="2004"/>
         <source>Half (x 1/2)</source>
         <translation>1/2倍</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1591"/>
+        <location filename="../tsmuxerwindow.ui" line="2009"/>
         <source>Quarter (x 1/4)</source>
         <translation>1/4倍</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1596"/>
+        <location filename="../tsmuxerwindow.ui" line="2014"/>
         <source>One and a Half (x 1.5)</source>
         <translation>1.5倍</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1601"/>
+        <location filename="../tsmuxerwindow.ui" line="2019"/>
         <source>Full Screen</source>
         <translation>全画面</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1536"/>
+        <location filename="../tsmuxerwindow.ui" line="1954"/>
         <source>Vertical offset</source>
         <translation>垂直オフセット</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="704"/>
+        <location filename="../tsmuxerwindow.ui" line="779"/>
         <source>Merge AC-3 track:</source>
         <translation>マージするAC-3トラック:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="717"/>
+        <location filename="../tsmuxerwindow.ui" line="792"/>
         <source>For TRUE-HD (A_MLP) in MKV only: Matroska AC-3 compatibility track number to merge (merge-ac3-track=).</source>
         <translation>MKV内のTRUE-HD (A_MLP)専用: マージするMatroska AC-3互換トラックの番号です (merge-ac3-track=)。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="724"/>
+        <location filename="../tsmuxerwindow.ui" line="799"/>
         <source>Merge AC-3 file:</source>
         <translation>マージするAC-3ファイル:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="731"/>
+        <location filename="../tsmuxerwindow.ui" line="806"/>
         <source>For TRUE-HD (A_MLP) elementary streams: path to an external AC-3 file to merge (merge-ac3-file=).</source>
         <translation>TRUE-HD (A_MLP)エレメンタリーストリーム専用: マージする外部AC-3ファイルのパスです (merge-ac3-file=)。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="738"/>
+        <location filename="../tsmuxerwindow.ui" line="813"/>
         <source>...</source>
         <translation>...</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1626"/>
+        <location filename="../tsmuxerwindow.ui" line="2044"/>
         <source>Transparency</source>
         <translation>透明度</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1648"/>
+        <location filename="../tsmuxerwindow.ui" line="2066"/>
         <source>Default tracks</source>
         <translation>デフォルトトラック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1654"/>
+        <location filename="../tsmuxerwindow.ui" line="2072"/>
         <source>Subtitle</source>
         <translation>字幕</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1664"/>
+        <location filename="../tsmuxerwindow.ui" line="2082"/>
         <source>When checked, only subtitles marked as &quot;forced&quot; in the subtitle stream will appear.</source>
         <translation>チェックすると、字幕ストリーム内で「強制 (forced)」としてマークされた字幕のみが表示されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1667"/>
+        <location filename="../tsmuxerwindow.ui" line="2085"/>
         <source>Forced only</source>
         <translation>強制字幕のみ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1674"/>
+        <location filename="../tsmuxerwindow.ui" line="2092"/>
         <source>Audio</source>
         <translation>音声</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1714"/>
+        <location filename="../tsmuxerwindow.ui" line="2155"/>
         <source>Split &amp;&amp; cut</source>
         <translation>分割 &amp;&amp; カット</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1729"/>
+        <location filename="../tsmuxerwindow.ui" line="2170"/>
         <source>Splitting</source>
         <translation>分割</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1740"/>
+        <location filename="../tsmuxerwindow.ui" line="2181"/>
         <source>No split</source>
         <translation>分割しない</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1750"/>
+        <location filename="../tsmuxerwindow.ui" line="2191"/>
         <source>Split by duration every</source>
         <translation>指定時間ごとに分割:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1776"/>
+        <location filename="../tsmuxerwindow.ui" line="2217"/>
         <source>sec</source>
         <translation>秒</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1783"/>
+        <location filename="../tsmuxerwindow.ui" line="2224"/>
         <source>Split by size every</source>
         <translation>指定サイズごとに分割:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1816"/>
+        <location filename="../tsmuxerwindow.ui" line="2257"/>
         <source>KB</source>
         <translation>KB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1821"/>
+        <location filename="../tsmuxerwindow.ui" line="2262"/>
         <source>KiB</source>
         <translation>KiB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1826"/>
+        <location filename="../tsmuxerwindow.ui" line="2267"/>
         <source>MB</source>
         <translation>MB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1831"/>
+        <location filename="../tsmuxerwindow.ui" line="2272"/>
         <source>MiB</source>
         <translation>MiB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1836"/>
+        <location filename="../tsmuxerwindow.ui" line="2277"/>
         <source>GB</source>
         <translation>GB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1841"/>
+        <location filename="../tsmuxerwindow.ui" line="2282"/>
         <source>GiB</source>
         <translation>GiB</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1873"/>
+        <location filename="../tsmuxerwindow.ui" line="2321"/>
         <source>Cutting</source>
         <translation>カット</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1884"/>
+        <location filename="../tsmuxerwindow.ui" line="2332"/>
         <source>Enable cutting</source>
         <translation>カットを有効にする</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1"/>
+        <location filename="../tsmuxerwindow.ui" line="2407"/>
         <source>Keep only the pictures inside the cut</source>
         <translation>カット範囲内のピクチャーだけを残す</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1"/>
+        <location filename="../tsmuxerwindow.ui" line="2404"/>
         <source>Ticked, the video of a cut holds only the pictures shown between its start and its end, as earlier versions did: the pictures from the start to the next key picture are lost, and those shown just before the end. Unticked, the video begins at the key picture before the start, and on a Blu-ray or AVCHD disc it also keeps the pictures the end needs. A disc plays only the cut; a TS, M2TS or Matroska output also shows the pictures before the start, and it ends as with the box ticked.</source>
         <translation>チェックすると、カットの映像には開始から終了までの間に表示されるピクチャーだけが入ります（以前のバージョンと同じ）。開始から次のキーピクチャーまでのピクチャーと、終了の直前に表示されるピクチャーは失われます。チェックしないと、映像は開始の前のキーピクチャーから始まり、Blu-ray または AVCHD のディスクでは終了に必要なピクチャーも残ります。ディスクはカットの範囲だけを再生しますが、TS、M2TS、Matroska の出力では開始の前のピクチャーも表示され、終了はチェックしたときと同じになります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1895"/>
+        <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>開始</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1905"/>
+        <location filename="../tsmuxerwindow.ui" line="2353"/>
         <source>End</source>
         <translation>終了</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1985"/>
+        <location filename="../tsmuxerwindow.ui" line="2446"/>
         <source>Subtitles</source>
         <translation>字幕</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2000"/>
+        <location filename="../tsmuxerwindow.ui" line="2542"/>
         <source> Default text based subtitles font: </source>
         <translation> テキスト字幕のデフォルトフォント: </translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2044"/>
+        <location filename="../tsmuxerwindow.ui" line="2586"/>
         <source>Font</source>
         <translation>フォント</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2051"/>
+        <location filename="../tsmuxerwindow.ui" line="2593"/>
         <source>Color</source>
         <translation>色</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2075"/>
+        <location filename="../tsmuxerwindow.ui" line="2617"/>
         <source>Additional border, pixels:</source>
         <translation>追加の縁取り (ピクセル):</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2101"/>
+        <location filename="../tsmuxerwindow.ui" line="2643"/>
         <source>line spacing:</source>
         <translation>行間:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2127"/>
+        <location filename="../tsmuxerwindow.ui" line="2669"/>
         <source>Fade in/out animation:</source>
         <translation>フェードイン/アウトのアニメーション:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2138"/>
+        <location filename="../tsmuxerwindow.ui" line="2680"/>
         <source>None</source>
         <translation>なし</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2143"/>
+        <location filename="../tsmuxerwindow.ui" line="2685"/>
         <source>Fast</source>
         <translation>速い</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2148"/>
+        <location filename="../tsmuxerwindow.ui" line="2690"/>
         <source>Medium</source>
         <translation>普通</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2153"/>
+        <location filename="../tsmuxerwindow.ui" line="2695"/>
         <source>Slow</source>
         <translation>遅い</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2158"/>
+        <location filename="../tsmuxerwindow.ui" line="2700"/>
         <source>Very slow</source>
         <translation>非常に遅い</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2194"/>
+        <location filename="../tsmuxerwindow.ui" line="2736"/>
         <source> Vertical position: </source>
         <translation> 垂直位置: </translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2280"/>
+        <location filename="../tsmuxerwindow.ui" line="2744"/>
         <source>Bottom of screen</source>
         <translation>画面下部</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2314"/>
+        <location filename="../tsmuxerwindow.ui" line="2778"/>
         <source>bottom offset, pixels:</source>
         <translation>下からのオフセット (ピクセル):</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2560"/>
+        <location filename="../tsmuxerwindow.ui" line="2840"/>
         <source>About</source>
         <translation>バージョン情報</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2612"/>
+        <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>出力</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2626"/>
+        <location filename="../tsmuxerwindow.ui" line="2906"/>
         <source>TS muxing</source>
         <translation>TS多重化</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2642"/>
+        <location filename="../tsmuxerwindow.ui" line="2922"/>
         <source>M2TS muxing</source>
         <translation>M2TS多重化</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2655"/>
+        <location filename="../tsmuxerwindow.ui" line="2935"/>
         <source>MKV muxing</source>
         <translation>MKV多重化</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2662"/>
+        <location filename="../tsmuxerwindow.ui" line="2942"/>
         <source>Blu-ray ISO</source>
         <translation>Blu-ray ISO</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2675"/>
+        <location filename="../tsmuxerwindow.ui" line="2955"/>
         <source>Blu-ray folder</source>
         <translation>Blu-rayフォルダー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2682"/>
+        <location filename="../tsmuxerwindow.ui" line="2962"/>
         <source>AVCHD folder</source>
         <translation>AVCHDフォルダー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2695"/>
-        <location filename="../tsmuxerwindow.cpp" line="1995"/>
+        <location filename="../tsmuxerwindow.ui" line="2975"/>
+        <location filename="../tsmuxerwindow.cpp" line="6438"/>
         <source>Demux</source>
         <translation>Demux</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2719"/>
+        <location filename="../tsmuxerwindow.ui" line="2999"/>
         <source>Disk label</source>
         <translation>ディスクラベル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2729"/>
-        <location filename="../tsmuxerwindow.cpp" line="2935"/>
+        <location filename="../tsmuxerwindow.ui" line="3009"/>
+        <location filename="../tsmuxerwindow.cpp" line="9503"/>
         <source>File name</source>
         <translation>ファイル名</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2755"/>
+        <location filename="../tsmuxerwindow.ui" line="2527"/>
         <source>Browse</source>
         <translation>参照</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2779"/>
+        <location filename="../tsmuxerwindow.ui" line="3171"/>
         <source>Meta file</source>
         <translation>メタファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2845"/>
-        <location filename="../tsmuxerwindow.cpp" line="2919"/>
+        <location filename="../tsmuxerwindow.ui" line="3260"/>
+        <location filename="../tsmuxerwindow.cpp" line="9499"/>
         <source>Start muxing</source>
         <translation>多重化を開始</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2870"/>
+        <location filename="../tsmuxerwindow.ui" line="3285"/>
         <source>Save meta file</source>
         <translation>メタファイルを保存</translation>
     </message>
@@ -3648,84 +3648,84 @@ Build the ISO anyway?</source>
         <translation>メタファイルを自動生成の内容に戻す</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="98"/>
+        <location filename="../tsmuxerwindow.cpp" line="252"/>
         <source>All files</source>
         <translation>すべてのファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="146"/>
+        <location filename="../tsmuxerwindow.cpp" line="329"/>
         <source>Transport Stream</source>
         <translation>トランスポートストリーム</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="155"/>
+        <location filename="../tsmuxerwindow.cpp" line="343"/>
         <source>Matroska</source>
         <translation>Matroska</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="150"/>
+        <location filename="../tsmuxerwindow.cpp" line="334"/>
         <source>BDAV Transport Stream</source>
         <translation>BDAVトランスポートストリーム</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="109"/>
-        <location filename="../tsmuxerwindow.cpp" line="124"/>
+        <location filename="../tsmuxerwindow.cpp" line="279"/>
+        <location filename="../tsmuxerwindow.cpp" line="299"/>
         <source>All supported media files</source>
         <translation>対応しているすべてのメディアファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="114"/>
-        <location filename="../tsmuxerwindow.cpp" line="129"/>
+        <location filename="../tsmuxerwindow.cpp" line="285"/>
+        <location filename="../tsmuxerwindow.cpp" line="305"/>
         <source>Container files (TS, MKV, MP4, MOV, etc.)</source>
         <translation>コンテナファイル (TS、MKV、MP4、MOV など)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="116"/>
-        <location filename="../tsmuxerwindow.cpp" line="131"/>
+        <location filename="../tsmuxerwindow.cpp" line="288"/>
+        <location filename="../tsmuxerwindow.cpp" line="308"/>
         <source>Video elementary streams</source>
         <translation>映像エレメンタリーストリーム</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="118"/>
-        <location filename="../tsmuxerwindow.cpp" line="133"/>
+        <location filename="../tsmuxerwindow.cpp" line="291"/>
+        <location filename="../tsmuxerwindow.cpp" line="311"/>
         <source>Audio files</source>
         <translation>音声ファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="120"/>
-        <location filename="../tsmuxerwindow.cpp" line="136"/>
+        <location filename="../tsmuxerwindow.cpp" line="294"/>
+        <location filename="../tsmuxerwindow.cpp" line="314"/>
         <source>Subtitle files</source>
         <translation>字幕ファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="121"/>
-        <location filename="../tsmuxerwindow.cpp" line="137"/>
+        <location filename="../tsmuxerwindow.cpp" line="295"/>
+        <location filename="../tsmuxerwindow.cpp" line="315"/>
         <source>Blu-ray playlist</source>
         <translation>Blu-rayプレイリスト</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="153"/>
+        <location filename="../tsmuxerwindow.cpp" line="337"/>
         <source>Disk image</source>
         <translation>ディスクイメージ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="565"/>
-        <location filename="../tsmuxerwindow.cpp" line="779"/>
+        <location filename="../tsmuxerwindow.cpp" line="1852"/>
+        <location filename="../tsmuxerwindow.cpp" line="2579"/>
         <source>Wrap an existing BDMV disc folder into a burnable BD-ROM ISO, byte-for-byte, so BD-J menus and every stream are kept intact (no re-mux). Works with any unprotected BDMV, whether you authored it yourself or it is an already-readable disc copy. On a multi-layer disc (dual-layer BD-R DL, or triple and quad-layer BD-R XL) the layer-break guard fills the defect-prone sectors at each layer transition with zeros, so the movie plays across the break without a pause. Point it at the folder that contains BDMV/ (and CERTIFICATE/ if present).</source>
         <translation>既存のBDMVディスクフォルダーを、バイト単位そのままの書き込み可能なBD-ROM ISOにまとめます。再多重化を行わないため、BD-Jメニューを含むすべてのストリームが元のまま保持されます。自分でオーサリングしたものでも、すでに読み取り可能なディスクのコピーでも、保護されていないBDMVならそのまま使えます。多層ディスク（2層のBD-R DL、3層・4層のBD-R XL）では、レイヤーブレイクガードが層の切り替わり付近の不良が起きやすいセクターをゼロで埋めるため、層の境界をまたいでも映像は途切れずに再生されます。BDMV/（あればCERTIFICATE/も）を含むフォルダーを指定してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="574"/>
-        <location filename="../tsmuxerwindow.cpp" line="576"/>
-        <location filename="../tsmuxerwindow.cpp" line="791"/>
-        <location filename="../tsmuxerwindow.cpp" line="792"/>
+        <location filename="../tsmuxerwindow.cpp" line="1862"/>
+        <location filename="../tsmuxerwindow.cpp" line="1885"/>
+        <location filename="../tsmuxerwindow.cpp" line="2041"/>
+        <location filename="../tsmuxerwindow.cpp" line="2591"/>
         <source>Browse...</source>
         <translation>参照...</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="580"/>
-        <location filename="../tsmuxerwindow.cpp" line="799"/>
-        <location filename="../tsmuxerwindow.cpp" line="891"/>
+        <location filename="../tsmuxerwindow.cpp" line="1896"/>
+        <location filename="../tsmuxerwindow.cpp" line="1916"/>
+        <location filename="../tsmuxerwindow.cpp" line="2661"/>
         <source> MB</source>
         <translation> MB</translation>
     </message>
@@ -3748,75 +3748,75 @@ Build the ISO anyway?</source>
         <translation>BD-R XL 128 GB (4層)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="589"/>
+        <location filename="../tsmuxerwindow.cpp" line="1972"/>
         <location filename="../tsmuxerwindow.cpp" line="798"/>
         <source>ImgBurn -&gt; Free Sectors (e.g. 47,305,728)</source>
         <translation>ImgBurn の Free Sectors (例: 47,305,728)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="593"/>
-        <location filename="../tsmuxerwindow.cpp" line="793"/>
+        <location filename="../tsmuxerwindow.cpp" line="2059"/>
+        <location filename="../tsmuxerwindow.cpp" line="2593"/>
         <source>Where do I find this?</source>
         <translation>この値の調べ方</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="602"/>
-        <location filename="../tsmuxerwindow.cpp" line="794"/>
+        <location filename="../tsmuxerwindow.cpp" line="2068"/>
+        <location filename="../tsmuxerwindow.cpp" line="2594"/>
         <source>Build ISO</source>
         <translation>ISOを作成</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="604"/>
-        <location filename="../tsmuxerwindow.cpp" line="786"/>
+        <location filename="../tsmuxerwindow.cpp" line="2070"/>
+        <location filename="../tsmuxerwindow.cpp" line="2586"/>
         <source>BDMV folder:</source>
         <translation>BDMVフォルダー:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="605"/>
-        <location filename="../tsmuxerwindow.cpp" line="787"/>
+        <location filename="../tsmuxerwindow.cpp" line="2071"/>
+        <location filename="../tsmuxerwindow.cpp" line="2587"/>
         <source>Output ISO:</source>
         <translation>出力ISO:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="606"/>
-        <location filename="../tsmuxerwindow.cpp" line="788"/>
+        <location filename="../tsmuxerwindow.cpp" line="2072"/>
+        <location filename="../tsmuxerwindow.cpp" line="2588"/>
         <source>Layer-break guard (after break):</source>
         <translation>レイヤーブレイクガード (ブレイク後):</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="607"/>
-        <location filename="../tsmuxerwindow.cpp" line="789"/>
+        <location filename="../tsmuxerwindow.cpp" line="2073"/>
+        <location filename="../tsmuxerwindow.cpp" line="2589"/>
         <source>Disc type:</source>
         <translation>ディスクの種類:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="608"/>
-        <location filename="../tsmuxerwindow.cpp" line="790"/>
+        <location filename="../tsmuxerwindow.cpp" line="2074"/>
+        <location filename="../tsmuxerwindow.cpp" line="2590"/>
         <source>Free Sectors (ImgBurn):</source>
         <translation>Free Sectors (ImgBurn):</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="635"/>
+        <location filename="../tsmuxerwindow.cpp" line="2098"/>
         <source>Enter the disc&apos;s &quot;Free Sectors&quot; (from ImgBurn) to calculate the layer break(s) for the exact disc you are burning.</source>
         <translation>書き込むディスクに合わせてレイヤーブレイク位置を計算するため、ImgBurn に表示されるディスクの「Free Sectors」（空きセクター数）を入力してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="642"/>
+        <location filename="../tsmuxerwindow.cpp" line="2104"/>
         <source>Calculated layer break(s): %1</source>
         <translation>計算されたレイヤーブレイク位置: %1</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="662"/>
+        <location filename="../tsmuxerwindow.cpp" line="2127"/>
         <source>%1 sectors does not match any standard BD disc size. Double-check the Free Sectors value against ImgBurn.</source>
         <translation>%1 セクターは、どの標準的なBDディスク容量とも一致しません。ImgBurn の Free Sectors の値をもう一度確認してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="666"/>
+        <location filename="../tsmuxerwindow.cpp" line="2131"/>
         <source>%1 sectors looks like a %2 disc, but %3 is selected. Check the disc type above, or the Free Sectors value.</source>
         <translation>%1 セクターは %2 ディスクの値のようですが、%3 が選択されています。上のディスクの種類か、Free Sectors の値を確認してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="672"/>
+        <location filename="../tsmuxerwindow.cpp" line="2137"/>
         <source>%1 does not divide evenly across %2 layers. A correctly formatted %2-layer disc normally does, so check for a mistyped or wrong Free Sectors line. The break is still placed safely just under the boundary and the guard band absorbs the rounding.</source>
         <translation>%1 は %2 層で均等に割り切れません。正しくフォーマットされた %2 層ディスクでは通常割り切れるため、Free Sectors の値の入力ミスや読み間違いがないか確認してください。レイヤーブレイクは層境界のすぐ手前の安全な位置に配置され、端数はガード領域で吸収されます。</translation>
     </message>
@@ -3826,7 +3826,7 @@ Build the ISO anyway?</source>
         <translation>自己責任でご利用ください。100/128 GB の BD-R XL ディスクをまったく読み込めない Blu-ray プレーヤーも多く、お使いの機器で再生できる保証はありません。イメージを約 66 GB（最初の2層分）に抑えてディスクをファイナライズすると一部のプレーヤーでは再生できる可能性が上がりますが、66 GB でも再生が保証されるわけではありません。100/128 GB をフルに使うには、大容量の BD-R XL メディアへの対応を明記した新しめのプレーヤーが必要です。必ずお手持ちの機器でテストしてください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="696"/>
+        <location filename="../tsmuxerwindow.cpp" line="2178"/>
         <source>Alignment only, no defect protection.</source>
         <translation>アライメントのみで、不良セクターの保護はありません。</translation>
     </message>
@@ -3846,56 +3846,56 @@ Build the ISO anyway?</source>
         <translation>推奨。実測された約35 MBの欠陥を余裕をもってカバーします。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="738"/>
-        <location filename="../tsmuxerwindow.cpp" line="778"/>
+        <location filename="../tsmuxerwindow.cpp" line="2435"/>
+        <location filename="../tsmuxerwindow.cpp" line="2577"/>
         <source>BDMV folder -&gt; ISO</source>
         <translation>BDMVフォルダー → ISO</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="748"/>
+        <location filename="../tsmuxerwindow.cpp" line="2540"/>
         <source>Finding the disc&apos;s &quot;Free Sectors&quot;</source>
         <translation>ディスクの「Free Sectors」の確認方法</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="749"/>
+        <location filename="../tsmuxerwindow.cpp" line="2541"/>
         <source>&lt;b&gt;You only need ONE number from the blank disc: its total capacity in sectors.&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;b&gt;In ImgBurn:&lt;/b&gt;&lt;ol&gt;&lt;li&gt;Insert the blank BD-R / BD-RE disc.&lt;/li&gt;&lt;li&gt;Choose &lt;i&gt;Write image file to disc&lt;/i&gt;.&lt;/li&gt;&lt;li&gt;Under &lt;i&gt;Destination&lt;/i&gt;, select your burner.&lt;/li&gt;&lt;li&gt;In the right-hand &lt;i&gt;Device / Disc Information&lt;/i&gt; panel, read the &lt;b&gt;Free Sectors&lt;/b&gt; line (for example 47,305,728).&lt;/li&gt;&lt;li&gt;The &lt;i&gt;Number of Layers&lt;/i&gt; line just below tells you 50 / 100 / 128 GB.&lt;/li&gt;&lt;/ol&gt;Pick the matching disc type here and paste &lt;b&gt;Free Sectors&lt;/b&gt; into the box - the layer break(s) are calculated for you:&lt;ul&gt;&lt;li&gt;BD50 (2 layers): Free / 2&lt;/li&gt;&lt;li&gt;BD100 (3 layers): Free / 3 and Free x 2 / 3&lt;/li&gt;&lt;li&gt;BD128 (4 layers): Free / 4, Free x 2 / 4, Free x 3 / 4&lt;/li&gt;&lt;/ul&gt;&lt;b&gt;Important:&lt;/b&gt; use ImgBurn&apos;s &lt;i&gt;Free Sectors&lt;/i&gt;, not the Windows capacity - Windows can report a smaller number and put the break in the wrong place.</source>
         <translation>&lt;b&gt;空ディスクから必要な数値はひとつだけ、総容量（セクタ数）です。&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;b&gt;ImgBurnでの手順:&lt;/b&gt;&lt;ol&gt;&lt;li&gt;空のBD-R / BD-REディスクを挿入します。&lt;/li&gt;&lt;li&gt;&lt;i&gt;イメージファイルをディスクに書き込み&lt;/i&gt;を選択します。&lt;/li&gt;&lt;li&gt;&lt;i&gt;書き込み先&lt;/i&gt;でお使いのドライブを選択します。&lt;/li&gt;&lt;li&gt;右側の&lt;i&gt;デバイス/ディスク情報&lt;/i&gt;パネルで&lt;b&gt;Free Sectors&lt;/b&gt;（空きセクタ数）の行を確認します（例: 47,305,728）。&lt;/li&gt;&lt;li&gt;そのすぐ下の&lt;i&gt;レイヤー数&lt;/i&gt;の行で50 / 100 / 128 GBのどれかが分かります。&lt;/li&gt;&lt;/ol&gt;ここで該当するディスク種別を選び、&lt;b&gt;Free Sectors&lt;/b&gt;の値を入力欄に貼り付けてください。レイヤーブレイクは自動的に計算されます。&lt;ul&gt;&lt;li&gt;BD50（2層）: Free / 2&lt;/li&gt;&lt;li&gt;BD100（3層）: Free / 3 と Free x 2 / 3&lt;/li&gt;&lt;li&gt;BD128（4層）: Free / 4、Free x 2 / 4、Free x 3 / 4&lt;/li&gt;&lt;/ul&gt;&lt;b&gt;重要:&lt;/b&gt; Windowsが表示する容量ではなく、ImgBurnの&lt;i&gt;Free Sectors&lt;/i&gt;を使用してください。Windowsは小さめの値を報告することがあり、レイヤーブレイクの位置がずれる原因になります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="807"/>
+        <location filename="../tsmuxerwindow.cpp" line="2686"/>
         <source>Select the BDMV disc folder</source>
         <translation>BDMVディスクフォルダーの選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="819"/>
+        <location filename="../tsmuxerwindow.cpp" line="2756"/>
         <source>Output ISO</source>
         <translation>出力ISOファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="820"/>
+        <location filename="../tsmuxerwindow.cpp" line="2729"/>
         <source>Disk image (*.iso)</source>
         <translation>ディスクイメージ (*.iso)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="831"/>
-        <location filename="../tsmuxerwindow.cpp" line="838"/>
-        <location filename="../tsmuxerwindow.cpp" line="854"/>
-        <location filename="../tsmuxerwindow.cpp" line="859"/>
+        <location filename="../tsmuxerwindow.cpp" line="2787"/>
+        <location filename="../tsmuxerwindow.cpp" line="2793"/>
+        <location filename="../tsmuxerwindow.cpp" line="2801"/>
+        <location filename="../tsmuxerwindow.cpp" line="2819"/>
         <source>tsMuxeR</source>
         <translation>tsMuxeR</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="832"/>
+        <location filename="../tsmuxerwindow.cpp" line="2788"/>
         <source>Please select a BDMV folder and an output ISO file.</source>
         <translation>BDMVフォルダーと出力ISOファイルを選択してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="839"/>
+        <location filename="../tsmuxerwindow.cpp" line="2802"/>
         <source>Enter the disc&apos;s &quot;Free Sectors&quot; (from ImgBurn) so the layer break can be calculated for the exact disc you are burning.</source>
         <translation>書き込むディスクに合わせてレイヤーブレイクを計算するため、ImgBurnで表示されるディスクの「Free Sectors」を入力してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="845"/>
+        <location filename="../tsmuxerwindow.cpp" line="2808"/>
         <source>BD-R XL - read at your own risk</source>
         <translation>BD-R XL（再生は自己責任）</translation>
     </message>
@@ -3913,278 +3913,288 @@ Build the ISO anyway?</source>
 このままISOを作成しますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="855"/>
+        <location filename="../tsmuxerwindow.cpp" line="2826"/>
         <source>The selected folder has no BDMV subfolder. Continue anyway?</source>
         <translation>選択したフォルダーにBDMVサブフォルダーがありません。このまま続行しますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="860"/>
+        <location filename="../tsmuxerwindow.cpp" line="2830"/>
         <source>The output ISO already exists. Overwrite it?</source>
         <translation>出力先のISOは既に存在します。上書きしますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="862"/>
+        <location filename="../tsmuxerwindow.cpp" line="2833"/>
         <source>Building BD-ROM ISO from BDMV folder</source>
         <translation>BDMVフォルダーからBD-ROM ISOを作成中</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="880"/>
-        <location filename="../tsmuxerwindow.cpp" line="910"/>
+        <location filename="../tsmuxerwindow.cpp" line="2923"/>
+        <location filename="../tsmuxerwindow.cpp" line="3274"/>
         <source>Dual-layer (BD-R/RE DL)</source>
         <translation>2層 (BD-R/RE DL)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="884"/>
-        <location filename="../tsmuxerwindow.cpp" line="914"/>
+        <location filename="../tsmuxerwindow.cpp" line="2932"/>
+        <location filename="../tsmuxerwindow.cpp" line="3303"/>
         <source>Off</source>
         <translation>オフ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="885"/>
-        <location filename="../tsmuxerwindow.cpp" line="912"/>
+        <location filename="../tsmuxerwindow.cpp" line="2955"/>
+        <location filename="../tsmuxerwindow.cpp" line="3286"/>
         <source>Layer-break guard</source>
         <translation>レイヤーブレイクガード</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="893"/>
-        <location filename="../tsmuxerwindow.cpp" line="913"/>
+        <location filename="../tsmuxerwindow.cpp" line="2989"/>
+        <location filename="../tsmuxerwindow.cpp" line="3288"/>
         <source>Allow oversize</source>
         <translation>容量超過を許可</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="895"/>
-        <location filename="../tsmuxerwindow.cpp" line="911"/>
+        <location filename="../tsmuxerwindow.cpp" line="3009"/>
+        <location filename="../tsmuxerwindow.cpp" line="3275"/>
         <source>Fit to disc:</source>
         <translation>ディスク容量に合わせる:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1012"/>
+        <location filename="../tsmuxerwindow.cpp" line="3860"/>
         <source>Not supported</source>
         <translation>非対応</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1081"/>
-        <location filename="../tsmuxerwindow.cpp" line="1733"/>
+        <location filename="../tsmuxerwindow.cpp" line="4016"/>
+        <location filename="../tsmuxerwindow.cpp" line="5652"/>
         <source>Unsupported format</source>
         <translation>非対応の形式</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1082"/>
+        <location filename="../tsmuxerwindow.cpp" line="4021"/>
         <source>Can&apos;t detect stream type. File name: &quot;%1&quot;</source>
         <translation>ストリームの種類を検出できません。ファイル名:「%1」</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1082"/>
+        <location filename="../tsmuxerwindow.cpp" line="4020"/>
         <source>The .idx file &quot;%1&quot; has no .sub file beside it.</source>
         <translation>.idx ファイル &quot;%1&quot; と同じ場所に .sub ファイルがありません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1204"/>
-        <location filename="../tsmuxerwindow.cpp" line="1205"/>
-        <location filename="../tsmuxerwindow.cpp" line="1233"/>
+        <location filename="../tsmuxerwindow.cpp" line="4227"/>
+        <location filename="../tsmuxerwindow.cpp" line="4228"/>
+        <location filename="../tsmuxerwindow.cpp" line="4262"/>
         <source>(incompatible)</source>
         <translation>（非互換）</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1210"/>
+        <location filename="../tsmuxerwindow.cpp" line="4239"/>
         <source>%1 is only supported for MKV and Demux output. This track will be ignored for the selected output format.</source>
         <translation>%1はMKVおよびDemux出力でのみサポートされています。選択中の出力形式ではこのトラックは無視されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1214"/>
+        <location filename="../tsmuxerwindow.cpp" line="4243"/>
         <source>%1 is not supported for M2TS or Blu-ray output. This track will be ignored for the selected output format.</source>
         <translation>%1はM2TSおよびBlu-ray出力ではサポートされていません。選択中の出力形式ではこのトラックは無視されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1481"/>
+        <location filename="../tsmuxerwindow.cpp" line="4579"/>
         <source>Add media files</source>
         <translation>メディアファイルの追加</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1496"/>
+        <location filename="../tsmuxerwindow.cpp" line="4701"/>
         <source>File already exists</source>
         <translation>ファイルは既に存在します</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1497"/>
+        <location filename="../tsmuxerwindow.cpp" line="4703"/>
         <source>File &quot;%1&quot; already exists</source>
         <translation>ファイル「%1」は既に存在します</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1578"/>
+        <location filename="../tsmuxerwindow.cpp" line="4873"/>
         <source>Keep the DTS core, drop the HD part</source>
         <translation>DTS コアを残し、HD 部分を破棄</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1580"/>
+        <location filename="../tsmuxerwindow.cpp" line="4875"/>
         <source>Keep the AC-3 core, drop the TRUE-HD part</source>
         <translation>AC-3 コアを残し、TRUE-HD 部分を破棄</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1582"/>
+        <location filename="../tsmuxerwindow.cpp" line="4877"/>
         <source>Keep the AC-3 core, drop the DD+ part</source>
         <translation>AC-3 コアを残し、DD+ 部分を破棄</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1739"/>
+        <location filename="../tsmuxerwindow.cpp" line="5658"/>
         <source>Unsupported format or all tracks are not recognized. File name: &quot;%1&quot;</source>
         <translation>非対応の形式か、トラックを一つも認識できませんでした。ファイル名:「%1」</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1748"/>
+        <location filename="../tsmuxerwindow.cpp" line="5667"/>
         <source>Track %1 (TrackID %2) was not recognized and ignored. File name: &quot;%3&quot;</source>
         <translation>トラック%1（TrackID %2）は認識できなかったため無視されました。ファイル名:「%3」</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2917"/>
+        <location filename="../tsmuxerwindow.cpp" line="9497"/>
         <source>Start demuxing</source>
         <translation>Demuxを開始</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3137"/>
+        <location filename="../tsmuxerwindow.cpp" line="10582"/>
         <source>Save project file</source>
         <translation>プロジェクトファイルの保存</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3139"/>
+        <location filename="../tsmuxerwindow.cpp" line="10534"/>
         <source>tsMuxeR project file (*.meta);;All files (*)</source>
         <translation>tsMuxeRプロジェクトファイル (*.meta);;すべてのファイル (*)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1995"/>
+        <location filename="../tsmuxerwindow.cpp" line="6438"/>
         <source>Mux</source>
         <translation>Mux</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2014"/>
+        <location filename="../tsmuxerwindow.cpp" line="6511"/>
         <source>tsMuxeR error</source>
         <translation>tsMuxeRエラー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2018"/>
+        <location filename="../tsmuxerwindow.cpp" line="6517"/>
         <source>tsMuxeR not found!</source>
         <translation>tsMuxeRが見つかりません！</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2036"/>
+        <location filename="../tsmuxerwindow.cpp" line="6348"/>
+        <source>Examining &quot;%1&quot; (Esc stops it)</source>
+        <translation>「%1」を調べています (Esc で停止)</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.cpp" line="6541"/>
+        <source>The examination was stopped. Not added:</source>
+        <translation>調査を停止しました。追加されなかったもの:</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.cpp" line="6517"/>
         <source>Can&apos;t execute tsMuxeR!</source>
         <translation>tsMuxeRを実行できません！</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2497"/>
+        <location filename="../tsmuxerwindow.cpp" line="7390"/>
         <source>Select AC-3 file</source>
         <translation>AC-3ファイルの選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2497"/>
+        <location filename="../tsmuxerwindow.cpp" line="7390"/>
         <source>AC-3 audio (*.ac3);;All files (*)</source>
         <translation>AC-3音声 (*.ac3);;すべてのファイル (*)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2795"/>
-        <location filename="../tsmuxerwindow.cpp" line="2796"/>
+        <location filename="../tsmuxerwindow.cpp" line="9012"/>
+        <location filename="../tsmuxerwindow.cpp" line="9013"/>
         <source>No track selected</source>
         <translation>トラックが選択されていません</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2802"/>
+        <location filename="../tsmuxerwindow.cpp" line="9019"/>
         <source>Append media files</source>
         <translation>メディアファイルの連結</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2818"/>
+        <location filename="../tsmuxerwindow.cpp" line="9077"/>
         <source>Invalid file extension</source>
         <translation>無効なファイル拡張子</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2819"/>
+        <location filename="../tsmuxerwindow.cpp" line="9078"/>
         <source>Appended file must have same file extension.</source>
         <translation>連結するファイルは同じ拡張子である必要があります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2931"/>
+        <location filename="../tsmuxerwindow.cpp" line="9502"/>
         <source>Folder</source>
         <translation>フォルダー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3015"/>
+        <location filename="../tsmuxerwindow.cpp" line="9736"/>
         <source>Select output folder</source>
         <translation>出力フォルダーの選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3038"/>
+        <location filename="../tsmuxerwindow.cpp" line="9759"/>
         <source>Select file for muxing</source>
         <translation>Mux出力ファイルの選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3070"/>
-        <location filename="../tsmuxerwindow.cpp" line="3086"/>
+        <location filename="../tsmuxerwindow.cpp" line="9836"/>
+        <location filename="../tsmuxerwindow.cpp" line="9850"/>
         <source>Invalid file name</source>
         <translation>無効なファイル名</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3071"/>
+        <location filename="../tsmuxerwindow.cpp" line="9851"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;.m2ts&quot;</source>
         <translation>出力ファイル「%1」の拡張子が無効です。拡張子を「.m2ts」に変更してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3087"/>
+        <location filename="../tsmuxerwindow.cpp" line="9887"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;.iso&quot;</source>
         <translation>出力ファイル「%1」の拡張子が無効です。拡張子を「.iso」に変更してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5330"/>
+        <location filename="../tsmuxerwindow.cpp" line="9871"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;%2&quot;</source>
         <translation>出力ファイル「%1」の拡張子が無効です。拡張子を「%2」に変更してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3646"/>
+        <location filename="../tsmuxerwindow.cpp" line="6478"/>
         <source>File not added</source>
         <translation>ファイルを追加できませんでした</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3647"/>
+        <location filename="../tsmuxerwindow.cpp" line="6479"/>
         <source>tsMuxeR could not read the file &quot;%1&quot; (error code %2).</source>
         <translation>tsMuxeR はファイル「%1」を読み込めませんでした (エラーコード %2)。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3101"/>
+        <location filename="../tsmuxerwindow.cpp" line="10040"/>
         <source>file</source>
         <extracomment>Used in expressions &quot;Overwrite existing %1&quot; and &quot;The output %1 already exists&quot;.</extracomment>
         <translation>ファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3101"/>
+        <location filename="../tsmuxerwindow.cpp" line="10040"/>
         <source>directory</source>
         <translation>ディレクトリ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3103"/>
+        <location filename="../tsmuxerwindow.cpp" line="10042"/>
         <source>Overwrite existing %1?</source>
         <translation>既存の%1を上書きしますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3104"/>
+        <location filename="../tsmuxerwindow.cpp" line="10044"/>
         <source>The output %1 &quot;%2&quot; already exists. Do you want to overwrite it?</source>
         <translation>出力%1「%2」は既に存在します。上書きしますか？</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3121"/>
+        <location filename="../tsmuxerwindow.cpp" line="10088"/>
         <source>Muxing in progress</source>
         <translation>多重化を実行中</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3121"/>
+        <location filename="../tsmuxerwindow.cpp" line="10089"/>
         <source>Demuxing in progress</source>
         <translation>Demuxを実行中</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3164"/>
+        <location filename="../tsmuxerwindow.cpp" line="10609"/>
         <source>Can&apos;t create temporary meta file</source>
         <translation>一時metaファイルを作成できません</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3165"/>
+        <location filename="../tsmuxerwindow.cpp" line="10610"/>
         <source>Can&apos;t create temporary meta file &quot;%1&quot;</source>
         <translation>一時metaファイル「%1」を作成できません</translation>
     </message>
@@ -4289,7 +4299,7 @@ Build the ISO anyway?</source>
         <translation>データをディスクの内周側に保つ（外周を埋める）</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1"/>
+        <location filename="../tsmuxerwindow.cpp" line="3004"/>
         <source>The outer edge of a disc is the most error-prone part to burn. With this ticked, the movie is kept on the inner part of every layer and the outer edge is filled with zeros. The disc is muxed into a folder beside the image first and the image is then laid out from it, as on the BDMV folder -&gt; ISO tab, so the drive needs room for both while it runs. The zeros at the layer breaks are sized automatically, so the layer-break guard is not used. ISO output on a disc of two or more layers.</source>
         <translation>ディスクの外周は書き込みで最もエラーが起きやすい部分です。チェックを入れると、映画は各レイヤーの内側に置かれ、外周はゼロで埋められます。ディスクはまずイメージの隣のフォルダーに多重化され、そこから「BDMVフォルダー → ISO」タブと同じ方法でイメージが作られるため、実行中はドライブに両方を置ける空き容量が必要です。レイヤーブレイクのゼロは自動で決まるため、レイヤーブレイクガードは使われません。2層以上のディスクへのISO出力で使えます。</translation>
     </message>
@@ -4346,22 +4356,22 @@ Build the ISO anyway?</source>
         <translation>一般的な ~35 MB の欠陥はカバーできますが、実際のメディアではさらに大きな不良ゾーンもよく見られ、欠陥管理されたディスクでは実際の層切り替え位置が計算上のレイヤーブレイクより最大 128 MB 後方になることがあります。288 MB を推奨します。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1357"/>
+        <location filename="../tsmuxerwindow.cpp" line="3013"/>
         <source>Target disc size for the muxed output. Leave it Off to mux without a size limit. Pick the disc you intend to burn and tsMuxeR checks the finished size against that capacity and warns if it does not fit.</source>
         <translation>出力の目標ディスクサイズです。サイズ制限なしで多重化する場合は Off のままにします。書き込む予定のディスクを選ぶと、tsMuxeR が完成後のサイズをその容量と照合し、収まらない場合に警告します。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1363"/>
+        <location filename="../tsmuxerwindow.cpp" line="3019"/>
         <source>On a multi-layer disc the drive switches layers at a fixed point, and those sectors are the ones most likely to burn badly. Switch this on to fill them with zeros so no part of the movie sits there and playback runs smoothly across the break. Applies to ISO output.</source>
         <translation>多層ディスクではドライブが決まった位置で層を切り替えるため、その付近のセクタは書き込み不良が最も起きやすい場所です。有効にするとその領域をゼロで埋め、映像がそこに置かれないようにするので、層の切り替えをまたいでも再生が滑らかになります。ISO 出力に適用されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1367"/>
+        <location filename="../tsmuxerwindow.cpp" line="3023"/>
         <source>How much to fill at the layer break. 288 MB covers the usual defect zone. Larger values are safer but take that space away from the movie.</source>
         <translation>層の切り替え位置を埋める量です。288 MB で通常の不良領域を覆えます。大きくするほど安全ですが、その分の容量が映像から失われます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1370"/>
+        <location filename="../tsmuxerwindow.cpp" line="3026"/>
         <source>Mux even when the result does not fit the disc size chosen above. Useful when you burn to a larger disc than selected or write the image to disk only. The image will not fit the selected disc.</source>
         <translation>上で選んだディスクサイズに収まらない場合でも多重化します。選択したものより大きなディスクに書き込む場合や、イメージをハードディスクに書き出すだけの場合に便利です。イメージは選択したディスクには収まりません。</translation>
     </message>
@@ -4483,17 +4493,17 @@ Build the ISO anyway?</source>
         <translation>Blu-ray ドライブが供給する必要があるのは 48 Mbit/s、UHD ドライブでは 109 だけです。多重化は、ソース自体がディスクであっても、バーストでそれ以上を要求することがあります。そのようなイメージはハードディスクからは再生できますが、単体プレーヤーでは引っかかったり起動しなかったりすることがあります。これは Blu-ray が作られるレートにディスクを抑えます。プレーヤーが読める速度を超えたイメージを承知で望む場合にのみオフにしてください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="278"/>
+        <location filename="../tsmuxerwindow.ui" line="322"/>
         <source>remove all</source>
         <translation>すべて削除</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="723"/>
+        <location filename="../tsmuxerwindow.cpp" line="1787"/>
         <source>Empty the list: every input file and every track goes, and the output name and the track settings go back to what they are for a fresh start. Removing them one at a time does the same thing, only slower, because the meta file is rebuilt after each one.</source>
         <translation>リストを空にします。入力ファイルとトラックがすべて削除され、出力ファイル名とトラック設定は最初の状態に戻ります。1 つずつ削除しても結果は同じですが、削除のたびに meta ファイルが作り直されるため時間がかかります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="3001"/>
+        <location filename="../tsmuxerwindow.ui" line="3310"/>
         <source>Open meta file</source>
         <translation>meta ファイルを開く</translation>
     </message>
@@ -4503,97 +4513,97 @@ Build the ISO anyway?</source>
         <translation>meta ファイルを読み込み、その内容のまま多重化します。テキストは下の meta ファイル欄に表示され、多重化に渡されるのはこの欄の内容なので、ファイルに書かれていることがそのまま使われます。トラック一覧はこのファイルからは作られないため一致しません。一覧から meta を作り直すには「meta を自動生成に戻す」を使ってください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4707"/>
+        <location filename="../tsmuxerwindow.cpp" line="10533"/>
         <source>Open project file</source>
         <translation>プロジェクトファイルを開く</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4722"/>
+        <location filename="../tsmuxerwindow.cpp" line="10549"/>
         <source>Can&apos;t open meta file</source>
         <translation>meta ファイルを開けません</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4723"/>
+        <location filename="../tsmuxerwindow.cpp" line="10550"/>
         <source>Can&apos;t open meta file &quot;%1&quot;</source>
         <translation>meta ファイル &quot;%1&quot; を開けません</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4733"/>
+        <location filename="../tsmuxerwindow.cpp" line="10561"/>
         <source>Empty file</source>
         <translation>空のファイル</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4734"/>
+        <location filename="../tsmuxerwindow.cpp" line="10562"/>
         <source>The meta file &quot;%1&quot; is empty.</source>
         <translation>meta ファイル &quot;%1&quot; は空です。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4253"/>
+        <location filename="../tsmuxerwindow.cpp" line="9209"/>
         <source>Check all tracks of this type</source>
         <translation>この種類のトラックをすべて選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4254"/>
+        <location filename="../tsmuxerwindow.cpp" line="9210"/>
         <source>Uncheck all tracks of this type</source>
         <translation>この種類のトラックの選択をすべて解除</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4256"/>
+        <location filename="../tsmuxerwindow.cpp" line="9212"/>
         <source>Check all tracks in this language</source>
         <translation>この言語のトラックをすべて選択</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4257"/>
+        <location filename="../tsmuxerwindow.cpp" line="9213"/>
         <source>Uncheck all tracks in this language</source>
         <translation>この言語のトラックの選択をすべて解除</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1931"/>
+        <location filename="../tsmuxerwindow.ui" line="2290"/>
         <source>Split at chapters</source>
         <translation>チャプターで分割</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="726"/>
+        <location filename="../tsmuxerwindow.cpp" line="1775"/>
         <source>Start a new file at every chapter. The marks come from the source: a Blu-ray playlist&apos;s own chapters, or a Matroska&apos;s chapter list. A list typed on the Blu-ray tab overrides them. A file always begins at a key frame, so a split lands on the first one at or after the mark; on a disc, whose marks already sit on key frames, that is the mark itself.</source>
         <translation>チャプターごとに新しいファイルを開始します。位置はソースから取ります。Blu-ray プレイリスト自身のチャプター、または Matroska のチャプター一覧です。Blu-ray タブに入力した一覧はそれより優先されます。ファイルは必ずキーフレームから始まるため、分割位置は該当位置以降の最初のキーフレームになります。ディスクの場合は位置がすでにキーフレーム上にあるため、その位置そのものになります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="793"/>
+        <location filename="../tsmuxerwindow.ui" line="845"/>
         <source>Write as Wave64 (demux only)</source>
         <translation>Wave64 で書き出す (デマルチプレクスのみ)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="726"/>
+        <location filename="../tsmuxerwindow.cpp" line="1762"/>
         <source>Write this track as Sony Wave64 rather than as a WAV. A WAV states its sizes in 32 bits, so it cannot describe a file past 4 GiB and a long track has to come out as two, each one playable and with nothing lost. Wave64 is the same audio with 64 bit sizes and stays a single file. tsMuxeR reads both, and so does most software that handles long recordings.</source>
         <translation>このトラックを WAV ではなく Sony Wave64 で書き出します。WAV はサイズを 32 ビットで表すため 4 GiB を超えるファイルを表現できず、長いトラックは 2 つに分かれて出力されます。どちらも再生でき、失われるものはありません。Wave64 は同じ音声をサイズだけ 64 ビットにしたもので、1 つのファイルのままです。tsMuxeR は両方を読め、長時間収録を扱うソフトの多くも同様です。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1224"/>
+        <location filename="../tsmuxerwindow.ui" line="1400"/>
         <source>Language codes:</source>
         <translation>言語コード:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="500"/>
+        <location filename="../tsmuxerwindow.cpp" line="1070"/>
         <source>As the source says</source>
         <translation>ソースのまま</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="501"/>
+        <location filename="../tsmuxerwindow.cpp" line="1071"/>
         <source>Terminological (ell, deu, nld)</source>
         <translation>用語 (ell, deu, nld)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="502"/>
+        <location filename="../tsmuxerwindow.cpp" line="1072"/>
         <source>Bibliographic (gre, ger, dut)</source>
         <translation>書誌 (gre, ger, dut)</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="727"/>
+        <location filename="../tsmuxerwindow.cpp" line="1768"/>
         <source>Which form a language read from a disc or a container is shown in. Twenty languages have two codes in ISO 639-2: Greek is ell or gre, German deu or ger. Discs mostly carry the first kind and eac3to reports the second, so this chooses which you see. It also decides what a mux writes, because the meta file is built from what is shown. A language you type into a file name is left exactly as you typed it. The setting is remembered.</source>
         <translation>ディスクやコンテナーから読み取った言語をどの形式で表示するかです。ISO 639-2 では 20 の言語にコードが 2 つあります。ギリシャ語は ell または gre、ドイツ語は deu または ger です。ディスクの多くは前者を持ち、eac3to は後者を報告するため、どちらを見るかをここで選びます。meta ファイルは表示された内容から作られるので、多重化で書き込まれる値もこれで決まります。ファイル名に書いた言語はそのまま残ります。設定は記憶されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2108"/>
+        <location filename="../tsmuxerwindow.ui" line="2458"/>
         <source>Keep SRT subtitles as text (Matroska and Demux)</source>
         <translation>SRT 字幕をテキストのまま保持 (Matroska と Demux)</translation>
     </message>
@@ -4606,158 +4616,158 @@ Build the ISO anyway?</source>
         <translation>テキスト字幕の各トラックを 2 回書き出します。1 つはテキストのまま (描画できるプレーヤー向け)、もう 1 つは下のフォントと位置の設定で画像として描画したもの (画像しか表示できないプレーヤー向け) です。テキストを保持する Matroska と分離出力で使えます。画像のためにソースをもう一度読み込みます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2105"/>
+        <location filename="../tsmuxerwindow.ui" line="2455"/>
         <source>Copy each SRT subtitle as text, with its tags and times, instead of drawing it into pictures. Matroska keeps it as a text track and Demux writes an SRT file. The other outputs cannot carry text subtitles and always draw them. The font and position settings below do not apply to text.</source>
         <translation>各 SRT 字幕を画像に描画せず、タグとタイミングを含めてテキストのままコピーします。Matroska ではテキストトラックとして保持され、Demux では SRT ファイルが書き出されます。その他の出力はテキスト字幕を格納できないため、常に描画されます。下のフォントと位置の設定はテキストには適用されません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="914"/>
-        <location filename="../tsmuxerwindow.cpp" line="218"/>
+        <location filename="../tsmuxerwindow.ui" line="953"/>
+        <location filename="../tsmuxerwindow.cpp" line="323"/>
         <source>Matroska options</source>
         <translation>Matroskaオプション</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="922"/>
+        <location filename="../tsmuxerwindow.ui" line="961"/>
         <source>Track name:</source>
         <translation>トラック名:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="936"/>
+        <location filename="../tsmuxerwindow.ui" line="975"/>
         <source>Forced</source>
         <translation>強制</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="943"/>
+        <location filename="../tsmuxerwindow.ui" line="982"/>
         <source>Hearing impaired</source>
         <translation>聴覚障害者向け</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="950"/>
+        <location filename="../tsmuxerwindow.ui" line="989"/>
         <source>Visually impaired</source>
         <translation>視覚障害者向け</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="957"/>
+        <location filename="../tsmuxerwindow.ui" line="996"/>
         <source>Text descriptions</source>
         <translation>テキスト説明</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="964"/>
+        <location filename="../tsmuxerwindow.ui" line="1003"/>
         <source>Original language</source>
         <translation>オリジナル言語</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="971"/>
+        <location filename="../tsmuxerwindow.ui" line="1010"/>
         <source>Commentary</source>
         <translation>コメンタリー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="0"/>
+        <location filename="../tsmuxerwindow.ui" line="2128"/>
         <source>Video</source>
         <translation>ビデオ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="0"/>
+        <location filename="../tsmuxerwindow.ui" line="2125"/>
         <source>Matroska output only: the chosen video track is written as the default one (Default = Yes), whatever its source says. A disc and a transport stream have no such flag for video.</source>
         <translation>Matroska 出力のみ: 選んだビデオトラックを、ソースの指定にかかわらず既定のトラック (Default = はい) として書き込みます。ディスクとトランスポートストリームにはビデオ用のこのフラグがありません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="0"/>
+        <location filename="../tsmuxerwindow.ui" line="1020"/>
         <source>Enabled</source>
         <translation>有効</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="0"/>
+        <location filename="../tsmuxerwindow.ui" line="1017"/>
         <source>Unticked, a player does not play the track (Matroska FlagEnabled 0).</source>
         <translation>チェックを外すと、プレーヤーはこのトラックを再生しません (Matroska FlagEnabled 0)。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="980"/>
+        <location filename="../tsmuxerwindow.ui" line="1032"/>
         <source>The name and the flags are written to a Matroska output only.</source>
         <translation>名前とフラグはMatroska出力にのみ書き込まれます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="2901"/>
+        <location filename="../tsmuxerwindow.cpp" line="4234"/>
         <source>%1 is only supported for MKV output. This track will be ignored for the selected output format.</source>
         <translation>%1はMKV出力でのみサポートされています。選択中の出力形式ではこのトラックは無視されます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2974"/>
+        <location filename="../tsmuxerwindow.ui" line="3046"/>
         <source>Title:</source>
         <translation>タイトル:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2987"/>
+        <location filename="../tsmuxerwindow.ui" line="3059"/>
         <source>Keep the editions and links of a Matroska source</source>
         <translation>Matroskaソースのエディションとリンクを保持</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2984"/>
+        <location filename="../tsmuxerwindow.ui" line="3056"/>
         <source>Keep a Matroska source's chapters exactly as they are, every edition and every link to another file, and its segment identity, so that ordered editions and linked files still work after the remux. The file is read as it is stored, not as its ordered edition plays it. Not with a join, a cut or a split.</source>
         <translation>Matroskaソースのチャプターを、すべてのエディションと他のファイルへのリンクを含めてそのまま保持し、セグメントの識別情報も保持します。これにより、順序付きエディションとリンクされたファイルはリマックス後も機能します。ファイルは順序付きエディションの再生順ではなく、保存されているとおりに読み込まれます。結合、カット、分割とは併用できません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="629"/>
+        <location filename="../tsmuxerwindow.ui" line="669"/>
         <source>Mark as HDR10 on a UHD disc</source>
         <translation>UHDディスクでHDR10として表示する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="626"/>
+        <location filename="../tsmuxerwindow.ui" line="666"/>
         <source>For an HEVC track whose stream says SDR, on a UHD Blu-ray disc only: the disc marks it as HDR10. A player then switches the screen to HDR while the picture is coded for SDR, so check how it looks first.</source>
         <translation>ストリームがSDRを示すHEVCトラック用で、UHD Blu-rayディスクのみ：ディスクはこれをHDR10として示します。プレーヤーは画面をHDRに切り替えますが、映像はSDR用に符号化されているため、まず見え方を確認してください。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2215"/>
+        <location filename="../tsmuxerwindow.ui" line="2481"/>
         <source>Also save drawn SRT subtitles as .srt files</source>
         <translation>描画したSRT字幕を.srtファイルとしても保存する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2212"/>
+        <location filename="../tsmuxerwindow.ui" line="2478"/>
         <source>While SRT subtitles are drawn into pictures, also write each SRT track as text, to an .srt file named after the output and the track's row in the list.</source>
         <translation>SRT字幕を画像に描画する間、各SRTトラックをテキストとして.srtファイルにも書き出します。ファイル名は出力名とリスト内のトラックの行番号から付けられます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2225"/>
+        <location filename="../tsmuxerwindow.ui" line="2504"/>
         <source>Draw ASS and SSA subtitles as plain text, without their styles</source>
         <translation>ASS・SSA字幕をスタイルなしのプレーンテキストとして描画する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2222"/>
+        <location filename="../tsmuxerwindow.ui" line="2501"/>
         <source>ASS and SSA subtitles from a Matroska file are drawn with libass, as their script says: with their styles, colours, positions and animations, and with the fonts attached to the file. Tick this to draw them as plain text with the font settings below instead.</source>
         <translation>MatroskaファイルのASS・SSA字幕は、スクリプトのとおりにlibassで描画されます。スタイル、色、位置、アニメーション、そしてファイルに添付されたフォントがそのまま使われます。チェックすると、代わりに下のフォント設定でプレーンテキストとして描画します。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2234"/>
+        <location filename="../tsmuxerwindow.ui" line="2513"/>
         <source>Fonts folder for ASS and SSA subtitles:</source>
         <translation>ASS・SSA字幕用のフォントフォルダー:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2241"/>
+        <location filename="../tsmuxerwindow.ui" line="2520"/>
         <source>A folder of fonts that ASS and SSA subtitles may use, besides the fonts attached to the file and the fonts installed on this computer. Leave it empty for none.</source>
         <translation>ASS・SSA字幕が使用できるフォントのフォルダーです。ファイルに添付されたフォントとこのコンピューターにインストールされたフォントに加えて使われます。不要な場合は空のままにします。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="902"/>
+        <location filename="../tsmuxerwindow.cpp" line="1397"/>
         <source>Fonts folder for ASS and SSA subtitles</source>
         <translation>ASS・SSA字幕用のフォントフォルダー</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="3122"/>
+        <location filename="../tsmuxerwindow.ui" line="3180"/>
         <source>Build the meta file from the settings</source>
         <translation>設定からメタファイルを作成する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="3119"/>
+        <location filename="../tsmuxerwindow.ui" line="3177"/>
         <source>Ticked, the meta file below is built from the settings of the tabs, and every change there goes into it. Editing the text by hand, or opening a meta file, unticks it: the text is then muxed as it stands, and changes in the tabs are not applied. Tick it again to build the meta file from the settings once more; the text edited by hand is replaced.</source>
         <translation>チェックすると、下のメタファイルは各タブの設定から作成され、そこでの変更はすべて反映されます。テキストを手で編集するか、メタファイルを開くとチェックが外れます。このときテキストはそのまま多重化され、タブでの変更は反映されません。もう一度チェックすると、設定からメタファイルを作り直します。手で編集したテキストは置き換えられます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="3132"/>
+        <location filename="../tsmuxerwindow.ui" line="3190"/>
         <source>This change is not in the meta file, because the meta file was edited by hand. Tick the box above to build it from the settings again.</source>
         <translation>メタファイルが手で編集されているため、この変更はメタファイルに反映されていません。上のチェックボックスをオンにすると、設定から作り直します。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="6020"/>
+        <location filename="../tsmuxerwindow.cpp" line="10648"/>
         <source>Meta file (edited by hand: changes in the tabs are not applied)</source>
         <translation>メタファイル(手で編集済み: タブでの変更は反映されません)</translation>
     </message>
@@ -4790,8 +4800,16 @@ Build the ISO anyway?</source>
         <translation>未完成の出力を残しました: %1</translation>
     </message>
     <message>
+        <source>The old disc could not be put back whole: what is missing of it in %1 is in %2.</source>
+        <translation>以前のディスクを完全には戻せませんでした: %1 に欠けている分は %2 にあります。</translation>
+    </message>
+    <message>
         <source>The unfinished output was removed.</source>
         <translation>未完成の出力を削除しました。</translation>
+    </message>
+    <message>
+        <source>The job that ran removes its unfinished output. The jobs that had succeeded keep their outputs; the others stay in the queue.</source>
+        <translation>実行中のジョブは未完成の出力を削除します。成功したジョブの出力はそのまま残り、それ以外のジョブはキューに残ります。</translation>
     </message>
     <message>
         <source>No output was written.</source>
@@ -5142,27 +5160,27 @@ Build the ISO anyway?</source>
         <translation>クリップ (.m2ts ファイル) の中での、同じ種類のトラックの中のこのトラックの番号 (PID 順) です。プレイリストの番号と異なることがあります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="173"/>
+        <location filename="../tsmuxerwindow.ui" line="174"/>
         <source>A part of the chosen file, to attach to a problem report in place of the whole file</source>
         <translation>選択したファイルの一部で、ファイル全体の代わりに問題報告に添付するもの</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="176"/>
+        <location filename="../tsmuxerwindow.ui" line="177"/>
         <source>Make a sample...</source>
         <translation>サンプルを作成...</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="830"/>
+        <location filename="../tsmuxerwindow.ui" line="831"/>
         <source>Drop the AC-3 core, keep the lossless part</source>
         <translation>AC-3 コアを破棄し、ロスレス部分を残す</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1329"/>
+        <location filename="../tsmuxerwindow.ui" line="1375"/>
         <source>tsMuxeR writes a text file of each mux: what it was given, every message, what each track read and left out, and what it wrote. Save report... in the progress window keeps it, to attach to a problem report in place of the file itself. Folder names are left out of it, and the names of files, titles, track names and chapter names are replaced by placeholders.</source>
         <translation>tsMuxeR は多重化ごとにテキストファイルを書き出します。与えられた内容、すべてのメッセージ、各トラックが読み込んだ内容と省いた内容、書き出した内容です。進行状況ウィンドウの「レポートを保存...」で保存し、ファイルそのものの代わりに問題報告に添付できます。フォルダー名は含まれず、ファイル名、タイトル、トラック名、チャプター名はプレースホルダーに置き換えられます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1332"/>
+        <location filename="../tsmuxerwindow.ui" line="1378"/>
         <source>Write a report of each mux for a problem report</source>
         <translation>問題報告用に、多重化ごとにレポートを書き出す</translation>
     </message>
@@ -5176,82 +5194,82 @@ If this appeared while a file was still being examined, or as the window was clo
 ファイルをまだ調べている間、またはウィンドウを閉じるときにこれが表示された場合、プロセスは完了する前に終了しました。何も書き出されていません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="1184"/>
+        <location filename="../tsmuxerwindow.cpp" line="1732"/>
         <source>A Blu-ray carries a TrueHD track with its AC-3 core braided into the same stream, and a Matroska file has to keep them apart. Give the ROW NUMBER of the AC-3 track in the list above and the two are put back together, which is what a disc needs. 0 leaves them separate. That row keeps its tick and is still shown, it simply travels inside the TrueHD track instead of being written on its own.</source>
         <translation>Blu-ray の TrueHD トラックには AC-3 コアが同じストリーム内に編み込まれていますが、Matroska ファイルでは両者を分けておく必要があります。上のリストにある AC-3 トラックの行番号を指定すると、ディスクに必要な形で両者が再び結合されます。0 では分けたままです。その行はチェックが付いたまま表示されますが、単独で書き出されるのではなく TrueHD トラックの中に含まれます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1339"/>
+        <location filename="../tsmuxerwindow.ui" line="1385"/>
         <source>A Blu-ray disc has numbers for 32 tracks of each kind (audio, subtitles, secondary audio, secondary video). More tracks can be written with --allow-extra-tracks: some players show the tracks past the 32nd, others leave them out. Ticked, Start muxing asks first; unticked, they are written without the question.</source>
         <translation>Blu-ray ディスクには、種類ごと（音声、字幕、副音声、副映像）に 32 トラック分の番号しかありません。--allow-extra-tracks でそれ以上のトラックも書き込めます。33 番目以降のトラックを表示するプレーヤーもあれば、無視するプレーヤーもあります。チェックすると多重化の開始前に確認し、外すと確認せずに書き込みます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="1342"/>
+        <location filename="../tsmuxerwindow.ui" line="1388"/>
         <source>Ask before writing more than 32 tracks of one kind to a disc</source>
         <translation>同じ種類のトラックを 32 を超えてディスクに書き込む前に確認する</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4604"/>
+        <location filename="../tsmuxerwindow.cpp" line="5804"/>
         <source>angle %1</source>
         <translation>アングル %1</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="4649"/>
+        <location filename="../tsmuxerwindow.cpp" line="5861"/>
         <source>%1 angle %2</source>
         <translation>%1 アングル %2</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5124"/>
+        <location filename="../tsmuxerwindow.cpp" line="6770"/>
         <source>%1 audio tracks</source>
         <translation>%1 本の音声トラック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5126"/>
+        <location filename="../tsmuxerwindow.cpp" line="6772"/>
         <source>%1 secondary audio tracks</source>
         <translation>%1 本の副音声トラック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5128"/>
+        <location filename="../tsmuxerwindow.cpp" line="6774"/>
         <source>%1 subtitle tracks</source>
         <translation>%1 本の字幕トラック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5130"/>
+        <location filename="../tsmuxerwindow.cpp" line="6776"/>
         <source>%1 secondary video tracks</source>
         <translation>%1 本の副映像トラック</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7167"/>
+        <location filename="../tsmuxerwindow.cpp" line="9979"/>
         <source>More tracks than a disc has numbers for</source>
         <translation>ディスクの番号を超えるトラック数</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7169"/>
+        <location filename="../tsmuxerwindow.cpp" line="9981"/>
         <source>This disc gets %1. A Blu-ray disc has numbers for 32 tracks of each kind.</source>
         <translation>このディスクには %1 があります。Blu-ray ディスクには種類ごとに 32 トラック分の番号しかありません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7170"/>
+        <location filename="../tsmuxerwindow.cpp" line="9950"/>
         <source> and </source>
         <translation>と</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7172"/>
+        <location filename="../tsmuxerwindow.cpp" line="9984"/>
         <source>The tracks past the 32nd get numbers outside that range. Some players show them, others leave them out. Leave tracks out to keep within 32, or write the disc anyway.</source>
         <translation>33 番目以降のトラックには、その範囲外の番号が付きます。表示するプレーヤーもあれば、無視するプレーヤーもあります。32 以内に収めるにはトラックを減らしてください。そのままディスクを書き込むこともできます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7174"/>
+        <location filename="../tsmuxerwindow.cpp" line="9955"/>
         <source>Write the disc anyway</source>
         <translation>それでもディスクを書き込む</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7177"/>
+        <location filename="../tsmuxerwindow.cpp" line="9989"/>
         <source>Don&apos;t ask again</source>
         <translation>今後は確認しない</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="7178"/>
+        <location filename="../tsmuxerwindow.cpp" line="9990"/>
         <source>The question comes back with the tick on the General tab.</source>
         <translation>「全般」タブのチェックで、この確認が再び表示されます。</translation>
     </message>
@@ -5390,27 +5408,27 @@ If this appeared while a file was still being examined, or as the window was clo
         <translation>タイトル %1 がタイトル %2 と異なる位置:</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5946"/>
+        <location filename="../tsmuxerwindow.cpp" line="7614"/>
         <source>Track %1: AC-3 %2, %3</source>
         <translation>トラック %1: AC-3 %2、%3</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5956"/>
+        <location filename="../tsmuxerwindow.cpp" line="7624"/>
         <source>A core can only be created from a track of a single file.</source>
         <translation>コアは単一ファイルのトラックからのみ作成できます。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5960"/>
+        <location filename="../tsmuxerwindow.cpp" line="7627"/>
         <source>The TrueHD track %1 of %2 has no AC-3 core. Some players will not play it.</source>
         <translation>%2 の TrueHD トラック %1 には AC-3 コアがありません。一部のプレーヤーでは再生されません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="5963"/>
+        <location filename="../tsmuxerwindow.cpp" line="7630"/>
         <source>The TrueHD file %1 has no AC-3 core. Some players will not play it.</source>
         <translation>TrueHD ファイル %1 には AC-3 コアがありません。一部のプレーヤーでは再生されません。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.cpp" line="3182"/>
+        <location filename="../tsmuxerwindow.cpp" line="3806"/>
         <source>AC-4 audio</source>
         <translation>AC-4 オーディオ</translation>
     </message>
@@ -5431,12 +5449,12 @@ If this appeared while a file was still being examined, or as the window was clo
         <translation>AVS3 オーディオ</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2270"/>
+        <location filename="../tsmuxerwindow.ui" line="2491"/>
         <source>Blu-ray text subtitles go into a Matroska file as SRT, which every player reads. Without this tick they stay TextST, which many players do not read.</source>
         <translation>Blu-ray テキスト字幕は、どのプレーヤーでも読める SRT として Matroska ファイルに入ります。オフにすると、多くのプレーヤーが読めない TextST のままになります。</translation>
     </message>
     <message>
-        <location filename="../tsmuxerwindow.ui" line="2273"/>
+        <location filename="../tsmuxerwindow.ui" line="2494"/>
         <source>Convert Blu-ray text subtitles (TextST) to SRT</source>
         <translation>Blu-ray テキスト字幕 (TextST) を SRT に変換</translation>
     </message>
@@ -5700,57 +5718,57 @@ If this appeared while a file was still being examined, or as the window was clo
 <context>
     <name>muxForm</name>
     <message>
-        <location filename="../muxForm.ui" line="13"/>
+        <location filename="../muxForm.ui" line="14"/>
         <source>Muxing in progress</source>
         <translation>多重化を実行中</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="32"/>
+        <location filename="../muxForm.ui" line="33"/>
         <source>Status and progress</source>
         <translation>状態と進行状況</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="43"/>
+        <location filename="../muxForm.ui" line="44"/>
         <source>Muxing in progress.</source>
         <translation>多重化を実行しています。</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="73"/>
+        <location filename="../muxForm.ui" line="74"/>
         <source>Progress: 0.0%</source>
         <translation>進行状況: 0.0%</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="98"/>
+        <location filename="../muxForm.ui" line="99"/>
         <source>Output</source>
         <translation>出力</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="114"/>
+        <location filename="../muxForm.ui" line="115"/>
         <source>tsMuxeR output:</source>
         <translation>tsMuxeRの出力:</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="144"/>
+        <location filename="../muxForm.ui" line="145"/>
         <source>Errors:</source>
         <translation>エラー:</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="198"/>
+        <location filename="../muxForm.ui" line="199"/>
         <source>OK</source>
         <translation>OK</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="211"/>
+        <location filename="../muxForm.ui" line="238"/>
         <source>Abort</source>
         <translation>中止</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="211"/>
+        <location filename="../muxForm.ui" line="212"/>
         <source>Save report...</source>
         <translation>レポートを保存...</translation>
     </message>
     <message>
-        <location filename="../muxForm.ui" line="224"/>
+        <location filename="../muxForm.ui" line="225"/>
         <source>Make a sample...</source>
         <translation>サンプルを作成...</translation>
     </message>

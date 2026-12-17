@@ -12,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 
+#include "abstractDemuxer.h"
 #include "nalUnits.h"
 #include "pictureEnd.h"
 #include "vodCoreException.h"
@@ -80,9 +81,525 @@ void MPEGStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bo
     {
         if (m_joinStarts.front() >= blockStart && !m_joinPos)
             m_joinPos = m_tmpBuffer + keptLen + (m_joinStarts.front() - blockStart);
+        m_lossJoinByte = m_joinStarts.front();
         m_joinStarts.erase(m_joinStarts.begin());
     }
     m_tmpBufferLen = 0;
+}
+
+// ** THE PICTURE AFTER LOST DATA GOES ON AT THE TIME OF ITS PES. ** A video reader counts its pictures and takes only
+// the first time from the source, so where packets of the track were lost in a transport stream, every picture after
+// the loss came early by the pictures lost, to the end, less what the order count of H.264 or HEVC happened to bridge:
+// nothing for MPEG-2, nothing where a key picture went with the loss, and a whole wrap of the count more where it wraps
+// (twice the loss, with pictures shown before they were decoded). The demuxer hands on the PES time before the loss
+// and those after it (TSDemuxer::noteVideoLoss). The reader notes how its presentation time stands from the PES time
+// at the picture before the loss; at the first key picture after it, which begins its group anew, it measures how the
+// two stand there, and its clock moves on by the difference, in whole frames, never back and by at most 10 s. The
+// pictures between the loss and that key picture keep the times they are counted to. A track with no loss gets no
+// such marks, and nothing changes for it.
+void MPEGStreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs, const int64_t gapNs)
+{
+    if (gapNs != AbstractDemuxer::PES_MARK)
+    {
+        AbstractStreamReader::addTimeJump(atByte, toNs, atNs, gapNs);
+        return;
+    }
+    if ((atNs & LOSS_MARK_JOINED) != 0)
+    {
+        if (m_joinLeads.size() < 8192)
+            m_joinLeads.emplace_back(atByte, (atNs & ~LOSS_MARK_JOINED) / LOSS_MARK_DTS * (INTERNAL_PTS_FREQ / 90000));
+        return;
+    }
+    const int64_t kindNs = atNs & ~(LOSS_MARK_CLEAN | LOSS_MARK_UNEVEN);
+    if ((kindNs & 3) == 0)
+        return;
+    const auto pts = static_cast<int64_t>(static_cast<double>(toNs) * INTERNAL_PTS_FREQ / 1e9);
+    const LossMark mark{atByte,
+                        pts,
+                        kindNs & (LOSS_MARK_DTS - 1),
+                        pts - kindNs % LOSS_MARK_LOST / LOSS_MARK_DTS * (INTERNAL_PTS_FREQ / 90000),
+                        kindNs / LOSS_MARK_LOST,
+                        (atNs & LOSS_MARK_CLEAN) != 0};
+    // in the order of the data: the marks of a hole come after those of the hole before, which can reach past its
+    // first picture, and the picture took them only once those were taken, up to three pictures late
+    std::vector<LossMark>& marks = (atNs & LOSS_MARK_UNEVEN) != 0 ? m_unevenMarks : m_lossMarks;
+    marks.insert(std::upper_bound(marks.begin(), marks.end(), atByte,
+                                  [](const int64_t at, const LossMark& m) { return at < m.atByte; }),
+                 mark);
+}
+
+int64_t MPEGStreamReader::joinLeadAt(const int64_t atByte)
+{
+    int64_t lead = -1;
+    size_t taken = 0;
+    for (const auto& [byte, value] : m_joinLeads)
+    {
+        if (byte > atByte)
+            break;
+        lead = value;
+        ++taken;
+    }
+    m_joinLeads.erase(m_joinLeads.begin(), m_joinLeads.begin() + static_cast<std::ptrdiff_t>(taken));
+    return lead;
+}
+
+// ** THE SOUND IS TOLD WHICH LOSS OF THE PICTURE ENDED, AND HOW MUCH OF THE PICTURE IT TOOK. ** The sound set against
+// the picture (SimplePacketizerReader::notePictureLossEnd) took the outcome of an earlier loss for a later one, and
+// compared its own step with the picture's move, which is short of what was lost where the order count bridged part
+// of the loss.
+void MPEGStreamReader::endLoss(const int outcome)
+{
+    m_lossOutcome = outcome;
+    m_outcomeLostTime = m_lossLostTime;
+    m_outcomeFromCount = m_lossFromCount;
+    m_outcomeLostCount = m_lossLostCount;
+}
+
+// A clean hole of the source's picture times is no loss here (LOSS_MARK_CLEAN): no data is missing, the order count
+// runs on through it, and the picture after it, an I picture of H.264 that is no IDR or a CRA picture of HEVC, does not
+// start the count again as after a loss, nor is its depth left unlearned.
+bool MPEGStreamReader::lossBefore(const int64_t atByte) const
+{
+    // a later file of a join is counted on its own: a loss of the file before is not taken into it
+    if (m_afterLoss && !m_lossClean && !afterJoinStart(atByte))
+        return true;
+    for (const LossMark& mark : m_lossMarks)
+    {
+        if (mark.atByte > atByte)
+            break;
+        if ((mark.kind & 3) == LOSS_MARK_AFTER && !mark.clean &&
+            (m_lossJoinByte <= m_lastPictureByte || mark.atByte >= m_lossJoinByte))
+            return true;
+    }
+    return false;
+}
+
+void MPEGStreamReader::notePicture(const int64_t atByte, const int64_t pts, const int64_t dts)
+{
+    m_recentPictures[m_recentNext] = PictureAt{atByte, pts, dts};
+    m_recentNext = (m_recentNext + 1) % RECENT_PICTURES;
+    m_holePictures[m_holeNext] = PictureAt{atByte, pts, dts};
+    m_holeNext = (m_holeNext + 1) % HOLE_PICTURES;
+    // (a pass over the stream before the mux, as the HEVC reader makes into a transport stream, notes its pictures
+    // at no byte: the latest time shown is that of the data read from here)
+    if (atByte < m_lastPictureByte || atByte < 0)
+        m_shownMax = INT64_MIN;
+    m_lastPictureByte = atByte;
+    if (pts != INT64_MIN)
+    {
+        m_lastPicturePts = pts;
+        if (atByte >= 0)
+            m_shownMax = (std::max)(m_shownMax, pts);
+    }
+}
+
+void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, const LossMark*& ofThis,
+                                     const LossMark*& beforeOfThis, size_t& taken)
+{
+    if (afterJoinStart(atByte))
+    {
+        if (m_afterLoss)
+            endLoss(-1);  // the loss is not taken into the later file
+        m_afterLoss = false;
+        m_lossBeforeMark = LossMark{-1, 0, 0, 0, 0};  // nor a PES of it before a later loss
+        m_baseCandidates.clear();
+        m_baseDtsCandidates.clear();
+        while (!m_lossMarks.empty() && m_lossMarks.front().atByte < m_lossJoinByte)
+            m_lossMarks.erase(m_lossMarks.begin());
+        m_unevenCandidates.clear();
+        m_unevenOpen = false;
+        m_unevenAhead = m_unevenUnsaid = 0;
+        while (!m_unevenMarks.empty() && m_unevenMarks.front().atByte < m_lossJoinByte)
+            m_unevenMarks.erase(m_unevenMarks.begin());
+    }
+    ofThis = beforeOfThis = nullptr;
+    int64_t ofThisAt = -1;
+    int64_t beforeAt = -1;
+    for (taken = 0; taken < m_lossMarks.size() && m_lossMarks[taken].atByte <= atByte; ++taken)
+    {
+        const LossMark& mark = m_lossMarks[taken];
+        // the PES the picture commences in is the one that begins last: a mark of an earlier PES is none of it
+        const bool before = (mark.kind & 3) == LOSS_MARK_BEFORE;
+        if ((mark.kind & 3) == LOSS_MARK_AFTER && !mark.clean)
+        {
+            if (!m_afterLoss)
+            {
+                m_lossLostTime = 0;
+                m_lossLostCount = 0;
+                // the count at the PES right before it (where that PES is not known, the loss is this mark's last
+                // packet only)
+                m_lossFromCount = m_lossBeforeMark.atByte >= 0 && m_lossBeforeMark.atByte < mark.atByte
+                                      ? (std::min)(m_lossBeforeMark.lost, mark.lost - 1)
+                                      : mark.lost - 1;
+            }
+            // the decoding times across the loss less the pictures read between (the PES before it holds them)
+            int64_t pictures = 0;
+            for (const PictureAt& picture : m_recentPictures)
+                if (picture.byte >= m_lossBeforeMark.atByte && picture.byte < mark.atByte && picture.pts != INT64_MIN)
+                    ++pictures;
+            if (m_lossLostTime >= 0 && m_lossBeforeMark.atByte >= 0 && m_lossBeforeMark.atByte < mark.atByte &&
+                ((m_lossBeforeMark.kind | mark.kind) & LOSS_MARK_UNTIMED) == 0 && m_pcrIncPerFrame > 0)
+                m_lossLostTime += (std::max)(mark.dts - m_lossBeforeMark.dts - pictures * m_pcrIncPerFrame, int64_t{0});
+            else
+                m_lossLostTime = -1;
+            m_lossLostCount = (std::max)(m_lossLostCount, mark.lost);
+        }
+        else if (before && !mark.clean)
+            m_lossBeforeMark = mark;
+        if (mark.atByte > m_lastPictureByte && mark.atByte >= (before ? beforeAt : ofThisAt))
+        {
+            (before ? beforeOfThis : ofThis) = &mark;
+            (before ? beforeAt : ofThisAt) = mark.atByte;
+        }
+        if ((mark.kind & 3) == LOSS_MARK_BEFORE && mark.atByte <= m_lastPictureByte && !m_afterLoss &&
+            (mark.kind & LOSS_MARK_UNTIMED) == 0 && mark.clean)
+        {
+            // those of a clean hole come after the times after it settled: further back
+            if (const PictureAt* picture = holePictureAt(mark.atByte); picture != nullptr)
+            {
+                m_baseCandidates.push_back(mark.pts - picture->pts);
+                m_baseDtsCandidates.push_back(mark.dts - picture->dts);
+            }
+        }
+        else if ((mark.kind & 3) == LOSS_MARK_BEFORE && mark.atByte <= m_lastPictureByte && !m_afterLoss &&
+                 (mark.kind & LOSS_MARK_UNTIMED) == 0)
+        {
+            // a picture read before: the first at or after the mark, where what is kept of them reaches back before
+            // it (a second field gives none)
+            bool reaches = false;
+            for (int i = 0; i < RECENT_PICTURES; ++i)
+            {
+                const PictureAt& picture = m_recentPictures[(m_recentNext + i) % RECENT_PICTURES];
+                if (picture.byte < 0)
+                    continue;
+                if (picture.byte < mark.atByte)
+                    reaches = true;
+                else
+                {
+                    if (reaches && picture.pts != INT64_MIN)
+                    {
+                        m_baseCandidates.push_back(mark.pts - picture.pts);
+                        m_baseDtsCandidates.push_back(mark.dts - picture.dts);
+                    }
+                    break;
+                }
+            }
+        }
+        if ((mark.kind & 3) == LOSS_MARK_AFTER && !m_afterLoss)
+        {
+            // how the count stood before the loss: as most of the pictures before it say (the last one before a key
+            // picture can be held to its decoding time, see H264StreamReader)
+            m_afterLoss = true;
+            m_lossDtsMoved = false;
+            m_lossAt = pts;
+            m_lossClean = mark.clean;
+            std::sort(m_baseCandidates.begin(), m_baseCandidates.end());
+            std::sort(m_baseDtsCandidates.begin(), m_baseDtsCandidates.end());
+            m_lossBaseKnown = !m_baseCandidates.empty();
+            if (m_lossBaseKnown)
+            {
+                m_lossBase = m_baseCandidates[m_baseCandidates.size() / 2];
+                m_lossBaseDts = m_baseDtsCandidates[m_baseDtsCandidates.size() / 2];
+            }
+            m_baseCandidates.clear();
+            m_baseDtsCandidates.clear();
+        }
+    }
+    const int64_t latest = (std::max)(ofThisAt, beforeAt);
+    if (ofThis != nullptr && ofThisAt < latest)
+        ofThis = nullptr;
+    if (beforeOfThis != nullptr && beforeAt < latest)
+        beforeOfThis = nullptr;
+}
+
+void MPEGStreamReader::lossField(const int64_t atByte)
+{
+    const LossMark* ofThis = nullptr;
+    const LossMark* beforeOfThis = nullptr;
+    size_t taken = 0;
+    if (!m_lossMarks.empty() || m_afterLoss)
+        takeLossMarks(atByte, m_lastPicturePts, ofThis, beforeOfThis, taken);
+    m_lossMarks.erase(m_lossMarks.begin(), m_lossMarks.begin() + static_cast<std::ptrdiff_t>(taken));
+    while (!m_unevenMarks.empty() && m_unevenMarks.front().atByte <= atByte) m_unevenMarks.erase(m_unevenMarks.begin());
+    notePicture(atByte, INT64_MIN, 0);
+}
+
+// The first picture read at or after atByte, where what is kept of them reaches back before it (a second field: none)
+const MPEGStreamReader::PictureAt* MPEGStreamReader::holePictureAt(const int64_t atByte) const
+{
+    bool reaches = false;
+    for (int i = 0; i < HOLE_PICTURES; ++i)
+    {
+        const PictureAt& picture = m_holePictures[(m_holeNext + i) % HOLE_PICTURES];
+        if (picture.byte < 0)
+            continue;
+        if (picture.byte < atByte)
+            reaches = true;
+        else
+            return reaches && picture.pts != INT64_MIN ? &picture : nullptr;
+    }
+    return nullptr;
+}
+
+// ** A HOLE IN THE SOURCE'S PICTURE TIMES IS KEPT. ** (LOSS_MARK_CLEAN) Where a recorder left out pictures, the times
+// of the source step on by the pictures left out while no data is lost, and the sound goes on at its own time: counted
+// on, every picture after the hole came early against the sound by what was left out, to the end, without a word. The
+// picture now goes on at the time of the source from the first picture after the hole, and says so. Not where the step
+// from one picture to the next would be longer than the output allows (setHoleBound: a transport stream allows 0.7 s),
+// nor where the reader writes a timing of its own at one rate into the stream (keepsHoles): there the hole is closed as
+// before, and a warning says how early the picture comes. ahead: how far the count stands before the time of the
+// source; measured: whether it could be told. Each line names the time in the output of the first picture shown after
+// the hole: after a hole closed before, that is no longer the source's own (the line said one, the words another).
+int64_t MPEGStreamReader::keepHole(const int64_t ahead, const bool measured, const int64_t pts, const int64_t shownFrom)
+{
+    const auto at = [&](const int64_t t)
+    { return floatToTime(static_cast<double>(t + m_timeOffset - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ','); };
+    if (!measured || m_pcrIncPerFrame <= 0)
+    {
+        if (m_holesSaid++ < 5)
+            LTRACE(LT_WARN, 2,
+                   "Warning: " << getCodecInfo().displayName << " stream (track " << m_streamIndex
+                               << "): the source's picture times have a hole before " << at(pts - shownFrom)
+                               << " of the output, and where the picture goes on after it cannot be told: it may "
+                                  "come early against the sound by as much as the hole.");
+        return 0;
+    }
+    if (ahead <= m_pcrIncPerFrame / 2 || ahead > 10 * INTERNAL_PTS_FREQ)
+        return 0;  // the count stands at the time of the source already
+    const int64_t move = (ahead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
+    const bool fits = move + m_pcrIncPerFrame <= m_holeBound;
+    if (fits && keepsHoles())
+    {
+        m_lossMoved += move;
+        // (counted apart from the warnings: five holes kept said nothing more of an uneven stretch or a hole closed
+        // later in the file)
+        if (m_holesTold++ < 5)
+            LTRACE(LT_INFO, 2,
+                   getCodecInfo().displayName
+                       << " stream (track " << m_streamIndex << "): the source's picture times have a hole of "
+                       << move * 1000 / INTERNAL_PTS_FREQ << " ms before " << at(pts + move - shownFrom)
+                       << " of the output, where no data is missing: the picture goes on at its own time there, "
+                          "in step with the sound.");
+        return move;
+    }
+    if (m_holesSaid++ < 5)
+        LTRACE(LT_WARN, 2,
+               "Warning: " << getCodecInfo().displayName << " stream (track " << m_streamIndex
+                           << "): the source's picture times have a hole of " << move * 1000 / INTERNAL_PTS_FREQ
+                           << " ms before " << at(pts - shownFrom) << " of the output, "
+                           << (fits ? "and the stream is written with a timing of its own at one frame rate"
+                                    : "longer than this output allows between two pictures")
+                           << ": the hole is closed, and the picture after it comes " << move * 1000 / INTERNAL_PTS_FREQ
+                           << " ms early against the sound.");
+    return 0;
+}
+
+// The pictures shown after a clean hole are marked from the first one read (LOSS_MARK_AFTER) on, and those read after
+// it can be shown before it: how much earlier than the picture of the mark after the first one is shown. The line of
+// keepHole named the time of that picture, up to the B pictures shown before it later than the end of the hole.
+int64_t MPEGStreamReader::holeShownFrom(const LossMark& after) const
+{
+    int64_t first = after.pts;
+    bool from = false;
+    for (const LossMark& mark : m_lossMarks)
+    {
+        if (&mark == &after)
+            from = true;
+        else if (!from)
+            continue;
+        else if (!mark.clean || (mark.kind & 3) != LOSS_MARK_TIME)
+            break;  // the marks of another hole or a loss
+        else if (mark.pts < first && after.pts - mark.pts <= 10 * INTERNAL_PTS_FREQ)
+            first = mark.pts;
+    }
+    return after.pts - first;
+}
+
+// ** AND AN UNEVEN STRETCH IS SAID. ** (LOSS_MARK_UNEVEN) Where the source's picture times do not step evenly for a
+// while and stand off from the count after it, as after a hole too close to the start or to another one, or a run of
+// short pictures, the count is kept, and a warning says how early or late against the sound the picture comes after it.
+// Nothing is said where the count stands at the time of the source after it. pts: the picture's presentation time.
+//
+// ** HALF A FRAME IS SAID ONCE IT ADDS UP. ** A single stretch half a frame off, as where the cadence of telecined
+// pictures breaks (a step of a frame and a half: 1502 against 1501 ticks), is no fault worth a word. But such a step
+// that comes again moves the picture against the sound each time: at a step of 20 ms every few pictures at 25 fps it
+// stood 520 ms early at 12 s, and nothing was said. What the stretches not said move is added up, the steps in the
+// other direction taken off, and said once it is more than half a frame and a little; the line says how far all the
+// stretches so far moved the picture.
+//
+// ** EACH STRETCH IS MEASURED AT ITS OWN FIRST PICTURE AFTER IT. ** The marks come in the order of the data, and those
+// of the pictures after a stretch reach past the next one: the measure began at the next stretch's marks before it and
+// ended at a picture after the stretch before, and stood at 0. It ends at the stretch's own first picture after it now
+// (LOSS_MARK_AFTER), read already or not, and the marks of the pictures after that are not looked at.
+void MPEGStreamReader::unevenMarks(const int64_t atByte, const int64_t pts)
+{
+    size_t taken = 0;
+    for (; taken < m_unevenMarks.size() && m_unevenMarks[taken].atByte <= atByte; ++taken)
+    {
+        const LossMark& mark = m_unevenMarks[taken];
+        if ((mark.kind & 3) == LOSS_MARK_BEFORE)
+        {
+            m_unevenOpen = true;
+            if (mark.atByte > m_lastPictureByte)
+                m_unevenCandidates.push_back(mark.pts - pts);
+            else if (const PictureAt* picture = holePictureAt(mark.atByte); picture != nullptr)
+                m_unevenCandidates.push_back(mark.pts - picture->pts);
+            continue;
+        }
+        if ((mark.kind & 3) != LOSS_MARK_AFTER || !m_unevenOpen)
+            continue;
+        m_unevenOpen = false;
+        // the picture commences in the PES that begins last: this one, or one read already
+        const PictureAt* read = mark.atByte > m_lastPictureByte ? nullptr : holePictureAt(mark.atByte);
+        const int64_t count = mark.atByte > m_lastPictureByte ? pts : read != nullptr ? read->pts : INT64_MIN;
+        std::sort(m_unevenCandidates.begin(), m_unevenCandidates.end());
+        // only where the count followed the times before it: a count at another rate than the source's stands off
+        // from them anyway
+        if (count != INT64_MIN && !m_unevenCandidates.empty() && m_pcrIncPerFrame > 0 &&
+            m_unevenCandidates.back() - m_unevenCandidates.front() <= m_pcrIncPerFrame / 2)
+        {
+            const int64_t ahead = mark.pts - count - m_unevenCandidates[m_unevenCandidates.size() / 2];
+            if (std::llabs(ahead) <= 10 * INTERNAL_PTS_FREQ)
+            {
+                m_unevenUnsaid += ahead;
+                m_unevenAhead += ahead;
+            }
+            const int64_t all = m_unevenAhead;
+            const int64_t bound = m_pcrIncPerFrame / 2 + m_pcrIncPerFrame / 16;
+            const bool say = m_unevenUnsaid > bound || -m_unevenUnsaid > bound;
+            if (say)
+                m_unevenUnsaid = 0;
+            if (say && all != 0 && std::llabs(all) <= 10 * INTERNAL_PTS_FREQ && m_holesSaid++ < 5)
+                LTRACE(LT_WARN, 2,
+                       "Warning: " << getCodecInfo().displayName << " stream (track " << m_streamIndex
+                                   << "): the source's picture times do not step evenly before "
+                                   << floatToTime(static_cast<double>(count + m_timeOffset - PTS_CONST_OFFSET) /
+                                                      INTERNAL_PTS_FREQ,
+                                                  ',')
+                                   << ". Its pictures are timed at one rate, so the picture after that comes "
+                                   << std::llabs(all) * 1000 / INTERNAL_PTS_FREQ << " ms "
+                                   << (all > 0 ? "early" : "late") << " against the sound.");
+        }
+        m_unevenCandidates.clear();
+    }
+    m_unevenMarks.erase(m_unevenMarks.begin(), m_unevenMarks.begin() + static_cast<std::ptrdiff_t>(taken));
+}
+
+int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, const int64_t pts, const int64_t dts,
+                                   int64_t* dtsMove)
+{
+    if (dtsMove != nullptr)
+        *dtsMove = 0;
+    const LossMark* ofThis = nullptr;
+    const LossMark* beforeOfThis = nullptr;
+    size_t taken = 0;
+    takeLossMarks(atByte, pts, ofThis, beforeOfThis, taken);
+    const bool timed = ofThis != nullptr && (ofThis->kind & LOSS_MARK_UNTIMED) == 0;
+    int64_t move = 0;
+    const auto unmoved = [&]
+    {
+        endLoss(-1);
+        if (m_lossSaid++ < 5)
+            LTRACE(LT_WARN, 2,
+                   "Warning: " << getCodecInfo().displayName << " stream (track " << m_streamIndex
+                               << "): pictures were lost before "
+                               << floatToTime(static_cast<double>(m_lossAt + m_timeOffset - PTS_CONST_OFFSET) /
+                                                  INTERNAL_PTS_FREQ,
+                                              ',')
+                               << ", and the time the picture goes on at after them cannot be told: it may come "
+                                  "early by as much as was lost.");
+    };
+    // ** A TIME OF DECODING IS MEASURED ON THE DECODING TIMES. ** A Video for Windows track in Matroska gives each
+    // block its decoding time. Measured on the presentation times, the pictures before the loss stood a frame off by
+    // turns where B pictures are shown before the pictures sent ahead of them, and the move came short by up to two
+    // frames.
+    const bool byDecoding = timed && (ofThis->kind & LOSS_MARK_DECODE_TIME) != 0;
+    // after a clean hole every picture is whole: the first one with a time goes on at it, where it is shown after
+    // every picture read before it. That is the first picture after the hole, as its marks come before it is read
+    // (AbstractDemuxer::heldTail); where they came later, a picture shown before one read before it, moved, was shown
+    // after it, or at the same time: the next one that begins a run of pictures shown after all before.
+    if (m_afterLoss && (keyPicture || (m_lossClean && timed && pts > m_shownMax)))
+    {
+        // the group begins anew here
+        m_afterLoss = false;
+        const bool clean = m_lossClean;
+        m_lossClean = false;
+        const int64_t ahead = !timed       ? 0
+                              : byDecoding ? ofThis->dts - dts - m_lossBaseDts
+                                           : ofThis->pts - pts - m_lossBase;
+        if (clean)
+            move = keepHole(ahead, timed && m_lossBaseKnown, pts, timed ? holeShownFrom(*ofThis) : 0);
+        else if (!timed || !m_lossBaseKnown || m_pcrIncPerFrame <= 0)
+            unmoved();
+        else
+            endLoss(ahead <= 10 * INTERNAL_PTS_FREQ ? 1 : -1);
+        if (!clean && m_lossOutcome == 1 && ahead > m_pcrIncPerFrame / 2)
+        {
+            move = (ahead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
+            m_lossMoved += move;
+            LTRACE(
+                LT_INFO, 2,
+                getCodecInfo().displayName
+                    << " stream (track " << m_streamIndex << "): pictures were lost before "
+                    << floatToTime(static_cast<double>(m_lossAt + m_timeOffset - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ,
+                                   ',')
+                    << "; from "
+                    << floatToTime(
+                           static_cast<double>(pts + move + m_timeOffset - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                    << " the picture goes on at its own time, " << move * 1000 / INTERNAL_PTS_FREQ << " ms later.");
+        }
+        // the decoding times: where the presentation time kept its place, they can stand early by the pictures
+        // lost, the time a decoder holds each picture growing by as much (to the end where no IDR picture comes)
+        const int64_t dtsAhead = timed ? ofThis->dts - (dts + move) - m_lossBaseDts : 0;
+        // (after a clean hole only where the picture went on at its time: a hole closed or bridged stays as it was)
+        if (dtsMove != nullptr && timed && m_lossBaseKnown && m_pcrIncPerFrame > 0 && dtsAhead > m_pcrIncPerFrame / 2 &&
+            dtsAhead <= 10 * INTERNAL_PTS_FREQ && (!clean || move > 0))
+            *dtsMove = (dtsAhead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
+    }
+    else if (m_afterLoss && dtsMove != nullptr && timed && !byDecoding && m_lossBaseKnown && !m_lossDtsMoved &&
+             m_pcrIncPerFrame > 0)
+    {
+        // a picture after the loss shown at its own time already (the order count bridged it): the decoding times
+        // go on at theirs from here, not only from the next key picture
+        const int64_t ahead = ofThis->pts - pts - m_lossBase;
+        const int64_t dtsAhead = ofThis->dts - dts - m_lossBaseDts;
+        if (std::llabs(ahead) <= m_pcrIncPerFrame / 2 && dtsAhead > m_pcrIncPerFrame / 2 &&
+            dtsAhead <= 10 * INTERNAL_PTS_FREQ)
+        {
+            *dtsMove = (dtsAhead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
+            m_lossDtsMoved = true;
+        }
+    }
+    if (m_afterLoss && pts - m_lossAt > 10 * INTERNAL_PTS_FREQ)
+    {
+        m_afterLoss = false;  // no key picture within 10 s: the marks have ended
+        if (m_lossClean)
+            keepHole(0, false, m_lossAt);
+        else
+            unmoved();
+        m_lossClean = false;
+    }
+    // a move of the decoding times keeps them at or before the time the picture is shown
+    if (dtsMove != nullptr && *dtsMove > 0 && dts + move + *dtsMove - m_pcrIncPerFrame * getFrameDepth() > pts + move)
+    {
+        *dtsMove = 0;
+        m_lossDtsMoved = false;
+    }
+    // the cadence of pulldown marks is counted anew from a move (checkPulldownSync)
+    if (move > 0 || (dtsMove != nullptr && *dtsMove > 0))
+        m_testPulldownDts = 0;
+    // the PES before a loss that this picture commences in
+    const int64_t dtsMoved = dts + move + (dtsMove != nullptr ? *dtsMove : 0);
+    if (beforeOfThis != nullptr && (beforeOfThis->kind & LOSS_MARK_UNTIMED) == 0 && !m_afterLoss)
+    {
+        m_baseCandidates.push_back(beforeOfThis->pts - (pts + move));
+        m_baseDtsCandidates.push_back(beforeOfThis->dts - dtsMoved);
+    }
+    if (!m_unevenMarks.empty() || m_unevenOpen)
+        unevenMarks(atByte, pts + move);
+    notePicture(atByte, pts + move, dtsMoved);
+    m_lossMarks.erase(m_lossMarks.begin(), m_lossMarks.begin() + static_cast<std::ptrdiff_t>(taken));
+    return move;
 }
 
 int MPEGStreamReader::flushPacket(AVPacket& avPacket)
@@ -739,8 +1256,8 @@ std::vector<uint8_t> MPEGStreamReader::readFileTail(const std::string& fileName,
     return data;
 }
 
-// A raw file cut at a byte position ends inside a picture, and that part was muxed as the last picture without a word
-// (K19). Said only when the slices of the picture show it for certain (pictureEnd.h).
+// A raw file cut at a byte position ends inside a picture, and that part was muxed as the last picture without a word.
+// It is said only when the slices of the picture show it for certain (pictureEnd.h).
 void MPEGStreamReader::reportPictureEnd(const PictureEnd& end, const char* unit)
 {
     if (end.state != PictureEnd::State::cut)

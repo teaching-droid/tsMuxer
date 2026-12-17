@@ -100,12 +100,9 @@ bool deleteFile(const string& fileName)
         dryRun::forget(fileName);
         return true;
     }
-    if (DeleteFile(toWide(windowsPath(fileName)).data()))
-    {
-        return true;
-    }
-    // DWORD err = GetLastError();
-    return false;
+    const bool gone = DeleteFile(toWide(windowsPath(fileName)).data()) != 0;
+    writtenFiles::removed(fileName, gone);  // its number may go to another file next
+    return gone;
 }
 
 bool findFiles(const string& path, const string& fileMask, vector<string>* fileList, const bool savePaths)
@@ -124,7 +121,12 @@ bool findFiles(const string& path, const string& fileMask, vector<string>* fileL
     WIN32_FIND_DATA fileData;  // Data structure describes the file found
     // Search handle returned by FindFirstFile
 
-    const auto searchStr = toWide(windowsPath(path + '/' + fileMask));
+    // ** A FOLDER THAT ENDS IN A SEPARATOR GETS NO SECOND ONE. ** The mask was put after a slash of its own, so a
+    // folder named with its last separator, as the playlist folder of a disc is, was searched as PLAYLIST\/*. A path
+    // under \\?\ is taken as written, and the empty name in it found nothing: a disc folder given as \\?\D:\...\disc
+    // had "no title".
+    const bool endsInSeparator = !path.empty() && (path.back() == '/' || path.back() == '\\');
+    const auto searchStr = toWide(windowsPath(endsInSeparator ? path + fileMask : path + '/' + fileMask));
     const HANDLE hSearch = FindFirstFile(searchStr.data(), &fileData);
     if (hSearch == INVALID_HANDLE_VALUE)
         return false;

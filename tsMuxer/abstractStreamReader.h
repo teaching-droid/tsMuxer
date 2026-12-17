@@ -96,6 +96,9 @@ class AbstractStreamReader : public BaseAbstractStreamReader
     virtual int64_t takeMarkGap() { return 0; }
     // The data of the next setBuffer begins a later file of a join of files read one after the other
     virtual void onJoinedFileStart() {}
+    // The track waited for the other streams of its file (its read answered DATA_DELAYED), and the next setBuffer
+    // brings its first data behind that wait
+    virtual void afterWait() {}
     // The same, placed by the data: a later file of a join begins at byte atByte of the data given to the reader (a
     // join of transport streams or Matroska files, which their demuxer reads as one stream)
     virtual void addJoinStart(int64_t atByte) {}

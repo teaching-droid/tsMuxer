@@ -3,6 +3,7 @@
 #ifndef MATROSKA_STREAM_READER_H_
 #define MATROSKA_STREAM_READER_H_
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -11,6 +12,7 @@
 #include "bufferedFileReader.h"
 #include "ioContextDemuxer.h"
 #include "matroskaParser.h"
+#include "pictureHoles.h"
 #include "vorbisStreamReader.h"
 
 // One part of the timeline a Matroska file plays (MatroskaDemuxer::playTimeline).
@@ -213,7 +215,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     bool m_tracksFinished = false;  // the converters were asked for what they still held
     bool queueFinalPackets();
     // The segment title, whole: a char[1024] cut a longer one at 1023 bytes, inside a letter outside ASCII if one was
-    // there, and a Matroska output carried the cut title (K20)
+    // there, and a Matroska output carried the cut title
     std::string m_title;
 
     uint64_t segment_start;
@@ -296,18 +298,147 @@ class MatroskaDemuxer final : public IOContextDemuxer
     // A sound track of one file that has no block for a while, with the picture going on (see noteSoundGap), in ns
     struct SoundGap
     {
-        int64_t origin = -1;  // the first block of the track, the start of its reader's own clock
-        int64_t prev = -1;    // the latest block time
-        int64_t step = 0;     // the shortest step from one block to the next
-        int videoJumps = 0;   // m_videoJumps at the block before
+        int64_t origin = -1;        // the first block of the track, the start of its reader's own clock
+        int64_t prev = -1;          // the latest block time
+        int64_t prevLen = 0;        // the length of its frames (soundLenNs); 0: not known
+        int64_t step = 0;           // the shortest step from one block to the next
+        int64_t lastStep = 0;       // the step from the block before it to it; 0: not known
+        int videoJumps = 0;         // m_videoJumps at the block before
+        uint64_t skips = 0;         // m_skips at the latest block (see noteSkip)
+        uint64_t videoSkips = 0;    // m_videoSkips at it
+        uint64_t unknownSkips = 0;  // m_unknownSkips at it
+        int64_t videoAtSkip = -1;   // m_videoBlocks at the first skip after it; -1: none since
+        size_t part = 0;            // m_joinPart at the latest block (a part of an ordered edition)
     };
     std::map<int, SoundGap> m_soundGap;  // by track (stream index)
     int64_t m_gapVideoPrev = INT64_MIN;  // the time of the first video track's block before
     int m_gapVideoTrack = -1;
     int m_videoJumps = 0;  // how often the first video's time jumped, see noteSoundGap
-    void noteSoundGap(int track, int64_t ns);
-    int64_t soundPause(int track, int64_t ns);
+    void noteSoundGap(int track, int64_t ns, int64_t lenNs, int64_t frameNs, bool byData);
+    int64_t soundPause(int track, int64_t ns, int64_t lenNs = 0);
+    void noteTimelinePause(int track, int64_t fileNs, int64_t outNs, int64_t lenNs, bool byData);
+    std::map<int, int64_t> m_timelineSoundStart;  // by track: its first frame on the timeline of an ordered edition
     void noteGapVideo(int track, int64_t ns);
+    // Blocks of the file being read that are lost to damage (noteSkip): an element of a Cluster of an unknown kind, a
+    // block of a track the file does not have, a BlockGroup without its Block. Of them, the ones whose bytes name a
+    // video track, and the ones whose track cannot be told; and the blocks of the first video read, in which a loss of
+    // the picture shows.
+    uint64_t m_skips = 0;
+    uint64_t m_videoSkips = 0;
+    uint64_t m_unknownSkips = 0;
+    uint64_t m_videoBlocks = 0;
+    int64_t m_lastBlockNs = INT64_MIN;  // the latest block time read, on the clock of the file
+    void noteSkip(const std::string& what, int64_t trackNumber, int64_t ticks, int64_t clusterTicks);
+    void sayOnce(const std::string& line) const;
+    int ebml_skip_unknown(int64_t& trackNumber, int64_t& ticks, int64_t clusterTime);
+    int ebml_skip_top_unknown();
+    // secondFrame: the call for the second frame of a laced block whose first frame was refused; it takes the place
+    // of the first frame's call
+    bool blockFitsTrack(const MatroskaTrack* track, const uint8_t* data, int size, int64_t ticks,
+                        bool secondFrame = false);
+    std::map<int64_t, bool> m_trackFits;  // by track number: whether the first block checked was of its codec
+    // AAC, Opus, Vorbis and PCM (blockFitsTrack): whether a frame can be one of the track, -1 where it is not checked
+    int soundFrameFits(const MatroskaTrack* track, const uint8_t* data, int size, int64_t ticks);
+    static int pcmFrameBytes(const MatroskaTrack* track);  // the bytes of a sample frame of a PCM track, 0 if not PCM
+    static int markedFrameFits(const MatroskaTrack* track, const uint8_t* data, int size);
+    int64_t lostBlockTrack(const MatroskaTrack* named, const uint8_t* data, int size) const;
+    // by track number: the blocks of the track that fitted from its first one on, -1 once one did not before
+    // FITTING_START had (soundFrameFits)
+    std::map<int64_t, int> m_trackFitRun;
+    static constexpr int FITTING_START = 8;
+    // The first blocks of an AAC, Opus or Vorbis track, by track number: where they are, to be read ahead only
+    // where one of them does not fit (blockFitsTrack)
+    struct TrackStart
+    {
+        int64_t at = -1;      // the cluster of the track's first block, in the bytes read (fileAt)
+        int read = 0;         // the blocks of the track checked before its run of FITTING_START was complete
+        int blockPlace = -1;  // the place the block being checked took among them (its second frame takes it too)
+        int lead = -1;        // leadingBlocks, once asked; -1 not yet
+        int aac = -1;         // holdsAacFrames, once asked: 1 or 0; -1 not yet
+    };
+    // TrackStart::blockPlace of a block whose first frame was left out as no frame (not counted, as in the look ahead)
+    static constexpr int NOT_COUNTED = -2;
+    std::map<int64_t, TrackStart> m_trackStart;
+    TrackStart& trackStart(const MatroskaTrack* track);
+    bool fileAt(int64_t at, std::string& file, int64_t& from);
+    std::vector<int64_t> m_joinFileSizes;  // of the join's files, by fileAt; -1 where not readable
+    // a block of the first blocks of a track, read ahead: its time in the file, its frames, and whether its first frame
+    // can be one of the track (soundFrameFits; -1 not checked); oversized: an AAC block that cannot be a frame
+    struct AheadBlock
+    {
+        int64_t ticks = 0;
+        int laces = 1;
+        int fit = -1;
+        bool oversized = false;
+    };
+    std::vector<AheadBlock> blocksAhead(const MatroskaTrack* track, const TrackStart& start, size_t count);
+    int leadingBlocks(const MatroskaTrack* track, TrackStart& start);
+    bool holdsAacFrames(const MatroskaTrack* track, const TrackStart& start);
+    static constexpr int LEAD_BLOCKS = 2 * FITTING_START;  // the first blocks the zone before the run is told from
+    // the first blocks a run of AAC frames is looked for in (holdsAacFrames)
+    static constexpr int AAC_EVIDENCE_BLOCKS = 6 * FITTING_START;
+    std::map<int64_t, std::unique_ptr<VorbisStreamReader>> m_vorbisModes;  // by track number, null: not readable
+    const VorbisStreamReader* vorbisModes(const MatroskaTrack* track);
+    static int64_t blockSoundNs(const MatroskaTrack* track, const uint8_t* data, const int* laceSize, int laces,
+                                int size);
+    static int64_t pcmSoundNs(const MatroskaTrack* track, int64_t bytes);
+    int64_t soundLenNs(const MatroskaTrack* track, const uint8_t* data, const int* laceSize, int laces, int size);
+    // by track number: the block size of the Vorbis packet before, for its length (soundLenNs); 0 not known
+    std::map<int64_t, int> m_vorbisPrevBlock;
+    // A gap in the times of a sound track whose reader places it by the data (Opus, Vorbis, FLAC; see noteSoundGap):
+    // it comes before the first packet of the track queued as number packet or after it (m_queuedPackets), where the
+    // bytes handed on for the track at that packet say (simpleDemuxBlock, takeTimeJumps)
+    struct PlacedGap
+    {
+        size_t packet;
+        int64_t toNs;
+        int64_t atNs;
+        int64_t gapNs;
+    };
+    std::map<int, std::deque<PlacedGap>> m_placedGaps;  // by track (stream index)
+    std::map<int, std::vector<TimeJump>> m_soundJumps;  // by track, see takeTimeJumps (the picture's marks too)
+    // The picture after lost blocks (markVideoBlock): a loss that can be of the picture was seen since the first
+    // video's block before; the first video blocks queued, not delivered yet; the bytes handed on, the times and the
+    // decoding leads of the last four delivered; the time up to which each block's time is handed on, -1 for none
+    bool m_videoLossPending = false;
+    bool m_nextPartHeader = false;  // the header of the next file of a join is being read
+    struct VideoBlock
+    {
+        size_t packet;    // its first packet (m_queuedPackets)
+        int64_t ns;       // its time in the file
+        int64_t leadNs;   // its time less the time it is decoded at; -1: not known
+        bool afterLoss;   // the first after a loss
+        uint64_t id = 0;  // its place among the first video's blocks (PictureHoles)
+    };
+    std::deque<VideoBlock> m_videoBlocksQueued;
+    struct HandedVideo
+    {
+        int64_t byte;
+        int64_t ns;
+        int64_t leadNs;
+    };
+    std::deque<HandedVideo> m_videoHanded;
+    std::multiset<int64_t> m_videoPtsWindow;  // the times of the last blocks not decoded yet (noteVideoBlock)
+    static constexpr size_t VIDEO_REORDER = 4;
+    int64_t m_videoFollowNs = -1;
+    void noteVideoBlock(int64_t ns);
+    void markVideoBlock(int pid, const VideoBlock& block);
+    void videoMark(int pid, int64_t at, int64_t ns, int64_t leadNs, int64_t kind);
+    // A hole in the times of the first video's blocks, where none is lost (PictureHoles, settled as the decoding times
+    // are, up to the 2 s a jump of the clock begins at): the last blocks delivered, by their place, and the marks for
+    // those not delivered yet
+    struct HoleBlock
+    {
+        int64_t pts;
+        uint64_t id;
+    };
+    PictureHoles<HoleBlock> m_holes{VIDEO_REORDER, 0, INT64_C(2000000000)};
+    uint64_t m_videoBlockIds = 0;
+    std::deque<std::pair<uint64_t, HandedVideo>> m_holeHanded;
+    std::map<uint64_t, int64_t> m_holeMarks;
+    static bool takesLossMarks(const MatroskaTrack* track);
+    std::vector<TimeJump> takeTimeJumps(int pid) override;
+    [[nodiscard]] int64_t heldTail(int pid) const override;
     bool keepJoinSound(int track, int64_t ns, int64_t lengthNs, int64_t leadNs = 0, int64_t padNs = 0,
                        bool readerTrims = false, bool counted = false, bool variable = false);
     static bool isJoinTimedCodec(const MatroskaTrack* track);
@@ -338,6 +469,24 @@ class MatroskaDemuxer final : public IOContextDemuxer
     int64_t m_aheadEnd = 0;
     int64_t nextBlockAt(int64_t trackNumber, int64_t after);
 
+   public:
+    // Where the last look ahead of a track (nextBlockAt) stopped: the walk goes on from there for the next block of the
+    // same track in the same clusters
+    struct AheadWalk
+    {
+        int64_t cluster = -1;    // the cluster the walk began at (m_clusterPos)
+        int64_t after = 0;       // the time it was asked for
+        int64_t next = -1;       // the time it found, -1 for none in its clusters
+        int64_t child = -1;      // the element after the block found, inside its cluster; -1 for none
+        int64_t clusterEnd = 0;  // and that cluster's end, its time, whether its size is unknown
+        uint64_t clusterTime = 0;
+        bool openCluster = false;
+        int clustersLeft = 0;  // the clusters the walk may still enter
+    };
+
+   private:
+    std::map<int64_t, AheadWalk> m_aheadWalks;  // by track number
+
     AVPacket* m_lastDeliveryPacket;
 
     uint32_t ebml_peek_id(int* levelUp);
@@ -356,6 +505,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     static int matroska_ebmlnum_sint(const uint8_t* data, int32_t size, int64_t* num);
     int matroska_parse_blockgroup(int64_t cluster_time);
     static int matroska_ebmlnum_uint(const uint8_t* data, int32_t size, uint64_t* num);
+    static int oneFrameLaceSize(const uint8_t* data, int size);
     [[nodiscard]] int matroska_find_track_by_num(int64_t num) const;
     int matroska_parse_block(uint8_t* data, int size, int64_t pos, int64_t cluster_time, int64_t duration,
                              int is_keyframe, int is_bframe);
@@ -386,7 +536,9 @@ class MatroskaDemuxer final : public IOContextDemuxer
 
     std::map<uint64_t, AVChapter> chapters;
     MemoryBlock m_tmpBuffer;
-    int64_t m_demuxedTime = -1;  // the latest block time read, as the packets carry it (getDemuxedTime)
+    int64_t m_clusterUnpacked = 0;  // what the compressed blocks of the cluster being read grew by when unpacked
+    bool m_unpackSaid = false;      // a cluster that unpacked to more than that was said
+    int64_t m_demuxedTime = -1;     // the latest block time read, as the packets carry it (getDemuxedTime)
 };
 
 #endif

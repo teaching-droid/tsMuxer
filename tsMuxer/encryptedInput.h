@@ -21,4 +21,8 @@
 // Each file is tested once; m2ts: the file is read as a .m2ts, otherwise as a program stream.
 void checkEncryptedInput(const std::string& fileName, bool m2ts);
 
+// The same test without a line or an error: whether the file would be refused as still encrypted. A file that cannot
+// be opened is not.
+bool isEncryptedInput(const std::string& fileName, bool m2ts);
+
 #endif  // ENCRYPTED_INPUT_H_

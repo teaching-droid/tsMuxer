@@ -16,11 +16,11 @@ Dieser Fork ergänzt jaminmc/tsMuxer um Authoring-Funktionen für mehrschichtige
 | `--layer-break-guard=<MB>` | Füllt `<MB>` nach jedem Layer-Break mit Nullen (der Anfang des nächsten Layers, wo Discs fehleranfällig sind), plus einen proportionalen Rand davor: ein Sechzehntel des Nachher-Werts (das 64:4-Verhältnis des ursprünglichen Entwurfs), mindestens 4 MB. 64 behält also die alten 4 MB davor, 288 ergibt 18 MB davor. Auf diesen Sektoren landen keine Dateidaten; die Datei, die den Break überquert (meist der Hauptfilm), bleibt eine logisch zusammenhängende UDF-Datei mit zwei Extents rund um die Lücke und spielt dank Read-Ahead nahtlos weiter. Die Zone ist absichtlich asymmetrisch: Tests auf echter Hardware zeigten, dass der Defekt des nächsten Layers etwa 35 MB erreichen kann, während das Ende des vorigen Layers sauber ist; das Budget geht also dorthin, wo der Defekt liegt. Verwende `288` (der Standard der grafischen Oberfläche: deckt die gemeldeten Defektzonen von 35 bis 258 MB und den verschobenen Break von Discs mit Fehlerverwaltung ab). `0` richtet nur aus, ohne Füllung. Ohne Angabe ist die Option aus. |
 | `--layer-break-guard-before=<MB>` | Optional. Legt die Zone VOR jedem Break eigenständig fest, statt des proportionalen Standardrands. Der Standard ist asymmetrisch, weil der gemessene Defekt am Anfang des nächsten Layers sitzt, aber manche Medien sind auch kurz vor dem Break schwach; hiermit lassen sich beide Seiten auffüllen. Nicht setzen, um den asymmetrischen Standard zu behalten. |
 | `--layer-break-lbn=<Sektor[,Sektor...]>` | Legt den bzw. die Layer-Break-Sektor(en) fest. Ein Wert für BD-R/RE DL, zwei für 100-GB-BD-R-XL, drei für 128-GB-BD-R-XL (siehe unten). |
-| `--inner-only` | Hält die Daten auf dem inneren Teil jeder Schicht und füllt den äußeren Rand der Disc mit Nullen. Eine MUXOPT-Option für eine `.iso`-Ausgabe, zusammen mit `--disc-size`, und eine Option von `--bdmv-to-iso`, dort ebenfalls mit `--disc-size`. Jede Schicht hält einen gleich großen Anteil zur Mitte der Disc hin: Nur die Schichtwechsel am äußeren Rand (der erste und der dritte) werden aufgefüllt, der zweite, in der Mitte, nicht. Bei einem direkten Mux wird die Disc zuerst in einen Ordner `<Name>.tsmuxer-inner-<Nummer>` neben dem Abbild gemuxt, und das Abbild wird daraus so angelegt, wie `--bdmv-to-iso --inner-only --3d-single-copy --original-order` es anlegt; das Laufwerk braucht dafür Platz für beides. Der Ordner wird am Ende entfernt und nur dann als gewöhnlicher Blu-ray-Ordner behalten, wenn das fertige Abbild nicht auf die Disc passt. Ersetzt `--layer-break-guard`; eine MUXOPT-Zeile mit beiden wird abgelehnt. Eine einschichtige Disc hat nichts aufzufüllen. |
+| `--inner-only` | Hält die Daten auf dem inneren Teil jeder Schicht und füllt den äußeren Rand der Disc mit Nullen. Eine MUXOPT-Option für eine `.iso`-Ausgabe, zusammen mit `--disc-size`, und eine Option von `--bdmv-to-iso`, dort ebenfalls mit `--disc-size`. Jede Schicht hält einen gleich großen Anteil zur Mitte der Disc hin: Nur die Schichtwechsel am äußeren Rand (der erste und der dritte) werden aufgefüllt, der zweite, in der Mitte, nicht. Bei einem direkten Mux wird die Disc zuerst in einen Ordner `<Name>.tsmuxer-inner-<Nummer>` neben dem Abbild gemuxt, und das Abbild wird daraus so angelegt, wie `--bdmv-to-iso --inner-only --3d-single-copy --original-order` es anlegt; das Laufwerk braucht dafür Platz für beides. Der Ordner wird am Ende entfernt und nur dann als gewöhnlicher Blu-ray-Ordner `<Name>.tsmuxer-inner` behalten, wenn das fertige Abbild nicht auf die Disc passt: einer je Abbild, denn ein späterer Lauf, dessen Abbild ebenfalls nicht passt, legt seine Disc an dieselbe Stelle (wo das nicht geht, wird sie in einem eigenen Ordner behalten, den der Lauf nennt), und ein Lauf, der das Abbild erstellt, meldet, dass die behaltene Disc noch da ist. Ersetzt `--layer-break-guard`; eine MUXOPT-Zeile mit beiden wird abgelehnt. Eine einschichtige Disc hat nichts aufzufüllen. |
 | `--constant-iso-hdr` | Auch eine Option von `--bdmv-to-iso`: ein Abbild-Header, der weder von der Programmversion noch von der Uhrzeit abhängt, wie in einer MUXOPT-Zeile, sodass zwei Abbilder desselben Ordners Byte für Byte verglichen werden können. |
 | `--meta-dir=<Ordner\|none>` | Der Titel der Disc und die Bilder, die ein Player wie die PS3 zeigt (BDMV/META/DL), aus diesem Ordner: `bdmt_eng.xml` und weitere, mit den Bildern, die sie nennen. Ohne die Option behält eine aus einer Blu-ray gemuxte Disc die der Quell-Disc; `none` schreibt keine. Auch eine Option von `--bdmv-to-iso`, wo sie die des Ordners ersetzt. |
 | `--disc-size=<Größe>` mit `--bdmv-to-iso` | Optional. Die Disc, wie oben; mit ihren gesamten Free Sectors (`24438784s`) kann die Layer-Fit-Platzierung prüfen, ob eine Datei, die ganz hinter einen Break verschoben wird, noch auf die Disc passt. Ohne Angabe wird aus dem Break-Abstand eine konservative Kapazität abgeleitet. Die grafische Oberfläche übergibt den Wert automatisch. `--disc-capacity=<Sektoren>`, der ältere Name dieser Option, wird weiterhin gelesen. |
-| `--original-order` | Optional, nur mit `--bdmv-to-iso`. Schreibt die Dateien in ihrer numerischen (Wiedergabe-)Reihenfolge statt der größten zuerst; für Seamless-Branching-Discs, deren viele Segmente nahe an ihrer Wiedergabereihenfolge bleiben sollen. |
+| `--original-order` | Optional, nur mit `--bdmv-to-iso`. Schreibt die Stream-Dateien in ihrer numerischen (Wiedergabe-)Reihenfolge statt der größten zuerst (die Navigationsdateien kommen immer zuerst); für Seamless-Branching-Discs, deren viele Segmente nahe an ihrer Wiedergabereihenfolge bleiben sollen. |
 | `--no-layer-fit` | Optional, nur mit `--bdmv-to-iso`. Schaltet die Layer-Fit-Platzierung ab (siehe unten); die Datei, die die Schutzzone überquert, wird dann immer geteilt. |
 | `--3d-single-copy` | Optional, nur mit `--bdmv-to-iso`. Speichert das Video einer 3D-Disc einmal statt zweimal (siehe unten). Standardmäßig aus: ohne die Option ist das Abbild Byte für Byte das, was es immer war. |
 | `--keep-extra-files` | Optional, nur mit `--bdmv-to-iso`. Übernimmt alles aus der obersten Ebene des Quellordners ins Abbild, nicht nur `BDMV`, `CERTIFICATE` und `AACS`. Ohne die Option wird alles andere dort übersprungen, jeweils mit einer Zeile "skipping ..." im Log: Hilfsordner von Ripping-Programmen, Coverbilder und auch die Ordner, die manche Discs für ihre BD-J-Funktionen neben `BDMV` haben. Für ein originalgetreues Abbild einer solchen Disc diese Option verwenden. |
@@ -35,8 +35,9 @@ Packt einen vorhandenen, unverschlüsselten BDMV-Ordner byte-genau in ein UDF-2.
 ohne neues Muxen und ohne Umnummerieren. Jede `.bdjo`-, `.jar`-, `.clpi`- und `.mpls`-Datei,
 `index.bdmv`, `MovieObject.bdmv` und die `CERTIFICATE/`-Kette werden unverändert kopiert,
 sodass BD-J-Menüs und alle Clip- und Playlist-Verweise gültig bleiben (die Schutzzone
-verschiebt nur UDF-Extents, die das Dateisystem vor dem Player verbirgt). Die größte `.m2ts`
-wird zuerst geschrieben, damit der Hauptfilm über den Layer-Break läuft und die Schutzzone
+verschiebt nur UDF-Extents, die das Dateisystem vor dem Player verbirgt). Die
+Navigationsdateien werden zuerst geschrieben, am Anfang der Schicht 0, dann die größte `.m2ts`,
+damit der Hauptfilm über den Layer-Break läuft und die Schutzzone
 bekommt (oder verwende `--original-order`, siehe die Optionen oben). MakeMKV-Hilfsordner
 werden übersprungen.
 
@@ -98,8 +99,9 @@ tsMuxeR --bdmv-to-iso --layer-break-guard=64 --layer-break-lbn=<Sektor[,Sektor..
 tsMuxeR schreibt in einem Durchgang ein neues ISO mit Schutzzone, byte-genau und ohne neues
 Muxen. Die Ausgabe muss eine andere Datei sein als das Image, aus dem gelesen wird. Ein als
 Laufwerk eingebundenes Image oder ein Disc-Ordner geht wie bisher. Das funktioniert nur mit
-unverschlüsseltem Material: ein Disc-Image, das noch AACS trägt, ist so nicht als normale
-Dateien lesbar. Diesen Schritt brauchst du nur, wenn du auf Dual-Layer-
+unverschlüsseltem Material: tsMuxeR prüft zuerst jede `.m2ts`- und `.ssif`-Datei und lehnt
+einen Ordner oder ein Image, dessen Stream-Dateien noch verschlüsselt sind, ab, bevor etwas
+geschrieben wird. Diesen Schritt brauchst du nur, wenn du auf Dual-Layer-
 oder BD-R-XL-Medien brennst und die Layer-Break-Schutzzone willst. Ein Single-Layer-Image,
 das bereits läuft, kannst du direkt brennen.
 
@@ -180,7 +182,7 @@ Die grafische Oberfläche bietet dieselben Funktionen ganz ohne Kommandozeile. A
   und auch die Zone vor dem Break aufzufüllen, für Medien, die auf beiden Seiten des
   Übergangs schwach sind.
 - **Keep original file order (seamless branching).** Normalerweise werden die Dateien mit der
-  größten zuerst geschrieben, damit der Hauptfilm auf dem Layer-Break liegt und die
+  größten zuerst geschrieben (nach den Navigationsdateien, die immer zuerst kommen), damit der Hauptfilm auf dem Layer-Break liegt und die
   Schutzzone bekommt. Discs mit Seamless Branching speichern den Film als viele
   Segmentdateien, die nacheinander abgespielt werden; mit diesem Häkchen bleiben die Dateien
   in ihrer numerischen (Wiedergabe-)Reihenfolge, sodass die Segmente physisch nah an der

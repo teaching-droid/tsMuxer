@@ -22,7 +22,9 @@
 #include "diagnosticReport.h"
 #include "hevc.h"
 #include "matroskaParser.h"
+#include "mpegStreamReader.h"
 #include "nalUnits.h"
+#include "pictureHoles.h"
 #include "subTrackFilter.h"
 #include "utf8Converter.h"
 #include "vodCoreException.h"
@@ -157,6 +159,11 @@ struct MOVStreamContext : Track
     // and where the next one starts (tfdt, then the durations)
     std::vector<int64_t> fragDts, fragDur;
     int64_t fragNextDts = 0;
+    // and the composition offset of each such sample, the first sample of each run, and where a fragment is missing:
+    // the run after it (its place among the runs) and the decode time its tfdt is ahead of the samples before by
+    std::vector<int64_t> fragCto;
+    std::vector<size_t> fragRunFirst;
+    std::vector<std::pair<size_t, int64_t>> fragHoles;
     std::string name;          // the track's name, from its hdlr, when it is not an encoder's generic one
     std::string leftOut;       // why the track cannot be read, for a meta line that names it (getTrackList)
     std::string notMuxed;      // a kind of picture track no reader takes, named in the listing (srcnotsupported)
@@ -517,6 +524,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
     unsigned newBufferSize(uint8_t* buff, const unsigned size) override
     {
         m_out.clear();
+        m_sampleStarts.clear();
         if (!buff || size == 0)
             return 0;
 
@@ -540,6 +548,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
                 sampleSize = m_sc->m_index[indexCur];
             if (sampleSize == 0 || sampleSize > static_cast<size_t>(chunkEnd - p))
                 sampleSize = static_cast<size_t>(chunkEnd - p);
+            m_sampleStarts.emplace_back(indexCur, m_out.size());
             ++indexCur;
             // A sample whose length fields fill it exactly is whole. In the first that does not, the NALs before the
             // fault are kept, as they were. While samples go on failing, as where the sizes of the tables do not
@@ -561,7 +570,11 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
         return static_cast<unsigned>(m_out.size());
     }
 
+    // the samples of the chunk newBufferSize built, by their place in the track and where each begins in what it built
+    [[nodiscard]] const std::vector<std::pair<size_t, size_t>>& sampleStarts() const { return m_sampleStarts; }
+
    private:
+    std::vector<std::pair<size_t, size_t>> m_sampleStarts;
     void startCode()
     {
         m_out.push_back(0);
@@ -783,8 +796,16 @@ class MovParsedVideoCopyData final : public ParsedTrackPrivData
             return;
         m_timesDone = true;
         int64_t t = 0;
+        // ** NO MORE TIMES THAN THE TRACK CAN HAVE SAMPLES. ** An stts entry of 8 bytes could give 2^26 samples, and
+        // each was made a decode time and a duration: about 1 GB for a track of a few pictures. The times are now made
+        // for no more samples than newBufferSize can come to: the sizes stsz and the runs list (or the samples of one
+        // size the file can hold), and one for each chunk past them, as a chunk without a size is one sample; and
+        // never more than 2^26 as before. A valid stts gives as many samples as stsz, so nothing changes for it.
+        const size_t samples =
+            (std::min)(size_t{1} << 26, (m_sc->sample_size ? size_t{m_sc->sample_count} : m_sc->m_index.size()) +
+                                            m_sc->chunk_offsets.size());
         for (const auto& e : m_sc->stts_data)
-            for (uint32_t i = 0; i < e.count && m_dts.size() < (1u << 26); ++i)
+            for (uint32_t i = 0; i < e.count && m_dts.size() < samples; ++i)
             {
                 m_dts.push_back(t);
                 m_dur.push_back(e.duration);
@@ -1621,11 +1642,13 @@ void MovDemuxer::openFile(const std::string& streamName)
     m_firstTfdt.clear();
     m_firstCompositionOffset.clear();
     m_videoMediaTime.clear();
+    m_countOnlySamples = 0;
     m_trackStartNs.clear();  // each file of a join starts its tracks on its own
     readHeaders();
     if (found_moof)
         fragmentStartDelays();
     longFirstSamples();
+    pictureHoles();
     pictureLengths();
     aacWithoutConfig();
     if (m_mdat_pos && m_processedBytes != m_mdat_pos)
@@ -2007,6 +2030,8 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
     if (m_firstDemux)
     {
         m_firstDemux = false;
+        if (found_moof)
+            fragmentHoles();
         const int64_t beforeHeadersPos = m_processedBytes;
         if (m_mdat_pos == 0)
         {
@@ -2053,6 +2078,10 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
                                                 << " bytes after the samples of a chunk; they are left out.");
             chunkSize = static_cast<int>(m_chunkBytes[m_curChunk]);
         }
+        // the place of the chunk among those of its track, for a track with a lost fragment (fragmentRun)
+        size_t chunkOfTrack = 0;
+        if (found_moof && !reinterpret_cast<MOVStreamContext*>(tracks[trackId])->fragHoles.empty())
+            chunkOfTrack = m_runsHanded[trackId + 1]++;
         auto filterItr = m_pidFilters.find(trackId + 1);
         if (filterItr == m_pidFilters.end() && acceptedPIDs.find(trackId + 1) == acceptedPIDs.end())
         {
@@ -2093,10 +2122,17 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
                     }
                     else
                     {
+                        if (!st->fragHoles.empty())
+                            fragmentRun(trackId, chunkOfTrack);
+                        const bool holes = m_holeMarks.find(trackId + 1) != m_holeMarks.end();
+                        if (holes)
+                            holeRun(trackId);
                         discardSize += static_cast<int64_t>(chunkSize) - m_deliveredPacket.size;
                         vect.grow(m_deliveredPacket.size);
                         m_deliveredPacket.data = vect.data() + oldSize;
                         st->parsed_priv_data->extractData(&m_deliveredPacket, m_tmpChunkBuffer.data(), usable);
+                        if (!st->fragHoles.empty() || holes)
+                            m_handedBytes[trackId + 1] += m_deliveredPacket.size;
                     }
                 }
                 else
@@ -2417,6 +2453,16 @@ std::vector<std::pair<int64_t, int64_t>> MovDemuxer::takeNextCueStarts(const int
     return cues;
 }
 
+std::vector<AbstractDemuxer::TimeJump> MovDemuxer::takeTimeJumps(const int pid)
+{
+    const auto it = m_lossJumps.find(pid);
+    if (it == m_lossJumps.end())
+        return {};
+    std::vector<TimeJump> jumps;
+    jumps.swap(it->second);
+    return jumps;
+}
+
 std::vector<std::pair<int64_t, int64_t>> MovDemuxer::takeTimeGaps(const int pid)
 {
     const auto it = m_timeGaps.find(pid);
@@ -2494,6 +2540,14 @@ void MovDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
                         AACCodec::sbrParam(reinterpret_cast<const uint8_t*>(mst->codec_priv), mst->codec_priv_size);
                     !sbr.empty())
                     trackList[i + 1].m_srcParams["srcaacsbr"] = sbr;
+            // and AAC that an ADTS header cannot describe is refused on a meta line (srcleftout), as it would be
+            // written as another kind; the listing keeps it, so that it can be converted
+            if (const auto* audio = dynamic_cast<MovParsedAudioTrackData*>(mst->parsed_priv_data);
+                audio && audio->isAAC)
+                if (const std::string why =
+                        AACCodec::adtsProblem(reinterpret_cast<const uint8_t*>(mst->codec_priv), mst->codec_priv_size);
+                    !why.empty())
+                    trackList[i + 1].m_srcParams["srcleftout"] = why + AACCodec::ADTS_WAY_OUT;
             if (!mst->leftOut.empty())
                 trackList[i + 1].m_srcParams["srcleftout"] = mst->leftOut;
             // and a meta line that names such a track is refused with what it is (srcleftout)
@@ -2718,6 +2772,22 @@ int MovDemuxer::ParseTableEntry(MOVAtom atom)
 
 int MovDemuxer::mov_read_default(MOVAtom atom)
 {
+    // ** BOXES NEST AT MOST 64 DEEP. ** A box in a box was read by one call in another, as deep as the file said: a
+    // file of 8-byte boxes, each in the one before, could run the stack out from some hundred KB. The deepest boxes of
+    // a real file lie about ten levels down (moov, trak, mdia, minf, stbl, stsd, a sample entry and its own boxes); a
+    // file that nests deeper than 64 is refused.
+    static constexpr int MAX_BOX_DEPTH = 64;
+    struct Depth
+    {
+        int& depth;
+        explicit Depth(int& d) : depth(d) { ++depth; }
+        ~Depth() { --depth; }
+        Depth(const Depth&) = delete;
+        Depth& operator=(const Depth&) = delete;
+    };
+    const Depth level(m_boxDepth);
+    if (m_boxDepth > MAX_BOX_DEPTH)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the boxes of the file nest more than " << MAX_BOX_DEPTH << " deep")
     int64_t total_size = 0;
     MOVAtom a;
     int err = 0;
@@ -2906,6 +2976,11 @@ int MovDemuxer::mov_read_udta_string(MOVAtom atom)
 // moov, which leaves the file where the cmov box ends.
 int MovDemuxer::mov_read_cmov(MOVAtom atom)
 {
+    // ** A COMPRESSED MOVIE HEADER HOLDS A MOVIE HEADER, NOT ANOTHER COMPRESSED ONE. ** A cmov inside the unpacked moov
+    // was unpacked as well, up to 256 MB more for each level while the ones around it were held. A moov holds no cmov;
+    // one that does is refused.
+    if (m_memoryOnly)
+        THROW(ERR_MOV_PARSE, "MP4/MOV error: the compressed movie header holds another compressed movie header")
     const int64_t end = m_processedBytes + atom.size;
     uint32_t method = 0;
     std::vector<uint8_t> packed;
@@ -3055,6 +3130,17 @@ int MovDemuxer::mov_read_trun(MOVAtom atom)
         4 * (((flags & 0x100) != 0) + ((flags & 0x200) != 0) + ((flags & 0x400) != 0) + ((flags & 0x800) != 0));
     if (sampleBytes > 0 ? entries > atomLeft(atom) / sampleBytes : entries > (1u << 24))
         return -1;
+    // ** THE RUNS OF A FILE STATE NO MORE SAMPLES THAN THE FILE HAS BYTES. ** The limit above is for one run, and the
+    // runs were not counted: each run of 16 bytes could state 2^24 samples, 335 MB of index, and a file of 13 such runs
+    // held 4.4 GB. A sample of a run without fields lies in an mdat of the file, a byte at the least, so all such runs
+    // of a file together may now state as many samples as the file has bytes, and 2^24 more for a last fragment that
+    // the end of a cut off file leaves without its data. More is refused as one run of more than 2^24 is.
+    if (sampleBytes == 0 && m_fileSize > 0)
+    {
+        m_countOnlySamples += entries;
+        if (m_countOnlySamples > m_fileSize + (1 << 24))
+            return -1;
+    }
     // A run that gives no data offset follows the data of the run before it in the track fragment; only the first
     // run starts at the base. Every later run without an offset was read from the base again, so a fragment of two
     // runs gave the samples of the first run twice and lost those of the second.
@@ -3067,6 +3153,7 @@ int MovDemuxer::mov_read_trun(MOVAtom atom)
     if (sc->chunk_offsets.empty() && m_firstTfdt.find(frag->track_id) == m_firstTfdt.end())
         m_firstTfdt[frag->track_id] = sc->fragNextDts;
     sc->chunk_offsets.push_back(offset);
+    sc->fragRunFirst.push_back(sc->fragDts.size());
     // ** A FRAGMENT CUT OFF. ** A fragmented file cut off inside the mdat of a fragment, as an interrupted download
     // leaves it, was read up to its end and muxed with "Mux successful complete", the rest of the fragment's samples
     // missing without a word (#64, the same in an ordinary MP4). The first sample of a run whose bytes run past the end
@@ -3084,11 +3171,15 @@ int MovDemuxer::mov_read_trun(MOVAtom atom)
             sample_size = get_be32();
         if (flags & 0x400)
             get_be32();  // sample_flags
+        sc->fragCto.push_back(0);
         if (flags & 0x800)
         {
             sc->ctts_data.emplace_back();
             sc->ctts_data[sc->ctts_count].count = 1;
             sc->ctts_data[sc->ctts_count].duration = get_be32();
+            const auto cto = static_cast<uint32_t>(sc->ctts_data[sc->ctts_count].duration);
+            sc->fragCto.back() =
+                version == 0 ? static_cast<int64_t>(cto) : static_cast<int64_t>(static_cast<int32_t>(cto));
             if (i == 0 && m_firstTfdt.find(frag->track_id) != m_firstTfdt.end() &&
                 m_firstCompositionOffset.find(frag->track_id) == m_firstCompositionOffset.end())
                 m_firstCompositionOffset[frag->track_id] =
@@ -3192,7 +3283,16 @@ int MovDemuxer::mov_read_tfdt(MOVAtom atom)
         reinterpret_cast<MOVStreamContext*>(tracks[fragment.track_id - 1])->chunk_offsets.empty())
         m_firstTfdt[fragment.track_id] = baseMediaDecodeTime;
     if (fragment.track_id > 0 && fragment.track_id <= num_tracks)
-        reinterpret_cast<MOVStreamContext*>(tracks[fragment.track_id - 1])->fragNextDts = baseMediaDecodeTime;
+    {
+        const auto sc = reinterpret_cast<MOVStreamContext*>(tracks[fragment.track_id - 1]);
+        // a decode time ahead of the samples before it by more than a sample and a half: a fragment of the track is
+        // missing (fragmentHoles); less is what a writer that guesses the length of a fragment's last sample leaves.
+        // Text is left as it is: its writers let a sample run past the next tfdt.
+        if ((sc->type == IOContextTrackType::VIDEO || sc->type == IOContextTrackType::AUDIO) && !sc->fragDur.empty() &&
+            sc->fragDur.back() > 0 && 2 * (baseMediaDecodeTime - sc->fragNextDts) > 3 * sc->fragDur.back())
+            sc->fragHoles.emplace_back(sc->fragRunFirst.size(), baseMediaDecodeTime - sc->fragNextDts);
+        sc->fragNextDts = baseMediaDecodeTime;
+    }
     return 0;
 }
 
@@ -3501,6 +3601,34 @@ int MovDemuxer::mov_read_stts(MOVAtom atom)
     return 0;
 }
 
+// The runs of sample lengths with the samples of a hole (pictureHoles) at the length of the pictures around it
+static std::vector<MOVStts> evenedRuns(const std::vector<MOVStts>& runs, const std::map<size_t, int64_t>& samples)
+{
+    std::vector<MOVStts> evened;
+    const auto put = [&](const uint32_t count, const int64_t duration)
+    {
+        if (!evened.empty() && evened.back().duration == duration)
+            evened.back().count += count;
+        else
+            evened.push_back({count, duration});
+    };
+    size_t sample = 0;
+    for (const auto& e : runs)
+    {
+        const auto in = samples.lower_bound(sample);
+        if (in == samples.end() || in->first >= sample + e.count)
+            put(e.count, e.duration);
+        else
+            for (uint32_t k = 0; k < e.count; ++k)
+            {
+                const auto c = samples.find(sample + k);
+                put(1, c != samples.end() ? c->second : e.duration);
+            }
+        sample += e.count;
+    }
+    return evened;
+}
+
 // ** VIDEO IS TIMED AT ONE RATE. ** A picture much longer than one frame time, a still or a pause, is shown for one
 // frame time, and the pictures after it come early against the sound; pictures much shorter, a burst at a higher
 // rate, make the pictures after them late. The warning was given for longer pictures only, not for a fragmented
@@ -3530,6 +3658,10 @@ void MovDemuxer::pictureLengths()
         }
         if (st->fps <= 0)
             continue;
+        // a hole the reader keeps, or says it cannot (pictureHoles), is not said here: its samples count at the length
+        // of the pictures around it
+        if (const auto hole = m_holeSamples.find(i); hole != m_holeSamples.end())
+            runs = evenedRuns(runs, hole->second);
         uint64_t total = 0;
         for (const auto& e : runs) total += e.count;
         int64_t longest = 0, shortest = INT64_MAX;
@@ -3573,6 +3705,263 @@ void MovDemuxer::pictureLengths()
     }
 }
 
+// ** A HOLE IN THE SOURCE'S PICTURE TIMES. ** Where a recorder left out pictures, the times of an H.264, HEVC or VVC
+// track step on by the pictures left out, and its reader, which counts its pictures, closed the hole: every picture
+// after it came early against the sound by what was left out, to the end, with only the warning of pictures of
+// different lengths. The samples around such a hole are marked for the reader as around a lost fragment, as a clean
+// hole, and it goes on at the time of the track from the first picture after it (MPEGStreamReader::keepHole), or, for
+// an uneven stretch, says how far it stands from it (PictureHoles). The rate of the track and the warning of pictures
+// of different lengths leave the samples of a clean hole out. In one plain file, not a fragmented one or a join.
+void MovDemuxer::pictureHoles()
+{
+    m_holeMarks.clear();
+    m_holeSamples.clear();
+    if (m_fileIterator != nullptr || found_moof)
+        return;
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
+        if (st->type != IOContextTrackType::VIDEO || st->time_scale == 0 || st->stts_data.empty() ||
+            dynamic_cast<const MovParsedH264TrackData*>(st->parsed_priv_data) == nullptr)
+            continue;
+        // the decoding and presentation times of each sample, in the order of decoding, for as many as the sizes give
+        const size_t total = st->sample_size != 0 ? st->sample_count : st->m_index.size();
+        std::vector<int64_t> dts;
+        std::vector<int64_t> pts;
+        int64_t time = 0;
+        for (const auto& e : st->stts_data)
+            for (uint32_t k = 0; k < e.count && dts.size() < total; ++k)
+            {
+                dts.push_back(time);
+                time += e.duration;
+            }
+        pts = dts;
+        size_t at = 0;
+        for (const auto& e : st->ctts_data)
+            for (uint32_t k = 0; k < e.count && at < pts.size(); ++k)
+                pts[at++] += static_cast<int32_t>(static_cast<uint32_t>(e.duration));
+        struct Sample
+        {
+            int64_t pts;
+            size_t index;
+        };
+        const auto timeScale = static_cast<int64_t>(st->time_scale);
+        // two steps are even within 2 ticks and a thousandth of a second, but within a quarter of the step: at a
+        // time scale of 25 that was two frames, and no hole was ever found
+        std::vector<int64_t> lengths;
+        for (size_t k = 0; k + 1 < dts.size(); ++k) lengths.push_back(dts[k + 1] - dts[k]);
+        int64_t usual = 0;
+        if (!lengths.empty())
+        {
+            std::nth_element(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(lengths.size() / 2),
+                             lengths.end());
+            usual = lengths[lengths.size() / 2];
+        }
+        const int64_t within = (std::min)(2 + timeScale / 1000, (std::max)(usual / 4, int64_t{0}));
+        PictureHoles<Sample> holes(8, within, 2 * timeScale);
+        std::vector<int64_t> shown;  // in the order of showing
+        std::map<size_t, std::pair<int64_t, int64_t>> marks;
+        std::map<size_t, int64_t> samples;
+        for (size_t k = 0; k < pts.size(); ++k)
+        {
+            PictureHoles<Sample>::Found found;
+            if (!holes.add(Sample{pts[k], k}, found))
+                continue;
+            const int64_t kind = found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
+            const auto mark = [&](const Sample& sample, const int64_t of)
+            {
+                // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
+                const int64_t cto = (std::min)(pts[sample.index] - dts[sample.index], 10 * timeScale);
+                const int64_t lead =
+                    (std::min)((std::max)(ticksToNs(cto, timeScale) * 9 / 100000, int64_t{0}), int64_t{10 * 90000});
+                marks[sample.index] = {of + kind + lead * MPEGStreamReader::LOSS_MARK_DTS,
+                                       ticksToNs(sample.pts, timeScale)};
+            };
+            for (const Sample& before : found.before) mark(before, MPEGStreamReader::LOSS_MARK_BEFORE);
+            for (size_t a = 0; a < found.after.size(); ++a)
+                mark(found.after[a], a == 0 ? MPEGStreamReader::LOSS_MARK_AFTER : MPEGStreamReader::LOSS_MARK_TIME);
+            // the samples whose lengths make a clean hole: those of another length than the step around it, from the
+            // time shown before it to the one after it, and as many on either side as the times were settled through
+            // (the decoding times step where the times shown do, up to that many pictures on)
+            if (!found.clean)
+                continue;
+            if (shown.empty())
+            {
+                shown = pts;
+                std::sort(shown.begin(), shown.end());
+            }
+            const auto from =
+                static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.from) - shown.begin());
+            const auto to = static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.to) - shown.begin());
+            for (size_t s = from >= 8 ? from - 8 : 0; s < to + 8 && s + 1 < dts.size(); ++s)
+                if (const int64_t length = dts[s + 1] - dts[s];
+                    length - found.step > within || found.step - length > within)
+                    samples[s] = found.step;
+        }
+        // the rate of the track, which took a hole kept into the mean of its lengths: its pictures were timed too slow
+        // (23.6 fps for 23.976 with a hole of three pictures in 8 s)
+        if (!samples.empty())
+            st->fps = fpsFromStts(evenedRuns(st->stts_data, samples), st->time_scale);
+        if (!marks.empty())
+        {
+            m_holeMarks[i + 1] = std::move(marks);
+            m_holeSamples[i] = std::move(samples);
+        }
+    }
+}
+
+// The marks of the samples of the chunk of a picture track with a hole (pictureHoles), where each begins in its data
+void MovDemuxer::holeRun(const int trackIndex)
+{
+    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[trackIndex]);
+    const auto marks = m_holeMarks.find(trackIndex + 1);
+    const auto* data = dynamic_cast<const MovParsedH264TrackData*>(st->parsed_priv_data);
+    if (marks == m_holeMarks.end() || data == nullptr)
+        return;
+    const int64_t at = m_handedBytes[trackIndex + 1];
+    for (const auto& [sample, offset] : data->sampleStarts())
+        if (const auto mark = marks->second.find(sample); mark != marks->second.end())
+        {
+            m_lossJumps[trackIndex + 1].push_back(
+                TimeJump{at + static_cast<int64_t>(offset), mark->second.second, mark->second.first, PES_MARK});
+            marks->second.erase(mark);
+        }
+}
+
+// ** A LOST FRAGMENT IS A HOLE IN EVERY TRACK IT HELD. ** Each track fragment gives the decode time of its first
+// sample (tfdt), but only text was timed by it: every picture and sound track was timed by counting its samples, so
+// where a fragment was lost, the picture or the sound closed the hole and came early by it to the end, while the text
+// kept its time: subtitles a second late, or picture and sound a second apart, with no word. A tfdt ahead of the
+// samples before it by more than a sample and a half says the samples between are missing (in a whole file the two
+// agree to the tick, as the decode time is the sum of the durations before). The sound now goes on after a gap of that
+// length, as at a joint of a join (takeTimeGaps), and the picture at its own time from the first key picture after the
+// hole, as after a loss in a transport stream (fragmentRun, MPEGStreamReader::addTimeJump); it is said once for each
+// track. A join of such files is muxed straight on as before, and said so.
+void MovDemuxer::fragmentHoles()
+{
+    static std::mutex warnedMtx;
+    static std::set<std::string> warned;
+    m_handedBytes.clear();
+    m_runsHanded.clear();
+    m_runBefore.clear();
+    m_lossJumps.clear();
+    // Whether the picture keeps its time after a hole: H.264, HEVC, VVC and AV1 by their reader (not through a filter,
+    // which is set after the file is opened: this is done where its data are first read), a copied picture track by
+    // the times of its fragments. Any other picture closes the hole, and where one of them lost a fragment, the sound
+    // of the file closes its holes too, as before, so that the two stay together.
+    bool picturesKeep = true;
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
+        if (st->type == IOContextTrackType::VIDEO && !st->fragHoles.empty() && !keepsFragmentTimes(i))
+            picturesKeep = false;
+    }
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MOVStreamContext*>(tracks[i]);
+        if (st->fragHoles.empty() || st->time_scale == 0)
+            continue;
+        const bool keeps =
+            m_fileIterator == nullptr && (st->type == IOContextTrackType::AUDIO ? picturesKeep : keepsFragmentTimes(i));
+        if (m_fileIterator == nullptr)
+            m_timeGaps.erase(i + 1);  // the file read again: its gaps are given once
+        int64_t moovTicks = 0;        // the samples of the moov, before those of the fragments
+        for (const auto& e : st->stts_data) moovTicks += static_cast<int64_t>(e.count) * e.duration;
+        int64_t firstAtNs = 0;
+        int64_t lostNs = 0;
+        for (const auto& [run, step] : st->fragHoles)
+        {
+            const size_t sample = run < st->fragRunFirst.size() ? st->fragRunFirst[run] : st->fragDur.size();
+            int64_t before = moovTicks;
+            for (size_t k = 0; k < sample && k < st->fragDur.size(); ++k) before += st->fragDur[k];
+            // on the reader's clock, which the gaps before it moved on
+            const int64_t atNs = ticksToNs(before, st->time_scale) + lostNs;
+            const int64_t gapNs = ticksToNs(step, st->time_scale);
+            if (lostNs == 0)
+                firstAtNs = atNs;
+            if (keeps && st->type == IOContextTrackType::AUDIO)
+                m_timeGaps[i + 1].emplace_back(atNs, gapNs);
+            lostNs += gapNs;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(warnedMtx);
+            if (traceWarnings::silent || !warned.insert(m_fileName + "|" + std::to_string(i + 1)).second)
+                continue;
+        }
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << i + 1 << " of " << m_fileName << " lacks " << st->fragHoles.size()
+                                 << (st->fragHoles.size() == 1 ? " fragment" : " fragments") << ", the first before "
+                                 << floatToTime(static_cast<double>(firstAtNs) / 1e9, ',') << ", " << lostNs / 1000000
+                                 << " ms in all. "
+                                 << (keeps ? "The track goes on at its own time after each."
+                                           : "Its samples after each are muxed straight on, that much earlier than "
+                                             "the file's times."));
+    }
+}
+
+// A picture track that keeps its time after a lost fragment (fragmentHoles)
+bool MovDemuxer::keepsFragmentTimes(const int index) const
+{
+    const auto st = reinterpret_cast<const MOVStreamContext*>(tracks[index]);
+    if (m_pidFilters.find(index + 1) != m_pidFilters.end())
+        return false;
+    if (dynamic_cast<const MovParsedVideoCopyData*>(st->parsed_priv_data))
+        return true;
+    return takesLossMarks(st);
+}
+
+// ** AND SO DO VVC AND AV1. ** Their readers counted their pictures, and a picture track of either that lost a
+// fragment closed the hole, with the sound, while the text kept its time: the text then stood late against both by what
+// was lost. The H.264, HEVC, VVC and AV1 readers take the marks of fragmentRun: they go on at the time of the run
+// after a hole.
+bool MovDemuxer::takesLossMarks(const MOVStreamContext* st)
+{
+    return st->parsed_priv_data != nullptr &&
+           (dynamic_cast<const MovParsedH264TrackData*>(st->parsed_priv_data) != nullptr ||
+            dynamic_cast<const MovParsedAV1TrackData*>(st->parsed_priv_data) != nullptr);
+}
+
+// A run of a picture track with a lost fragment is handed on (chunk: its place among the chunks of the track): the
+// time of the run before a hole, of the run after it and of the runs up to 10 s on are handed to the reader where each
+// begins in its data, as the PES times of a transport stream are after a loss (TSDemuxer::noteVideoLoss)
+void MovDemuxer::fragmentRun(const int trackIndex, const size_t chunk)
+{
+    const auto st = reinterpret_cast<MOVStreamContext*>(tracks[trackIndex]);
+    const int pid = trackIndex + 1;
+    if (m_fileIterator != nullptr || st->type != IOContextTrackType::VIDEO || st->time_scale == 0 ||
+        !takesLossMarks(st))
+        return;
+    const size_t moovChunks = st->chunk_offsets.size() - st->fragRunFirst.size();
+    if (chunk < moovChunks || chunk - moovChunks >= st->fragRunFirst.size())
+        return;
+    const size_t run = chunk - moovChunks;
+    const size_t sample = st->fragRunFirst[run];
+    if (sample >= st->fragDts.size() || sample >= st->fragCto.size())
+        return;
+    const int64_t ptsNs = ticksToNs(st->fragDts[sample] + st->fragCto[sample], st->time_scale);
+    // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
+    const int64_t cto = (std::min)(st->fragCto[sample], int64_t{10} * st->time_scale);
+    const int64_t lead =
+        (std::min)((std::max)(ticksToNs(cto, st->time_scale) * 9 / 100000, int64_t{0}), int64_t{10 * 90000}) *
+        MPEGStreamReader::LOSS_MARK_DTS;
+    const int64_t at = m_handedBytes[pid];
+    RunAt& follow = m_runBefore[pid];
+    std::vector<TimeJump>& jumps = m_lossJumps[pid];
+    const auto holeAt = [st](const size_t r)
+    { return std::any_of(st->fragHoles.begin(), st->fragHoles.end(), [r](const auto& h) { return h.first == r; }); };
+    if (holeAt(run + 1))
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_BEFORE + lead, PES_MARK});
+    if (holeAt(run))
+    {
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_AFTER + lead, PES_MARK});
+        follow.followNs = ptsNs + 10000000000LL;
+    }
+    else if (follow.followNs >= 0 && ptsNs <= follow.followNs)
+        jumps.push_back(TimeJump{at, ptsNs, MPEGStreamReader::LOSS_MARK_TIME + lead, PES_MARK});
+    else
+        follow.followNs = -1;
+}
+
 int MovDemuxer::mov_read_stsz(MOVAtom atom)
 {
     const auto st = reinterpret_cast<MOVStreamContext*>(tracks[num_tracks - 1]);
@@ -3581,7 +3970,15 @@ int MovDemuxer::mov_read_stsz(MOVAtom atom)
     st->sample_size = get_be32();
     const unsigned int entries = get_be32();
     if (st->sample_size)
+    {
+        // the samples of one size, as far as the file can hold them: each takes sample_size bytes of it, so a sample
+        // past this count lies past its end (the times of a copied video track, MovParsedVideoCopyData)
+        st->sample_count =
+            m_fileSize > 0
+                ? static_cast<unsigned>((std::min)(static_cast<int64_t>(entries), m_fileSize / st->sample_size + 1))
+                : entries;
         return 0;
+    }
     if (entries > atomLeft(atom) / 4)
         return -1;
     for (size_t i = 0; i < entries; i++) st->m_index.push_back(get_be32());

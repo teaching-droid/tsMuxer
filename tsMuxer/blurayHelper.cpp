@@ -216,8 +216,8 @@ NavigationCommand makeDefaultTrackCommand(int audioTrackIdx, int subTrackIdx,
     return cmd;
 }
 
-bool writeBdMovieObjectData(const MuxerManager& muxer, AbstractOutputStream* file, const std::string& prefix,
-                            const DiskType diskType, const bool usedBlankPL, const int mplsNum, const int blankNum)
+// The movie objects this program writes: the title's (0), the Top Menu's (1) and First Play's (2)
+std::vector<MovieObject> ownMovieObjects(const bool usedBlankPL, const int mplsNum, const int blankNum)
 {
     std::vector<MovieObject> movieObjects = {
         {{{0x50, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00},
@@ -239,6 +239,349 @@ bool writeBdMovieObjectData(const MuxerManager& muxer, AbstractOutputStream* fil
           {0x50, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0xFF, 0xFF},
           {0x50, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00},
           {0x21, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}}};
+    return movieObjects;
+}
+
+// ** A TITLE ADDED TO A DISC FOLDER KEEPS THE TITLES THERE. ** A job with --mplsOffset or --m2tsOffset adds its title
+// to a disc folder, and wrote index.bdmv and MovieObject.bdmv with that title alone: a disc built one title at a time
+// had one title, the one of the last job, and a disc player could not start the titles of the jobs before. The titles
+// and movie objects of the folder's index.bdmv and MovieObject.bdmv are now kept with their numbers, so that what
+// starts them still finds them, and the job's title is added after them. Of the navigation this program writes, a title
+// whose playlist is no longer in the folder is left out. Navigation that cannot be kept (BD-J, another kind of disc,
+// files that do not hold together, a disc with the most titles it can have) is replaced, as before, and a warning says
+// so.
+using IndexEntry = std::array<std::uint8_t, 12>;
+struct KeptNavigation
+{
+    IndexEntry firstPlay{};
+    IndexEntry topMenu{};
+    std::vector<IndexEntry> titles;
+    std::vector<MovieObject> objects;
+    bool ownForm = false;         // the navigation this program writes
+    std::uint8_t outputMode = 0;  // the 3D flags of the AppInfo
+    bool uhdKnown = false;        // a UHD extension as this program writes it: its disc type and dynamic ranges
+    std::uint8_t uhdDiscType = 0;
+    std::uint8_t uhdRanges = 0;
+    std::vector<std::string> leftOut;  // the titles left out, for the message
+};
+
+// A title number is at most 999 on a disc; the object number 0xFFFF means none
+constexpr size_t MAX_DISC_TITLES = 999;
+constexpr size_t MAX_MOVIE_OBJECTS = 0xFFFF;
+constexpr size_t MAX_NAVIGATION_FILE = 16 * 1024 * 1024;
+
+// The UHD extension of index.bdmv, up to the disc type byte, as this program writes it
+constexpr std::uint8_t UHD_EXTENSION_HEAD[28] = {0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00,
+                                                 0x00, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18,
+                                                 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x08};
+
+std::uint32_t readBe32(const std::vector<std::uint8_t>& b, const size_t at)
+{
+    return (static_cast<std::uint32_t>(b[at]) << 24) | (static_cast<std::uint32_t>(b[at + 1]) << 16) |
+           (static_cast<std::uint32_t>(b[at + 2]) << 8) | b[at + 3];
+}
+
+std::uint16_t readBe16(const std::vector<std::uint8_t>& b, const size_t at)
+{
+    return static_cast<std::uint16_t>((b[at] << 8) | b[at + 1]);
+}
+
+// The movie object an HDMV entry of index.bdmv starts, or -1 for an entry of another kind (BD-J)
+int entryObject(const IndexEntry& e) { return (e[0] >> 6) == 1 ? (e[6] << 8) | e[7] : -1; }
+
+bool sameObject(const MovieObject& a, const MovieObject& b)
+{
+    return a.navigationCommands == b.navigationCommands && a.resumeIntentionFlag == b.resumeIntentionFlag &&
+           a.menuCallMask == b.menuCallMask && a.titleSearchMask == b.titleSearchMask;
+}
+
+// The playlist a title object of this program plays (its last play command), or -1 for an object of another form
+std::int64_t ownTitlePlaylist(const MovieObject& o)
+{
+    const auto own = ownMovieObjects(false, 0, 0)[0].navigationCommands;
+    const auto& c = o.navigationCommands;
+    const auto at = [](const NavigationCommand& p, const size_t i)
+    {
+        return (static_cast<std::uint32_t>(p[i]) << 24) | (static_cast<std::uint32_t>(p[i + 1]) << 16) |
+               (static_cast<std::uint32_t>(p[i + 2]) << 8) | p[i + 3];
+    };
+    const auto isPlay = [&](const NavigationCommand& p)
+    { return p[0] == 0x42 && p[1] == 0x82 && p[2] == 0 && p[3] == 0 && at(p, 8) == 0x0A; };
+    if (c.size() < 5 || c.size() > 6 || c[0] != own[0] || c[1] != own[1] || c.back() != own[4])
+        return -1;
+    if (c.size() == 6 && (c[2][0] != 0x51 || c[2][1] != 0xC0))
+        return -1;
+    const auto& blank = c[c.size() - 3];
+    const auto& play = c[c.size() - 2];
+    if ((blank != own[2] && !isPlay(blank)) || !isPlay(play))
+        return -1;
+    return at(play, 4);
+}
+
+// Reads the navigation of index.bdmv (idx) and MovieObject.bdmv (mob) into nav. version is the digit of the version
+// this job writes ('1' AVCHD, '2' Blu-ray, '3' UHD). Returns why it cannot be kept, or nothing when it can.
+std::string readKeptNavigation(const std::vector<std::uint8_t>& idx, const std::vector<std::uint8_t>& mob,
+                               const char version, KeptNavigation& nav)
+{
+    static const std::string broken = "they do not hold together";
+    if (idx.size() < 0x2D || mob.size() < 0x32 || memcmp(idx.data(), "INDX", 4) != 0 ||
+        memcmp(mob.data(), "MOBJ", 4) != 0)
+        return broken;
+    const char want[4] = {'0', version, '0', '0'};
+    if (memcmp(idx.data() + 4, want, 4) != 0 || memcmp(mob.data() + 4, want, 4) != 0)
+        return "they are made for another kind of disc";
+    // index.bdmv: the AppInfo at 0x28, then the indexes
+    const std::uint64_t start = readBe32(idx, 8);
+    const std::uint64_t extension = readBe32(idx, 12);
+    const std::uint64_t appInfo = readBe32(idx, 0x28);
+    if (appInfo < 1 || 0x2C + appInfo > start || start + 30 > idx.size())
+        return broken;
+    const std::uint64_t length = readBe32(idx, start);
+    const size_t titles = readBe16(idx, start + 28);
+    if (length < 26 + 12 * static_cast<std::uint64_t>(titles) || start + 4 + length > idx.size())
+        return broken;
+    if (extension != 0 && (extension < start + 4 + length || extension > idx.size()))
+        return broken;
+    if (extension != 0 && version == '2')
+        return "index.bdmv holds data this program does not keep";
+    nav.outputMode = idx[0x2C] & 0x60;
+    if (version == '3' && extension != 0 && extension + 36 <= idx.size() &&
+        std::equal(std::begin(UHD_EXTENSION_HEAD), std::end(UHD_EXTENSION_HEAD), idx.begin() + extension))
+    {
+        nav.uhdKnown = true;
+        nav.uhdDiscType = idx[extension + 28];
+        nav.uhdRanges = idx[extension + 30];
+    }
+    // MovieObject.bdmv: the objects at 0x2C
+    if (readBe32(mob, 8) != 0)
+        return "MovieObject.bdmv holds data this program does not keep";
+    const std::uint64_t mobLength = readBe32(mob, 0x28);
+    if (mobLength < 6 || 0x2C + mobLength > mob.size())
+        return broken;
+    const size_t mobEnd = static_cast<size_t>(0x2C + mobLength);
+    const size_t objects = readBe16(mob, 0x30);
+    if (objects >= MAX_MOVIE_OBJECTS)
+        return "MovieObject.bdmv has the most movie objects a disc can have";
+    size_t at = 0x32;
+    for (size_t i = 0; i < objects; ++i)
+    {
+        if (at + 4 > mobEnd)
+            return broken;
+        const std::uint16_t flags = readBe16(mob, at);
+        const size_t commands = readBe16(mob, at + 2);
+        if (at + 4 + 12 * commands > mobEnd)
+            return broken;
+        MovieObject o;
+        o.resumeIntentionFlag = (flags >> 15) & 1;
+        o.menuCallMask = (flags >> 14) & 1;
+        o.titleSearchMask = (flags >> 13) & 1;
+        o.navigationCommands.resize(commands);
+        for (size_t k = 0; k < commands; ++k)
+            std::copy_n(mob.begin() + static_cast<std::ptrdiff_t>(at + 4 + 12 * k), 12,
+                        o.navigationCommands[k].begin());
+        nav.objects.push_back(std::move(o));
+        at += 4 + 12 * commands;
+    }
+    // The entries: First Play, Top Menu and the titles, each HDMV with an object of the file
+    const auto entry = [&](const size_t from)
+    {
+        IndexEntry e;
+        std::copy_n(idx.begin() + static_cast<std::ptrdiff_t>(from), 12, e.begin());
+        return e;
+    };
+    nav.firstPlay = entry(start + 4);
+    nav.topMenu = entry(start + 16);
+    for (size_t i = 0; i < titles; ++i) nav.titles.push_back(entry(start + 30 + 12 * i));
+    bool bdj = (nav.firstPlay[0] >> 6) == 2 || (nav.topMenu[0] >> 6) == 2;
+    for (const auto& t : nav.titles) bdj = bdj || (t[0] >> 6) == 2;
+    if (bdj)
+        return "the disc has BD-J titles or menus";
+    if (entryObject(nav.firstPlay) < 0 || entryObject(nav.firstPlay) >= static_cast<int>(objects) ||
+        entryObject(nav.topMenu) < 0 || entryObject(nav.topMenu) >= static_cast<int>(objects))
+        return broken;
+    for (const auto& t : nav.titles)
+        if (entryObject(t) < 0 || entryObject(t) >= static_cast<int>(objects))
+            return broken;
+    if (titles >= MAX_DISC_TITLES)
+        return "the disc has the most titles it can have";
+    // The navigation this program writes: its own First Play and Top Menu objects, and each title one of its titles
+    const auto own = ownMovieObjects(false, 0, 0);
+    nav.ownForm = sameObject(nav.objects[entryObject(nav.firstPlay)], own[2]) &&
+                  sameObject(nav.objects[entryObject(nav.topMenu)], own[1]);
+    for (const auto& t : nav.titles) nav.ownForm = nav.ownForm && ownTitlePlaylist(nav.objects[entryObject(t)]) >= 0;
+    return {};
+}
+
+// Of the navigation this program writes, the titles whose playlist is no longer in the folder go, and with them the
+// objects nothing starts; the objects left are numbered on in their order. Other navigation is kept as it is: its
+// objects may start titles and objects by their numbers.
+void leaveOutGoneTitles(KeptNavigation& nav, const std::set<std::int64_t>& playlists)
+{
+    if (!nav.ownForm)
+        return;
+    std::vector<IndexEntry> titles;
+    for (size_t i = 0; i < nav.titles.size(); ++i)
+    {
+        const std::int64_t playlist = ownTitlePlaylist(nav.objects[entryObject(nav.titles[i])]);
+        if (playlists.count(playlist))
+            titles.push_back(nav.titles[i]);
+        else
+            nav.leftOut.push_back("title " + std::to_string(i + 1) + " (" +
+                                  strPadLeft(int32ToStr(static_cast<int>(playlist)), 5, '0') + ".mpls)");
+    }
+    if (nav.leftOut.empty())
+        return;
+    std::vector<bool> started(nav.objects.size(), false);
+    started[entryObject(nav.firstPlay)] = true;
+    started[entryObject(nav.topMenu)] = true;
+    for (const auto& t : titles) started[entryObject(t)] = true;
+    std::vector<int> number(nav.objects.size(), -1);
+    std::vector<MovieObject> objects;
+    for (size_t i = 0; i < nav.objects.size(); ++i)
+        if (started[i])
+        {
+            number[i] = static_cast<int>(objects.size());
+            objects.push_back(nav.objects[i]);
+        }
+    const auto renumber = [&](IndexEntry& e)
+    {
+        const int n = number[entryObject(e)];
+        e[6] = static_cast<std::uint8_t>(n >> 8);
+        e[7] = static_cast<std::uint8_t>(n & 0xFF);
+    };
+    renumber(nav.firstPlay);
+    renumber(nav.topMenu);
+    for (auto& t : titles) renumber(t);
+    nav.titles = std::move(titles);
+    nav.objects = std::move(objects);
+}
+
+// The job's title object for navigation another program made: the same playlists and streams, without the registers
+// this program's own menus use, which that navigation may use for something else
+MovieObject plainTitleObject(const MovieObject& own)
+{
+    MovieObject o = own;
+    o.navigationCommands.clear();
+    for (const auto& c : own.navigationCommands)
+        if (c[0] == 0x51)  // the default streams
+            o.navigationCommands.push_back(c);
+        else if (c[0] == 0x42 && c[1] == 0x82)  // a playlist, played from its start
+            o.navigationCommands.push_back({0x22, 0x80, 0x00, 0x00, c[4], c[5], c[6], c[7], 0x00, 0x00, 0x00, 0x00});
+    o.navigationCommands.push_back(own.navigationCommands.back());
+    return o;
+}
+
+// index.bdmv with the kept entries and the job's title after them: the header and AppInfo of the job's own (base),
+// the indexes, then the job's extension data, moved to their end. A 3D or UHD title of the kept ones stays marked.
+std::vector<std::uint8_t> keptIndexData(const std::uint8_t* base, const int baseSize, const KeptNavigation& nav)
+{
+    std::vector<std::uint8_t> out(base, base + 0x4E);
+    out[0x2C] |= nav.outputMode;
+    std::vector<IndexEntry> titles = nav.titles;
+    IndexEntry added;
+    std::copy_n(base + 0x6C, 12, added.begin());
+    added[6] = static_cast<std::uint8_t>(nav.objects.size() >> 8);
+    added[7] = static_cast<std::uint8_t>(nav.objects.size() & 0xFF);
+    titles.push_back(added);
+    const auto put32 = [&](const std::uint32_t v)
+    {
+        for (int s = 24; s >= 0; s -= 8) out.push_back(static_cast<std::uint8_t>(v >> s));
+    };
+    put32(static_cast<std::uint32_t>(26 + 12 * titles.size()));
+    out.insert(out.end(), nav.firstPlay.begin(), nav.firstPlay.end());
+    out.insert(out.end(), nav.topMenu.begin(), nav.topMenu.end());
+    out.push_back(static_cast<std::uint8_t>(titles.size() >> 8));
+    out.push_back(static_cast<std::uint8_t>(titles.size() & 0xFF));
+    for (const auto& t : titles) out.insert(out.end(), t.begin(), t.end());
+    if (base[12] || base[13] || base[14] || base[15])
+    {
+        const auto at = static_cast<std::uint32_t>(out.size());
+        for (int i = 0; i < 4; ++i) out[12 + i] = static_cast<std::uint8_t>(at >> (24 - 8 * i));
+        out.insert(out.end(), base + 0x78, base + baseSize);
+        if (nav.uhdKnown && baseSize >= 0x78 + 36)
+        {
+            out[at + 28] = (std::max)(out[at + 28], nav.uhdDiscType);
+            out[at + 30] |= nav.uhdRanges;
+        }
+    }
+    return out;
+}
+
+// A navigation file of the disc folder, whole; nothing when it cannot be read or is too big for one
+std::vector<std::uint8_t> readNavigationFile(const std::string& name)
+{
+    std::vector<std::uint8_t> data;
+    File f;
+    if (!f.open(name.c_str(), File::ofRead))
+        return data;
+    const int64_t size = f.size();
+    if (size > 0 && size <= static_cast<int64_t>(MAX_NAVIGATION_FILE))
+    {
+        data.resize(static_cast<size_t>(size));
+        if (f.read(data.data(), static_cast<uint32_t>(size)) != size)
+            data.clear();
+    }
+    f.close();
+    return data;
+}
+
+// The navigation of the disc folder the job adds its title to, read into nav. False when there is none to keep (the
+// job's own is written then, as for a new disc): no index.bdmv, or one that cannot be kept, which a warning names.
+bool keepNavigation(const std::string& folder, const char version, const int mplsNum, KeptNavigation& nav)
+{
+    const std::string bdmv = toNativeSeparators(folder + "/BDMV/");
+    if (!fileExists(bdmv + "index.bdmv"))
+        return false;
+    std::string why;
+    if (!fileExists(bdmv + "MovieObject.bdmv"))
+        why = "MovieObject.bdmv is not there";
+    else
+    {
+        const auto idx = readNavigationFile(bdmv + "index.bdmv");
+        const auto mob = readNavigationFile(bdmv + "MovieObject.bdmv");
+        why = idx.empty() || mob.empty() ? "they cannot be read" : readKeptNavigation(idx, mob, version, nav);
+    }
+    const std::string playlist = strPadLeft(int32ToStr(mplsNum), 5, '0') + ".mpls";
+    if (!why.empty())
+    {
+        LTRACE(LT_WARN, 2,
+               "Warning: the titles of index.bdmv and MovieObject.bdmv in "
+                   << folder << " are not kept, as " << why << ": the disc has one title, which plays " << playlist
+                   << ". The playlists there stay in the folder. With --no-navigation a job leaves index.bdmv and "
+                      "MovieObject.bdmv as they are.");
+        return false;
+    }
+    std::set<std::int64_t> playlists;
+    std::vector<std::string> names;
+    findFiles(toNativeSeparators(bdmv + "PLAYLIST/"), "*", &names, false);
+    for (const auto& n : names)
+    {
+        const std::string stem = n.substr(0, n.find('.'));
+        if (stem.size() == 5 &&
+            std::all_of(stem.begin(), stem.end(), [](const char c) { return c >= '0' && c <= '9'; }))
+            playlists.insert(strToInt32(stem.c_str()));
+    }
+    leaveOutGoneTitles(nav, playlists);
+    if (!nav.leftOut.empty())
+    {
+        std::string list;
+        for (const auto& t : nav.leftOut) list += (list.empty() ? "" : ", ") + t;
+        LTRACE(LT_INFO, 2, "Left out of index.bdmv, as their playlists are no longer in the folder: " << list << ".");
+    }
+    const size_t n = nav.titles.size();
+    LTRACE(LT_INFO, 2,
+           "Title " << n + 1 << " of the disc plays " << playlist
+                    << (n == 0   ? std::string(".")
+                        : n == 1 ? std::string(", after the title already there.")
+                                 : ", after the " + std::to_string(n) + " titles already there."));
+    return true;
+}
+
+bool writeBdMovieObjectData(const MuxerManager& muxer, AbstractOutputStream* file, const std::string& prefix,
+                            const DiskType diskType, const bool usedBlankPL, const int mplsNum, const int blankNum,
+                            const KeptNavigation* kept)
+{
+    std::vector<MovieObject> movieObjects = ownMovieObjects(usedBlankPL, mplsNum, blankNum);
 
     BDMV_VersionNumber num = BDMV_VersionNumber::Version1;
     if (diskType == DiskType::BLURAY)
@@ -255,6 +598,13 @@ bool writeBdMovieObjectData(const MuxerManager& muxer, AbstractOutputStream* fil
         auto&& navCmds = movieObjects[0].navigationCommands;
         movieObjects[0].navigationCommands.insert(std::begin(navCmds) + 2,
                                                   makeDefaultTrackCommand(defaultAudioIdx, defaultSubIdx, mode));
+    }
+    if (kept)
+    {
+        // the kept objects, and the job's title object after them (see keptIndexData)
+        std::vector<MovieObject> objects = kept->objects;
+        objects.push_back(kept->ownForm ? movieObjects[0] : plainTitleObject(movieObjects[0]));
+        movieObjects = std::move(objects);
     }
     const auto objectData = makeBdMovieObjectData(num, movieObjects);
     if (!file->open((prefix + "BDMV/MovieObject.bdmv").c_str(), File::ofWrite))
@@ -454,7 +804,7 @@ void BlurayHelper::createBluRayDirs() const
 }
 
 bool BlurayHelper::writeBluRayFiles(const MuxerManager& muxer, const bool usedBlankPL, const int mplsNum,
-                                    const int blankNum, const bool stereoMode) const
+                                    const int blankNum, const bool stereoMode, const std::string& addTo) const
 {
     int fileSize = sizeof(bdIndexData);
     const string prefix = m_isoWriter ? "" : m_dstPath;
@@ -506,12 +856,17 @@ bool BlurayHelper::writeBluRayFiles(const MuxerManager& muxer, const bool usedBl
     // Top Menu. AVCHD keeps 1, which is what camcorder discs write.
     bdIndexData[0x56] = m_dt == DiskType::BLURAY ? 0x00 : 0x40;
 
+    KeptNavigation kept;
+    const bool keep = !addTo.empty() && keepNavigation(addTo, static_cast<char>(bdIndexData[5]), mplsNum, kept);
+    const std::vector<std::uint8_t> indexData = keep ? keptIndexData(bdIndexData, fileSize, kept)
+                                                     : std::vector<std::uint8_t>(bdIndexData, bdIndexData + fileSize);
+
     if (!file->open((prefix + "BDMV/index.bdmv").c_str(), AbstractOutputStream::ofWrite))
     {
         delete file;
         THROW(ERR_CANT_CREATE_FILE, "Can't create file " << (prefix + "BDMV/index.bdmv"))
     }
-    file->write(bdIndexData, fileSize);
+    file->write(indexData);
     file->close();
 
     if (!file->open((prefix + "BDMV/BACKUP/index.bdmv").c_str(), File::ofWrite))
@@ -519,10 +874,10 @@ bool BlurayHelper::writeBluRayFiles(const MuxerManager& muxer, const bool usedBl
         delete file;
         THROW(ERR_CANT_CREATE_FILE, "Can't create file " << (prefix + "BDMV/BACKUP/index.bdmv"))
     }
-    file->write(bdIndexData, fileSize);
+    file->write(indexData);
     file->close();
 
-    return writeBdMovieObjectData(muxer, file, prefix, m_dt, usedBlankPL, mplsNum, blankNum);
+    return writeBdMovieObjectData(muxer, file, prefix, m_dt, usedBlankPL, mplsNum, blankNum, keep ? &kept : nullptr);
 }
 
 bool BlurayHelper::createCLPIFile(TSMuxer* muxer, int clpiNum, bool doLog) const
@@ -670,23 +1025,43 @@ bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int aut
     }
     else
     {
+        // ** A CHAPTER THAT GETS NO MARK OF ITS OWN IS NAMED. **
+        // A chapter after the end of the title, and one on the same tick of the playlist's clock as the chapter before
+        // it, got no mark of its own without a word. They still get none, and a warning says so.
+        const double titleEnd = static_cast<double>(mplsParser.OUT_time - chapterOrigin / 2) / 45000.0;
+        bool lastAtStart = true;
         for (auto& i : customChapters)
         {
             // Checked before it becomes a 32-bit count of 1/45,000 s. A time of 26.5 hours or more is past
             // the end of any playlist, and it used to wrap round to a mark near the start (26:30:48.718
             // became 0:05). A time before the start, or one that is not a number, gets no mark either.
             const double ticks = i * 45000.0;
-            if (!(ticks >= 0.0 && ticks < 4294967296.0))
+            const bool pastEnd = ticks >= 4294967296.0;
+            if (!(ticks >= 0.0 && ticks < 4294967296.0) && !pastEnd)
                 continue;
             // On the clip's clock; one before the start of the playlist (the chapter playing at a --cut-start, when the
             // playlist starts after it) is at the start
-            const int64_t mark =
-                (std::max)(static_cast<int64_t>(ticks) + chapterOrigin / 2, static_cast<int64_t>(mplsParser.IN_time));
+            const int64_t given = pastEnd ? 0 : static_cast<int64_t>(ticks) + chapterOrigin / 2;
+            const int64_t mark = (std::max)(given, static_cast<int64_t>(mplsParser.IN_time));
+            if (pastEnd || mark > mplsParser.OUT_time)
+            {
+                LTRACE(LT_WARN, 2,
+                       "Warning: the chapter at " << floatToTime(i) << " is after the end of the title ("
+                                                  << floatToTime(titleEnd) << ") and is left out.");
+                continue;
+            }
             // The list is in time order with no time twice, but two times a few microseconds apart become one tick of
-            // the playlist's clock: they gave two marks at one time, which a player shows as an empty chapter
-            if (mark <= mplsParser.OUT_time &&
-                (mplsParser.m_marks.empty() || mplsParser.m_marks.back().m_markTime != mark))
+            // the playlist's clock: they gave two marks at one time, which a player shows as an empty chapter. Two
+            // chapters before the start of the playlist are at its start, as said above, with no word.
+            const bool atStart = given < static_cast<int64_t>(mplsParser.IN_time);
+            if (mplsParser.m_marks.empty() || mplsParser.m_marks.back().m_markTime != mark)
                 mplsParser.m_marks.emplace_back(-1, static_cast<uint32_t>(mark));
+            else if (!atStart && !lastAtStart)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the chapter at " << floatToTime(i)
+                                                  << " falls on the same tick of the playlist's clock (1/45000 s) as "
+                                                     "the one before it, and the two become one chapter mark.");
+            lastAtStart = atStart;
         }
         // A title begins with a mark, as Blu-ray titles do: a list whose first time is after the start, such as
         // 5;10, left the part before it in no chapter. The times given are kept as they are.
@@ -722,6 +1097,14 @@ bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int aut
         if (si.isSecondary && si.m_codecReader && si.m_codecReader->getCodecInfo().programName[0] == 'V')
             hasSecondaryVideo = true;
     }
+    // ** A UHD PLAYLIST CLOSES THE PICTURE-IN-PICTURE BUTTONS. **
+    // The playlist of a UHD disc does not allow the user operations that switch the picture-in-picture video on or
+    // change it, and no navigation command of the disc switches it on. A picture-in-picture video was still written
+    // without a word. Now this is said once.
+    if (hasSecondaryVideo && isV3())
+        LTRACE(LT_WARN, 2,
+               "Warning: on a UHD disc the viewer cannot switch on the picture-in-picture video: the playlist does "
+               "not allow the picture-in-picture buttons.");
     hangingStreams.erase(-1);
     for (auto& [index, si] : pidList)
     {

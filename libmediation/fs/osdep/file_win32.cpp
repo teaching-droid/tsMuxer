@@ -4,19 +4,216 @@
 #include <windows.h>
 
 #include <winioctl.h>  // FSCTL_SET_SPARSE
+#include <cstring>
+#include <cwchar>
+#include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "../directory.h"
 #include "../discImage.h"
 #include "../file.h"
 #include "../nameAlias.h"
 
+namespace
+{
+// a file's own numbers: the serial number of its volume, and the file's number on that volume (128 bits where the
+// system gives them, else the 64 bits of the file index in the low part)
+struct FileNumber
+{
+    uint64_t volume = 0;
+    uint64_t high = 0;
+    uint64_t low = 0;
+    bool operator<(const FileNumber& o) const
+    {
+        return volume != o.volume ? volume < o.volume : high != o.high ? high < o.high : low < o.low;
+    }
+};
+
+// the files this program opened for writing (writtenFiles in file.h): their numbers, and for each name they were
+// opened by, the numbers of the files opened by it
+struct WrittenFiles
+{
+    std::mutex lock;
+    std::set<FileNumber> numbers;
+    std::map<std::wstring, std::set<FileNumber>> names;
+};
+
+bool sameNumber(const FileNumber& a, const FileNumber& b)
+{
+    return a.volume == b.volume && a.high == b.high && a.low == b.low;
+}
+
+// The volume of a handle is a local disk: its final path is no network path, the drive of the volume is a fixed or
+// removable one, and the volume is one the system's mount manager knows. A file system of a program (a drive of a
+// cloud or remote mount) can give itself the name NTFS; it is a network drive or has no such volume.
+bool onLocalDisk(const HANDLE h)
+{
+    wchar_t path[MAX_PATH * 4] = {};
+    const DWORD len = GetFinalPathNameByHandleW(h, path, MAX_PATH * 4, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (len == 0 || len >= MAX_PATH * 4 || wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0)
+        return false;
+    const wchar_t* plain = wcsncmp(path, L"\\\\?\\", 4) == 0 ? path + 4 : path;
+    wchar_t root[MAX_PATH * 4] = {};
+    if (!GetVolumePathNameW(plain, root, MAX_PATH * 4))
+        return false;
+    const UINT type = GetDriveTypeW(root);
+    if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE)
+        return false;
+    wchar_t volume[64] = {};
+    return GetVolumeNameForVolumeMountPointW(root, volume, 64) != 0;
+}
+
+// never destroyed: a file removed while the program ends (a temporary file of a static object) asks it too
+WrittenFiles& written()
+{
+    static auto* files = new WrittenFiles;
+    return *files;
+}
+
+// A local NTFS or ReFS volume keeps a file's number for the file's life (writtenFiles in file.h). A network share
+// answers with the file system of the server, so a file on a share is asked for first.
+bool numbersKept(const HANDLE h)
+{
+    FILE_REMOTE_PROTOCOL_INFO remote{};
+    if (GetFileInformationByHandleEx(h, FileRemoteProtocolInfo, &remote, sizeof(remote)) || !onLocalDisk(h))
+        return false;
+    wchar_t system[MAX_PATH + 1] = {};
+    if (!GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, nullptr, system, MAX_PATH + 1))
+        return false;
+    return wcscmp(system, L"NTFS") == 0 || wcscmp(system, L"ReFS") == 0;
+}
+
+// The 128-bit number where the system gives it (Windows 8 and later), else the 64-bit file index. A volume that gives
+// its files no numbers answers 0, or all bits set, for each: no number then.
+bool numberOf(const HANDLE h, FileNumber* number)
+{
+    if (!numbersKept(h))
+        return false;
+    constexpr uint64_t none = ~uint64_t{0};
+    FILE_ID_INFO id{};
+    if (GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof(id)))
+    {
+        uint64_t parts[2] = {};
+        memcpy(parts, id.FileId.Identifier, sizeof(parts));
+        if ((parts[0] == 0 && parts[1] == 0) || (parts[0] == none && parts[1] == none))
+            return false;
+        *number = {id.VolumeSerialNumber, parts[1], parts[0]};
+        return true;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info))
+        return false;
+    const uint64_t index = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    if (index == 0 || index == none)
+        return false;
+    *number = {info.dwVolumeSerialNumber, 0, index};
+    return true;
+}
+
+// The number of the file a name opens, asked without any right to read or write it: 1 asked, 0 the name opens nothing,
+// -1 it cannot be asked (another error, or a volume that does not keep numbers). An NTFS file number holds the count
+// of the uses of its record, so a number is practically not given again to a new file.
+int numberOfWide(const wchar_t* name, FileNumber* number)
+{
+    const HANDLE h = CreateFileW(name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    }
+    const bool known = numberOf(h, number);
+    CloseHandle(h);
+    return known ? 1 : -1;
+}
+
+int numberOfName(const std::string& name, FileNumber* number)
+{
+    return numberOfWide(toWide(windowsPath(name)).data(), number);
+}
+
+std::wstring writtenKey(const char* name)
+{
+    const auto given = toWide(windowsPath(name));
+    const DWORD len = GetFullPathNameW(given.data(), 0, nullptr, nullptr);
+    if (len == 0)
+        return given.data();
+    std::wstring full(len, L'\0');
+    const DWORD got = GetFullPathNameW(given.data(), len, full.data(), nullptr);
+    if (got == 0 || got >= len)
+        return given.data();
+    full.resize(got);
+    return full;
+}
+
+void noteWritten(const HANDLE h, const char* name, const unsigned int oflag)
+{
+    FileNumber number;
+    if (h == INVALID_HANDLE_VALUE || !(oflag & File::ofWrite) || !numberOf(h, &number))
+        return;
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    files.numbers.insert(number);
+    files.names[writtenKey(name)].insert(number);
+}
+}  // namespace
+
+int writtenFiles::madeHere(const std::string& name)
+{
+    FileNumber number;
+    if (numberOfName(name, &number) != 1)
+        return -1;
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    if (files.numbers.count(number))
+        return 1;
+    // another file only on the volume a file of this name was written on
+    const auto opened = files.names.find(writtenKey(name.c_str()));
+    if (opened == files.names.end())
+        return -1;
+    for (const FileNumber& n : opened->second)
+        if (n.volume == number.volume)
+            return 0;
+    return -1;
+}
+
+void writtenFiles::removed(const std::string& name, const bool gone)
+{
+    WrittenFiles& files = written();
+    const std::lock_guard<std::mutex> guard(files.lock);
+    const auto opened = files.names.find(writtenKey(name.c_str()));
+    if (opened == files.names.end())
+        return;
+    FileNumber now;
+    const int there = gone ? 0 : numberOfName(name, &now);
+    if (there < 0)
+        return;  // the removal failed and the name cannot be asked: the file may still be there, nothing goes
+    for (const FileNumber& n : opened->second)
+    {
+        if (there == 1 && sameNumber(n, now))
+            continue;            // the removal failed: the file is still this program's
+        bool elsewhere = false;  // the file is still there by another name it was written by (a link was removed)
+        for (const auto& [other, numbers] : files.names)
+            if (other != opened->first && numbers.count(n))
+                if (FileNumber o; const int found = numberOfWide(other.c_str(), &o))
+                    elsewhere = elsewhere || found < 0 || sameNumber(o, n);  // a name that cannot be asked keeps it
+        if (!elsewhere)
+            files.numbers.erase(n);
+    }
+}
+
 // FormatMessage is FormatMessageW in this build, so the text came back in UTF-16 and was read as 8-bit
-// characters: every message stopped after its first letter, and a write Windows refused said only "T"
-// (W1-6(d)). The text is asked for in UTF-16 on purpose now and turned into UTF-8, which is what tsMuxeR
+// characters: every message stopped after its first letter, and a write Windows refused said only "T".
+// The text is asked for in UTF-16 on purpose now and turned into UTF-8, which is what tsMuxeR
 // prints everywhere, and the error number goes with it. The buffer Windows allocates is given back.
-[[noreturn]] void throwFileError()
+// ** A FILE THAT CANNOT BE OPENED IS NAMED. ** On an open the message was the system's text alone ("The system
+// cannot find the file specified. (Windows error 2)"), without the file: a meta file or a folder that is not there
+// was not named. The open gives the name, and the message begins as on Linux: "Error opening file <name>: ".
+[[noreturn]] void throwFileError(const bool writing = false, const char* opening = nullptr)
 {
     const DWORD dw = GetLastError();
     LPWSTR msgBuf = nullptr;
@@ -38,6 +235,10 @@
         LocalFree(msgBuf);
     if (text.empty())
         text = "Windows could not complete a file operation.";
+    if (opening != nullptr)
+        text = std::string("Error opening file ") + opening + ": " + text;
+    if (writing)
+        throw FileWriteError(text + " (Windows error " + std::to_string(dw) + ")");
     throw std::runtime_error(text + " (Windows error " + std::to_string(dw) + ")");
 }
 
@@ -100,10 +301,11 @@ File::File(const char* fName, const unsigned int oflag,
                         systemDependentFlags, nullptr);
     if (m_impl == INVALID_HANDLE_VALUE)
     {
-        throwFileError();
+        throwFileError(false, fName);
     }
     else
     {
+        noteWritten(m_impl, fName, oflag);
         if (oflag & ofAppend)
         {
             long hiword = 0;
@@ -149,16 +351,19 @@ bool File::open(const char* fName, const unsigned int oflag, unsigned int system
             systemDependentFlags = FILE_FLAG_RANDOM_ACCESS;
     }
 
-    if ((oflag & ofOpenExisting) == 0)
-    {
+    // ** A FILE OPENED FOR READING MAKES NO FOLDER. ** The folders of a name were made for every open that was not
+    // asked for an existing file only, so a source, a meta file or a job list that is not there left an empty folder
+    // of its name behind, also on a listing or a report. The folders are made only for an open that may create the
+    // file: an open of an existing file cannot succeed in a folder that is not there.
+    if (dwCreationDisposition != OPEN_EXISTING)
         createDir(extractFileDir(fName), true);
-    }
     m_impl = CreateFile(toWide(windowsPath(fName)).data(), dwDesiredAccess, dwShareMode, nullptr, dwCreationDisposition,
                         systemDependentFlags, nullptr);
     if (m_impl == INVALID_HANDLE_VALUE)
     {
         return false;
     }
+    noteWritten(m_impl, fName, oflag);
     if (oflag & ofAppend)
     {
         long hiword = 0;
@@ -218,7 +423,7 @@ int File::write(const void* buffer, const uint32_t count)
     const BOOL res = WriteFile(m_impl, buffer, count, &bytesWritten, nullptr);
     if (!res)
     {
-        throwFileError();
+        throwFileError(true);
     }
     if (!res)
         return -1;

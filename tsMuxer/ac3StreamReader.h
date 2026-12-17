@@ -9,6 +9,7 @@
 #include "abstractDemuxer.h"
 #include "ac3Codec.h"
 #include "avPacket.h"
+#include "burstUnpacker.h"
 #include "simplePacketizerReader.h"
 
 class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
@@ -41,6 +42,8 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     uint8_t getChannels() override { return m_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
+    CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
+                               int containerStreamIndex) override;
     bool isPriorityData(AVPacket* packet) override;
     bool isIFrame(AVPacket* packet) override { return isPriorityData(packet); }
     bool isSecondary() override;
@@ -49,7 +52,9 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // Which it is, is known once the reader reads (probeTrueHD): decided there (takePendingJumps).
     void addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs, const int64_t gapNs) override
     {
-        m_pendingJumps.push_back({atByte, toNs, atNs, gapNs});
+        // the marks in a container's PCM that holds bursts are placed on the frames first (BurstUnpacker::holdJump)
+        if (!m_packed.holdJump(BurstUnpacker::sourceOf(m_containerType), {atByte, toNs, atNs, gapNs}))
+            m_pendingJumps.push_back({atByte, toNs, atNs, gapNs});
     }
     std::vector<std::array<int64_t, 4>> m_pendingJumps;
     void takePendingJumps()
@@ -65,47 +70,36 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
         m_pendingJumps.clear();
     }
 
-    // ** AC-3 INSIDE A WAV. ** A WAVE file can hold AC-3 or E-AC-3 in place of samples, in two forms. With frames as
-    // its data (format tag 0x2000, as an encoder or a capture card writes it) the frames are those of an .ac3 file,
-    // and the file is listed and muxed as the AC-3 it holds. Packed for a digital output (IEC 61937 bursts in 16-bit
-    // stereo samples, as made to be played over S/PDIF or HDMI) it was listed as LPCM and muxed as such, which plays
-    // as noise, and then refused with the reason. The frames are taken out of the bursts now (unpackBursts), in the
-    // listing and by the reader of a mux (setBuffer), and the track is the AC-3 or E-AC-3 the file holds.
-    enum class WavForm
-    {
-        none,
-        frames,  // AC-3 frames as the data of the file
-        bursts   // IEC 61937 bursts in the samples
-    };
-    // `data` is set to where the data of the file begins. `more`, when given, is set where the bytes are the start
-    // of a WAVE file and too few to tell: its data, or its first bursts, begin further on.
-    static WavForm wavForm(const uint8_t* buf, int len, int& data, bool* more = nullptr);
-    // The frames of the bursts in `in`, added to `out`. What stays in `in` is the start of a burst that goes on in the
-    // next block; with `last` nothing stays, and a burst the file ends inside gives the part of its frame that is
-    // there.
-    // `outside`, when given, is raised by the bytes that are neither a burst nor the zeros between bursts.
-    static void unpackBursts(std::vector<uint8_t>& in, std::vector<uint8_t>& out, bool last,
-                             int64_t* outside = nullptr);
+    // AC-3 or E-AC-3 packed for a digital output, in a WAV or in the PCM of a container, is taken out of its bursts
+    // (BurstUnpacker)
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     int64_t getProcessedSize() override;
+    // the first blocks of the track are kept back until its form is told: it has no frame to show yet
+    [[nodiscard]] bool awaitsForm() const { return m_packed.waits(); }
+    // no frame of such sound reaches from one file of a join into the next
+    void onJoinedFileStart() override
+    {
+        SimplePacketizerReader::onJoinedFileStart();
+        m_packed.fileStarts();
+    }
+    void addJoinStart(const int64_t atByte) override
+    {
+        SimplePacketizerReader::addJoinStart(atByte);
+        m_packed.joinStartsAt(BurstUnpacker::sourceOf(m_containerType), atByte);
+    }
 
    private:
-    enum class Bursts
-    {
-        unknown,
-        no,
-        yes
-    };
-    Bursts m_bursts = Bursts::unknown;
-    std::vector<uint8_t> m_burstPending;
-    std::vector<uint8_t> m_burstOut;
-    int64_t m_burstIn = 0;       // the bytes of the file read so far
-    int64_t m_burstPassed = 0;   // the bytes of frames handed on for them
-    int64_t m_burstOutside = 0;  // the bytes that were no burst and no filling, left out
+    BurstUnpacker m_packed{BurstUnpacker::Codec::ac3};
+    int m_readDepth = 0;  // readPacket inside readPacket: the base reader reads on through it
     // Find the lossless substream on THIS reader. Only runs for a track the discovery phase already
     // identified as TrueHD, and only once.
     void probeTrueHD();
-    void decodeLeadingFrames(uint8_t* frame);
+    bool decodeLeadingFrames(uint8_t* frame, uint8_t* end);
+    bool goodFrameInside(uint8_t* frame, uint8_t* end);
+    uint32_t wholePeriodRate(uint8_t* from, uint8_t* end);
+    bool m_leadingCut = false;  // decodeLeadingFrames: the data ended inside a frame behind a decoded one
+    // the probe's first bytes of the track (StreamDiscoveryData::ac3LeadBytes), until the reader starts reading
+    std::vector<uint8_t> m_probeLead;
     void findTrueHDMajorSync();
     bool m_needTrueHDProbe;
     bool m_eac3NoCoreReported = false;
@@ -114,6 +108,11 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // dependent frames after it belong to
     void stampDependentFrame(AVPacket& avPacket);
     int64_t m_lastIndependentPts = -1;
+    int64_t m_lastStampedPts = -1;   // the time of the frame stamped last
+    unsigned m_dependentsSince = 0;  // the dependent substreams (one bit each) since the last independent frame
+    int m_lastProgram = 0;           // the program (substream) of the last independent frame
+    int m_highestProgram = 0;        // the highest program seen in the stream
+    unsigned m_programsSince = 0;  // the further programs (one bit per substream) since the frame that began the period
 
    protected:
     int getHeaderLen() override { return AC3Codec::getHeaderLen(); }
@@ -165,6 +164,14 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // timed by clocks of their own (m_nextAc3Time, m_totalTHDSamples), not by the base class, and each takes each gap
     std::vector<std::pair<int64_t, int64_t>> m_coreGaps;
     std::vector<std::pair<int64_t, int64_t>> m_unitGaps;
+    // The overlap of the AC-3 core at the seamless joins of a playlist (coreOverlapped): the play item the core clock
+    // is in, where it ends on that clock, and the core time to leave out after the join; index -1 without a playlist
+    bool m_coreMplsStarted = false;
+    int m_coreMplsIndex = -1;
+    double m_coreLastMplsTime = 0.0;
+    double m_coreMplsOffset = 0.0;
+    bool m_coreJoinPending = false;  // the next core frame is the first after a seamless join
+    bool coreOverlapped();
 };
 
 #endif

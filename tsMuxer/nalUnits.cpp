@@ -1054,13 +1054,46 @@ std::string SPSUnit::getStreamDescr() const
             rez << "H.264/MVC+D Views: " << int32uToStr(num_views) << " ";
     }
 
+    // ** THE PROFILE BY ITS NUMBER. ** Every profile above Main was listed as "High", so a High 10, High 4:2:2 or
+    // High 4:4:4 stream, which a disc does not carry, read like one it does, and CAVLC 4:4:4 Intra (44) was listed as
+    // Baseline. Each profile now has its own name; a number not named here is listed as before.
     rez << "Profile: ";
-    if (profile_idc <= 66)
+    switch (profile_idc)
+    {
+    case 44:
+        rez << "CAVLC 4:4:4 Intra@";
+        break;
+    case 66:
         rez << "Baseline@";
-    else if (profile_idc <= 77)
+        break;
+    case 77:
         rez << "Main@";
-    else
+        break;
+    case 88:
+        rez << "Extended@";
+        break;
+    case 100:
         rez << "High@";
+        break;
+    case 110:
+        rez << "High 10@";
+        break;
+    case 118:
+        rez << "Multiview High@";
+        break;
+    case 122:
+        rez << "High 4:2:2@";
+        break;
+    case 128:
+        rez << "Stereo High@";
+        break;
+    case 244:
+        rez << "High 4:4:4 Predictive@";
+        break;
+    default:
+        rez << (profile_idc <= 66 ? "Baseline@" : profile_idc <= 77 ? "Main@" : "High@");
+        break;
+    }
     rez << level_idc / 10;
     rez << ".";
     rez << level_idc % 10 << "  ";

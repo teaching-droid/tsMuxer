@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <sstream>
@@ -324,6 +325,12 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     // which a transport stream gets from writeAdditionData, come in the packets
     if (auto* h264 = dynamic_cast<H264StreamReader*>(codecReader))
         h264->setAddDataInPackets(true);
+    if (auto* aac = dynamic_cast<AACStreamReader*>(codecReader))
+        aac->setMatroskaOut();
+    // a block of Matroska has a time of its own: a hole of the source's picture times is kept up to the bound it is
+    // looked for to (PictureHoles), not only to the 0.7 s a transport stream allows
+    if (auto* video = dynamic_cast<MPEGStreamReader*>(codecReader))
+        video->setHoleBound(INTERNAL_PTS_FREQ * 10);
 
     // The CodecID must describe what is IN the track, not what the meta line asked for. This used the
     // META's name, and a text subtitle is drawn into PGS pictures before it is written, so a track
@@ -2105,6 +2112,52 @@ bool MatroskaMuxer::couldFoldDualLayer() const
     return hevcVideoTracks >= 2;
 }
 
+// ** A LINK TO NOTHING STAYS. ** The check of the path in openDstFile opens the output, and where that made the file it
+// is removed again. An output named by a symbolic link to a file not there yet was made where the link points, and the
+// link was removed in its place: the link was lost and an empty file was left. The file goes now, and the link stays.
+static void removeProbeFile(const std::string& name)
+{
+    if (!dryRun::enabled())
+    {
+#ifdef _WIN32
+        const std::string native = windowsPath(name);
+#else
+        const std::string& native = name;
+#endif
+        const std::filesystem::path given(std::u8string(native.begin(), native.end()));
+        std::error_code ec;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(given, ec)) && !ec)
+        {
+            std::filesystem::path made = std::filesystem::canonical(given, ec);
+            // ** WHERE THE WHOLE PATH CANNOT BE WORKED OUT, THE LINK IS FOLLOWED BY THE NAME IT HOLDS. ** The file
+            // stayed then, as where a folder above the output may not be read. The system opened the file by the
+            // name the link holds, so that name is followed, through a link of a link too, and the file it ends at
+            // goes, where the system says that it is the file the link opens. The link stays, as before.
+            if (ec)
+            {
+                made = given;
+                for (int links = 0; links < 40; ++links)
+                {
+                    if (!std::filesystem::is_symlink(std::filesystem::symlink_status(made, ec)))
+                        break;
+                    const std::filesystem::path to = std::filesystem::read_symlink(made, ec);
+                    if (ec)
+                        return;
+                    made = to.is_absolute() ? to : made.parent_path() / to;
+                }
+                if (std::filesystem::is_symlink(std::filesystem::symlink_status(made, ec)) || ec)
+                    return;  // a ring of links, or nothing where the name ends: no link is removed
+                if (!std::filesystem::equivalent(given, made, ec) || ec)
+                    return;  // another file than the one the link opens
+            }
+            const bool gone = std::filesystem::remove(made, ec);
+            writtenFiles::removed(name, gone);  // the file of the link: its number may go to another file next
+            return;
+        }
+    }
+    deleteFile(name);
+}
+
 void MatroskaMuxer::openDstFile()
 {
     m_fileName = m_origFileName;
@@ -2161,7 +2214,7 @@ void MatroskaMuxer::openDstFile()
         THROW(ERR_CANT_CREATE_FILE, "Can't create output file " << m_fileName)
     m_file.close();
     if (!existedBeforeProbe)
-        deleteFile(m_fileName);
+        removeProbeFile(m_fileName);
 
     m_headerWritten = false;
 }

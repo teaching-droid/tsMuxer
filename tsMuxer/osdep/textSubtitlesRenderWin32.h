@@ -5,6 +5,7 @@
 
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../textSubtitlesRender.h"
@@ -40,6 +41,11 @@ class TextSubtitlesRenderWin32 final : public TextSubtitlesRender
     // when GDI+ has no family of that name
     std::map<std::string, std::vector<wchar_t>> m_families;
     const wchar_t* family();
+    // ** THE BAR ALONE IS MEASURED ONCE FOR A FONT, SIZE AND STYLE. ** getTextAdvance measures a text with a bar
+    // after it, and the bar alone. The bar alone was measured again each time: for every piece of a line that another
+    // follows, at every size a subtitle that does not fit is tried at. Its right edge depends on nothing but the
+    // font's name, size and style, so it is kept for each of these and read back.
+    std::map<std::tuple<std::string, int, int>, double> m_barEdges;
 #else
 #endif
 };

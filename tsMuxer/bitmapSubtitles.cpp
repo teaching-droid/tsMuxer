@@ -539,20 +539,59 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
             argb[i] = alpha[i] == 0 ? 0 : static_cast<uint32_t>(alpha[i] * 17) << 24 | m_palette[colour[i]];
         const auto toArgb = [this](const int c, const int a)
         { return a == 0 ? 0u : static_cast<uint32_t>(a * 17) << 24 | m_palette[c & 0x0F]; };
-        // the colours of a pixel at a column of a line of the screen: those of the part of a change that covers it
-        const auto pixelAt = [&](const int value, const int canvasY, const int canvasX)
+        // ** THE COLOUR CHANGES ARE LOOKED UP BY LINE AND COLUMN, NOT SEARCHED FOR EACH PIXEL. ** Each pixel went
+        // through every line range of the change and every part of it: a change of 64 KB has some 10,000 parts, and a
+        // picture of 720x576 cost 4 billion steps for one unit. The answer is the same as before: the first line range
+        // on the pixel's line that has a part at or left of its column, and of that range the last part, in the order
+        // given, at or left of it. Each range's parts are now sorted by column once, with the part each column takes;
+        // each line lists its ranges, with the leftmost column of each and of those before it; and each pixel takes
+        // two binary searches.
+        struct Sweep
         {
-            for (const ColconLines& lines : colcon)
-                if (canvasY >= lines.first && canvasY <= lines.last)
+            std::vector<int> columns;              // the parts' columns, sorted
+            std::vector<const ColconPart*> taken;  // the part a pixel at or right of that column takes
+        };
+        std::vector<Sweep> sweeps(colcon.size());
+        for (size_t r = 0; r < colcon.size(); ++r)
+        {
+            const std::vector<ColconPart>& parts = colcon[r].parts;
+            std::vector<size_t> order(parts.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(),
+                             [&](const size_t a, const size_t b) { return parts[a].column < parts[b].column; });
+            size_t last = 0;  // the latest part given of those at or left of the column
+            for (const size_t i : order)
+            {
+                last = (std::max)(last, i);
+                sweeps[r].columns.push_back(parts[i].column);
+                sweeps[r].taken.push_back(&parts[last]);
+            }
+        }
+        std::vector<size_t> lineRanges;  // the ranges on the line being drawn, in order
+        std::vector<int> leftmost;       // the leftmost first column of each and the ones before it
+        const auto prepareLine = [&](const int canvasY)
+        {
+            lineRanges.clear();
+            leftmost.clear();
+            for (size_t r = 0; r < colcon.size(); ++r)
+                if (canvasY >= colcon[r].first && canvasY <= colcon[r].last)
                 {
-                    const ColconPart* hit = nullptr;
-                    for (const ColconPart& part : lines.parts)
-                        if (part.column <= canvasX)
-                            hit = &part;
-                    if (hit)
-                        return toArgb(hit->colour[value], hit->alpha[value]);
+                    lineRanges.push_back(r);
+                    const int first = sweeps[r].columns.front();
+                    leftmost.push_back(leftmost.empty() ? first : (std::min)(leftmost.back(), first));
                 }
-            return argb[value];
+        };
+        // the colours of a pixel at a column of the line prepared: those of the part of a change that covers it
+        const auto pixelAt = [&](const int value, const int canvasX)
+        {
+            const auto range = std::partition_point(leftmost.begin(), leftmost.end(),
+                                                    [&](const int column) { return column > canvasX; });
+            if (range == leftmost.end())
+                return argb[value];
+            const Sweep& sweep = sweeps[lineRanges[static_cast<size_t>(range - leftmost.begin())]];
+            const auto at = std::upper_bound(sweep.columns.begin(), sweep.columns.end(), canvasX);
+            const ColconPart* hit = sweep.taken[static_cast<size_t>(at - sweep.columns.begin()) - 1];
+            return toArgb(hit->colour[value], hit->alpha[value]);
         };
         // The pixel data ends where the control sequences begin.
         NibbleReader field[2] = {NibbleReader(spu, fieldStart[0], firstSequence),
@@ -562,6 +601,8 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
         {
             NibbleReader& reader = field[y & 1];
             const int canvasY = y1 + y;
+            if (!colcon.empty() && canvasY < m_pgs.height())
+                prepareLine(canvasY);
             for (int x = 0; x < w && !reader.atEnd();)
             {
                 const int code = reader.code();
@@ -579,7 +620,7 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
                 else if (canvasY < m_pgs.height())
                     for (int i = 0; i < run; ++i)
                         if (x1 + x + i < m_pgs.width())
-                            if (const uint32_t pixel = pixelAt(code & 3, canvasY, x1 + x + i))
+                            if (const uint32_t pixel = pixelAt(code & 3, x1 + x + i))
                                 canvas[static_cast<size_t>(canvasY) * m_pgs.width() + x1 + x + i] = pixel;
                 x += run;
             }
@@ -635,6 +676,62 @@ uint32_t bgra(const double r, const double g, const double b, const double trans
         return 0;
     const auto c = [](const double v) { return static_cast<uint32_t>(lround(v * 255)); };
     return c(1.0 - transparency) << 24 | c(r) << 16 | c(g) << 8 | c(b);
+}
+
+// Whether DVB subtitle segments begin at p that fill their lengths and end where the next one or the end marker
+// begins, or with the data: the first three of them, as many as there are. The bytes it looks at are added to work.
+// Whether what a DVB subtitle segment holds fills its length: the lists of a page composition (2 bytes, then 6 for
+// each region), a region composition (10, then 6 for each object, 8 for one of characters) and a colour table (2, then
+// 4 for each entry, 6 for one in full range) end with it; an object of pixels has at most one byte of stuffing after
+// its two fields; the end of a display set holds nothing; a display definition holds at least its fields, as a later
+// form may add some. Other segments, and objects not of pixels (not drawn here), as they are.
+bool lengthFits(const int type, const uint8_t* s, const int len)
+{
+    int pos = 0;
+    switch (type)
+    {
+    case 0x10:
+        return len >= 2 && (len - 2) % 6 == 0;
+    case 0x11:
+        for (pos = 10; pos < len && len - pos >= 6;) pos += s[pos + 2] >> 6 == 1 || s[pos + 2] >> 6 == 2 ? 8 : 6;
+        return pos == len;
+    case 0x12:
+        for (pos = 2; pos < len && len - pos >= 2;) pos += s[pos + 1] & 1 ? 6 : 4;
+        return pos == len;
+    case 0x13:
+        if (len < 3)
+            return false;
+        if ((s[2] >> 2 & 3) != 0)
+            return true;
+        return len >= 7 && static_cast<unsigned>(len - 7 - AV_RB16(s + 3) - AV_RB16(s + 5)) <= 1;
+    case 0x14:
+        return len >= (len >= 1 && s[0] & 0x08 ? 13 : 5);
+    case 0x80:
+        return len == 0;
+    default:
+        return true;
+    }
+}
+
+bool segmentsFollow(const uint8_t* p, const uint8_t* end, size_t& work)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        if (end - p < 6 || p[0] != 0x0F)
+            return false;
+        const int len = AV_RB16(p + 4);
+        if (len > end - (p + 6))
+            return false;
+        work += 6 + static_cast<size_t>(len);  // what lengthFits may walk
+        if (!lengthFits(p[1], p + 6, len))
+            return false;
+        p += 6 + len;
+        if (p == end || *p == 0xFF)
+            return true;
+        if (*p != 0x0F)
+            return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -693,32 +790,83 @@ DvbSubDecoder::Clut& DvbSubDecoder::clut(const uint8_t id)
     return c;
 }
 
+// ** A DISPLAY SET DRAWS NO MORE THAN ALL REGIONS MAY HOLD. ** The limits on the regions, their objects and the page
+// bound each segment, but not a display set: one object segment of 64 KB read its whole data again at each of 65,536
+// places in 256 small regions, minutes for one segment even where no pixel was written, a region composition of 16
+// bytes filled its whole region again, and a transport stream puts no limit on the segments of one display set. The
+// drawing of a display set, every pixel a region allocates or fills, every bit of object data read at a place, every
+// pixel an object writes and every pixel copied onto the picture, is now held to 4096x4096 units together; the drawing
+// past that is left out, said once. The display sets of subtitles need less than a tenth of that.
+bool DvbSubDecoder::spend(const size_t units)
+{
+    if (units <= MAX_REGION_PIXELS - m_work)
+    {
+        m_work += units;
+        return true;
+    }
+    m_work = MAX_REGION_PIXELS;
+    if (!m_warnedWork)
+        LTRACE(LT_WARN, 2,
+               "Warning: a DVB subtitle display set needs more drawing than 4096x4096 pixels; the drawing past that "
+               "is left out.");
+    m_warnedWork = true;
+    return false;
+}
+
 void DvbSubDecoder::displayDefinition(const uint8_t* seg, const int len)
 {
     if (len < 5)
         return;
     const bool window = seg[0] >> 3 & 1;
-    const int width = AV_RB16(seg + 1) + 1;
-    const int height = AV_RB16(seg + 3) + 1;
+    int width = AV_RB16(seg + 1) + 1;
+    int height = AV_RB16(seg + 3) + 1;
+    int windowX = 0, windowY = 0;
+    if (window && len >= 13)
+    {
+        windowX = AV_RB16(seg + 5);
+        windowY = AV_RB16(seg + 9);
+        // ** A DISPLAY LARGER THAN 1920x1080 IS DRAWN IN ITS WINDOW. ** The display of a UHD service may be 3840x2160
+        // with the subtitles in a window of at most 1920x1080, and its regions are placed in that window. Such a
+        // display was left out, the subtitles were drawn at 720x576, where the regions near the foot of the window lay
+        // outside the picture, and nothing was shown. The window is now the picture they are drawn in.
+        const int windowWidth = AV_RB16(seg + 7) - windowX + 1;
+        const int windowHeight = AV_RB16(seg + 11) - windowY + 1;
+        if ((width > 1920 || height > 1080) && windowWidth > 0 && windowHeight > 0 && windowWidth <= 1920 &&
+            windowHeight <= 1080)
+        {
+            width = windowWidth;
+            height = windowHeight;
+            windowX = windowY = 0;
+        }
+    }
+    // A display larger than that without such a window was left out without a word, and the warning that the size
+    // changes said later that "the first size" was kept, which was the 720x576 of a stream without a display
+    // definition. Both now name the size the subtitles are drawn at.
+    if (width > 1920 || height > 1080)
+    {
+        if (!m_warnedLarge)
+            LTRACE(LT_WARN, 2,
+                   "Warning: a DVB subtitle display of " << width << "x" << height
+                                                         << " has no window of at most 1920x1080 to draw in; its "
+                                                            "subtitles are drawn at "
+                                                         << m_displayWidth << "x" << m_displayHeight << ".");
+        m_warnedLarge = true;
+        return;
+    }
     if (m_canvasSet && (width != m_displayWidth || height != m_displayHeight))
     {
         if (!m_warnedSize)
             LTRACE(LT_WARN, 2,
-                   "Warning: the DVB subtitle display size changes to " << width << "x" << height
-                                                                        << "; the first size is kept.");
+                   "Warning: the DVB subtitle display size changes to "
+                       << width << "x" << height << "; the size it began with, " << m_displayWidth << "x"
+                       << m_displayHeight << ", is kept.");
         m_warnedSize = true;
         return;
     }
-    if (width > 1920 || height > 1080)
-        return;
     m_displayWidth = width;
     m_displayHeight = height;
-    m_windowX = m_windowY = 0;
-    if (window && len >= 13)
-    {
-        m_windowX = AV_RB16(seg + 5);
-        m_windowY = AV_RB16(seg + 9);
-    }
+    m_windowX = windowX;
+    m_windowY = windowY;
 }
 
 void DvbSubDecoder::pageComposition(const uint8_t* seg, const int len)
@@ -733,7 +881,24 @@ void DvbSubDecoder::pageComposition(const uint8_t* seg, const int len)
         m_cluts.clear();
     }
     m_page.clear();
-    for (int p = 2; p + 6 <= len; p += 6) m_page.push_back({seg[p], AV_RB16(seg + p + 2), AV_RB16(seg + p + 4)});
+    // ** A REGION IS PLACED ON THE PAGE ONCE. ** A page names the regions it shows, each with its place, but a page
+    // composition of 64 KB could name one region 10,900 times, and the region was drawn on the canvas as often for
+    // every display set. A region named again on the same page is now left at its first place, said once.
+    bool placed[256] = {};
+    for (int p = 2; p + 6 <= len; p += 6)
+    {
+        if (placed[seg[p]])
+        {
+            if (!m_warnedPlaced)
+                LTRACE(LT_WARN, 2,
+                       "Warning: a DVB subtitle page places one region more than once; it is shown at its first "
+                       "place only.");
+            m_warnedPlaced = true;
+            continue;
+        }
+        placed[seg[p]] = true;
+        m_page.push_back({seg[p], AV_RB16(seg + p + 2), AV_RB16(seg + p + 4)});
+    }
 }
 
 void DvbSubDecoder::regionComposition(const uint8_t* seg, const int len)
@@ -751,24 +916,62 @@ void DvbSubDecoder::regionComposition(const uint8_t* seg, const int len)
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || depth == 0)
     {
         region.width = region.height = 0;
-        region.pixels.clear();
+        region.pixels = std::vector<uint8_t>();
         return;
     }
     if (width != region.width || height != region.height || depth != region.depth)
     {
+        // ** THE REGIONS TOGETHER HOLD NO MORE PIXELS THAN ONE REGION MAY. ** One region is limited to 4096x4096,
+        // but there are 256 region ids: 256 region compositions of 16 bytes each in one display set took 4.3 GB. All
+        // regions of an epoch together are now held to 4096x4096 pixels, eight times the largest display (1920x1080);
+        // a region past that is left out, said once. The memory a region gave up is given back, so that a region
+        // made small again does not keep it.
+        size_t others = 0;
+        for (const auto& [id, r] : m_regions)
+            if (&r != &region)
+                others += r.pixels.capacity();
+        if (others + static_cast<size_t>(width) * height > MAX_REGION_PIXELS)
+        {
+            if (!m_warnedRegions)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the DVB subtitle regions together have more than 4096x4096 pixels; a region past "
+                       "that is left out.");
+            m_warnedRegions = true;
+            region.width = region.height = 0;
+            region.pixels = std::vector<uint8_t>();
+            return;
+        }
+        if (!spend(static_cast<size_t>(width) * height))
+        {
+            region.width = region.height = 0;
+            region.pixels = std::vector<uint8_t>();
+            return;
+        }
         region.width = width;
         region.height = height;
         region.depth = depth;
-        region.pixels.assign(static_cast<size_t>(width) * height, fill ? background : 0);
+        region.pixels = std::vector<uint8_t>(static_cast<size_t>(width) * height, fill ? background : 0);
     }
-    else if (fill)
+    else if (fill && spend(region.pixels.size()))
         std::fill(region.pixels.begin(), region.pixels.end(), background);
     region.objects.clear();
+    // ** A REGION PLACES AT MOST 256 OBJECTS. ** A region composition of 64 KB could place 10,900 objects, and an
+    // object is drawn once for each place, in every region: one object filling a region of 4096x4096 was drawn 10,900
+    // times, 180 billion pixels for 130 KB. A region usually holds a line or two of text, an object each; the places
+    // after the 256th are now left out, said once.
     for (int p = 10; p + 6 <= len;)
     {
         const int type = seg[p + 2] >> 6;
         const int provider = seg[p + 2] >> 4 & 3;
-        if (type == 0 && provider == 0)  // a bitmap carried in the stream
+        if (type == 0 && provider == 0 && region.objects.size() >= MAX_REGION_OBJECTS)
+        {
+            if (!m_warnedObjects)
+                LTRACE(LT_WARN, 2,
+                       "Warning: a DVB subtitle region places more than " << MAX_REGION_OBJECTS
+                                                                          << " objects; the ones after are left out.");
+            m_warnedObjects = true;
+        }
+        else if (type == 0 && provider == 0)  // a bitmap carried in the stream
             region.objects.push_back(
                 {AV_RB16(seg + p), (seg[p + 2] & 0x0F) << 8 | seg[p + 3], (seg[p + 4] & 0x0F) << 8 | seg[p + 5]});
         p += type == 1 || type == 2 ? 8 : 6;
@@ -813,9 +1016,11 @@ void DvbSubDecoder::clutDefinition(const uint8_t* seg, const int len)
     }
 }
 
-// One field of an object, its pixel code strings, into the region from line y on, every second line.
-void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len, const int x0, int y,
-                              const bool nonModifying) const
+// One field of an object, its pixel code strings, into the region from line y on, every second line; with no region,
+// only read. Each line ended is added to lines: where in the data it ends, and its width. True where the field reads
+// whole: every code string ended by its end code and the data ended by the end of a line.
+bool DvbSubDecoder::drawField(Region* region, const uint8_t* data, const int len, const int x0, int y,
+                              const bool nonModifying, std::vector<std::pair<int, int>>* lines)
 {
     uint8_t map2to4[4] = {0x0, 0x7, 0x8, 0xF};
     uint8_t map2to8[4] = {0x00, 0x77, 0x88, 0xFF};
@@ -826,15 +1031,20 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
     // clause 9 to fewer.
     const auto put = [&](const int run, const int code, const int codeBits)
     {
+        if (!region)
+        {
+            x += run;
+            return;
+        }
         int entry = code;
-        if (region.depth == 2)
+        if (region->depth == 2)
         {
             if (codeBits == 4)
                 entry = (code >> 3) << 1 | ((code & 7) != 0);
             else if (codeBits == 8)
                 entry = (code >> 7) << 1 | ((code & 0x70) != 0);
         }
-        else if (region.depth == 4)
+        else if (region->depth == 4)
         {
             if (codeBits == 2)
                 entry = map2to4[code];
@@ -845,18 +1055,27 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
             entry = map2to8[code];
         else if (codeBits == 4)
             entry = map4to8[code];
-        if (!(nonModifying && entry == 1) && y >= 0 && y < region.height)
-            for (int i = (std::max)(0, -x); i < run && x + i < region.width; ++i)
-                region.pixels[static_cast<size_t>(y) * region.width + x + i] = static_cast<uint8_t>(entry);
+        if (!(nonModifying && entry == 1) && y >= 0 && y < region->height)
+        {
+            const int from = (std::max)(0, -x);
+            const int to = (std::min)(run, region->width - x);
+            if (from < to && spend(static_cast<size_t>(to - from)))
+                for (int i = from; i < to; ++i)
+                    region->pixels[static_cast<size_t>(y) * region->width + x + i] = static_cast<uint8_t>(entry);
+        }
         x += run;
     };
     int pos = 0;
+    bool whole = true;    // every code string so far ended by its end code
+    bool atLine = false;  // the data read so far ends with the end of a line
     while (pos < len)
     {
         const int type = data[pos++];
+        atLine = false;
         if (type == 0x10 || type == 0x11 || type == 0x12)
         {
             FieldBits b(data, len, pos);
+            bool ended = false;
             if (type == 0x10)
             {
                 while (!b.atEnd())
@@ -874,7 +1093,10 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
                     {
                         const int s = b.bits(2);
                         if (s == 0)
+                        {
+                            ended = true;
                             break;
+                        }
                         if (s == 1)
                             put(2, 0, 2);
                         else
@@ -895,7 +1117,10 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
                     {
                         const int n = b.bits(3);
                         if (n == 0)
+                        {
+                            ended = true;
                             break;
+                        }
                         put(n + 2, 0, 4);
                     }
                     else if (!b.bits(1))
@@ -926,7 +1151,10 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
                     {
                         const int n = b.bits(7);
                         if (n == 0)
+                        {
+                            ended = true;
                             break;
+                        }
                         put(n, 0, 8);
                     }
                     else
@@ -937,6 +1165,7 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
                 }
             }
             pos = b.bytePos();
+            whole = whole && ended;
         }
         else if (type == 0x20 && pos + 2 <= len)
         {
@@ -955,15 +1184,22 @@ void DvbSubDecoder::drawField(Region& region, const uint8_t* data, const int len
         }
         else if (type == 0xF0)  // the end of a line
         {
+            if (lines)
+                lines->emplace_back(pos, x - x0);
+            atLine = true;
             x = x0;
             y += 2;
         }
         else
+        {
+            whole = false;
             break;  // unknown, or cut short
+        }
     }
+    return whole && atLine && pos == len;
 }
 
-void DvbSubDecoder::objectData(const uint8_t* seg, const int len)
+void DvbSubDecoder::objectData(const uint8_t* seg, const int len, const int cut, const int shift)
 {
     if (len < 3)
         return;
@@ -982,6 +1218,11 @@ void DvbSubDecoder::objectData(const uint8_t* seg, const int len)
     }
     if (len < 7)
         return;
+    if (cut >= 7)
+    {
+        lostObjectData(seg, len, cut, shift);
+        return;
+    }
     const int topLength = AV_RB16(seg + 3);
     const int bottomLength = AV_RB16(seg + 5);
     if (7 + topLength + bottomLength > len)
@@ -995,12 +1236,106 @@ void DvbSubDecoder::objectData(const uint8_t* seg, const int len)
     // A bottom field without data of its own repeats the top field.
     const uint8_t* bottom = bottomLength ? top + topLength : top;
     const int bottomLen = bottomLength ? bottomLength : topLength;
+    size_t places = 0;
+    for (const auto& [regionId, region] : m_regions) places += region.objects.size();
+    if (!spend(places))
+        return;
     for (auto& [regionId, region] : m_regions)
         for (const RegionObject& object : region.objects)
             if (object.id == id && !region.pixels.empty())
             {
-                drawField(region, top, topLength, object.x, object.y, nonModifying);
-                drawField(region, bottom, bottomLen, object.x, object.y + 1, nonModifying);
+                // each place reads all of the object's data again, whether it writes a pixel or not
+                if (!spend(8 * (static_cast<size_t>(topLength) + bottomLen)))
+                    return;
+                drawField(&region, top, topLength, object.x, object.y, nonModifying);
+                drawField(&region, bottom, bottomLen, object.x, object.y + 1, nonModifying);
+            }
+}
+
+// ** AN OBJECT THAT LOST DATA SHOWS THE LINES THAT CAME WHOLE. ** An object whose data lost bytes on the way was drawn
+// as it came: after the loss the lines of the top field were read from the bytes that followed, text from further down
+// or runs of colour, and the bottom field from a place shifted by what was lost, mostly wrong; the region kept it for
+// the display sets after. With the place of the loss known, the object now keeps the lines of each field that came
+// whole before it, the other field where it came whole (all of the top field for a loss in the bottom field; for a
+// loss inside the top field, the bottom field at its place less the bytes lost, where it reads whole), and fills the
+// lines still missing from the line next to each in the other field. cut: where in the segment the bytes are missing;
+// shift: how many, where the next segment shows it, else -1.
+void DvbSubDecoder::lostObjectData(const uint8_t* seg, const int len, const int cut, const int shift)
+{
+    const uint16_t id = AV_RB16(seg);
+    const bool nonModifying = seg[2] >> 1 & 1;
+    const int topLength = AV_RB16(seg + 3);
+    const int bottomLength = AV_RB16(seg + 5);
+    const uint8_t* top = seg + 7;
+    using Lines = std::vector<std::pair<int, int>>;  // where each whole line ends in its field, and its width
+    Lines topLines, bottomLines;
+    const uint8_t* bottom = nullptr;
+    int topUse = 0, bottomUse = 0;
+    bool fillTop = false;  // the top lines still missing come from the bottom field, else the other way round
+    if (cut >= 7 + topLength && bottomLength)
+    {
+        // in the bottom field: all of the top field, and the bottom lines before the loss
+        drawField(nullptr, top, topLength, 0, 0, nonModifying, &topLines);
+        topUse = topLength;
+        bottom = top + topLength;
+        drawField(nullptr, bottom, (std::min)((std::min)(cut, len), 7 + topLength + bottomLength) - 7 - topLength, 0, 0,
+                  nonModifying, &bottomLines);
+        bottomUse = bottomLines.empty() ? 0 : bottomLines.back().first;
+    }
+    else
+    {
+        // in the top field: its lines before the loss, and the bottom field where it came whole after it
+        drawField(nullptr, top, (std::min)((std::min)(cut, len), 7 + topLength) - 7, 0, 0, nonModifying, &topLines);
+        topUse = topLines.empty() ? 0 : topLines.back().first;
+        if (!bottomLength)
+        {
+            bottom = top;  // a bottom field without data of its own repeats the top field, as far as it came
+            bottomUse = topUse;
+            bottomLines = topLines;
+        }
+        else if (shift > 0 && cut + shift <= 7 + topLength && 7 + topLength - shift + bottomLength <= len &&
+                 drawField(nullptr, top + topLength - shift, bottomLength, 0, 0, nonModifying, &bottomLines))
+        {
+            bottom = top + topLength - shift;
+            bottomUse = bottomLength;
+            fillTop = true;
+        }
+        else
+            bottomLines.clear();
+    }
+    if (!m_warnedLost)
+        LTRACE(LT_WARN, 2,
+               "Warning: a DVB subtitle object lost data on the way; the lines of it that came whole are shown.");
+    m_warnedLost = true;
+    size_t places = 0;
+    for (const auto& [regionId, region] : m_regions) places += region.objects.size();
+    if (!spend(places))
+        return;
+    for (auto& [regionId, region] : m_regions)
+        for (const RegionObject& object : region.objects)
+            if (object.id == id && !region.pixels.empty())
+            {
+                if (!spend(8 * (static_cast<size_t>(topUse) + bottomUse)))
+                    return;
+                drawField(&region, top, topUse, object.x, object.y, nonModifying);
+                if (bottom)
+                    drawField(&region, bottom, bottomUse, object.x, object.y + 1, nonModifying);
+                // a missing line of one field as the line next to it of the other
+                const Lines& from = fillTop ? bottomLines : topLines;
+                const size_t first = fillTop ? topLines.size() : bottomLines.size();
+                for (size_t i = first; i < from.size(); ++i)
+                {
+                    const int src = object.y + 2 * static_cast<int>(i) + (fillTop ? 1 : 0);
+                    const int dst = fillTop ? src - 1 : src + 1;
+                    const int x0 = (std::max)(0, object.x);
+                    const int x1 = (std::min)(region.width, object.x + from[i].second);
+                    if (src < 0 || dst < 0 || src >= region.height || dst >= region.height || x0 >= x1 ||
+                        !spend(static_cast<size_t>(x1 - x0)))
+                        continue;
+                    memcpy(region.pixels.data() + static_cast<size_t>(dst) * region.width + x0,
+                           region.pixels.data() + static_cast<size_t>(src) * region.width + x0,
+                           static_cast<size_t>(x1 - x0));
+                }
             }
 }
 
@@ -1017,6 +1352,10 @@ void DvbSubDecoder::render()
         if (found == m_regions.end() || found->second.pixels.empty())
             continue;
         const Region& region = found->second;
+        const int top = m_windowY + placed.y;
+        const int rows = (std::min)(region.height, canvasHeight - top) - (std::max)(0, -top);
+        if (rows > 0 && !spend(static_cast<size_t>(rows) * region.width))
+            break;
         const Clut& c = clut(region.clutId);
         const uint32_t* table = region.depth == 2 ? c.entries2 : region.depth == 4 ? c.entries4 : c.entries8;
         for (int y = 0; y < region.height; ++y)
@@ -1041,48 +1380,146 @@ void DvbSubDecoder::decode(const uint8_t* data, const int size, const int64_t pt
     const uint8_t* p = data;
     const uint8_t* end = data + size;
     // The PES framing, the data identifier and the stream id, where a writer left them in.
-    if (size >= 3 && p[0] == 0x20 && p[1] == 0x00 && p[2] == 0x0F)
+    if (size >= 2 && p[0] == 0x20 && p[1] == 0x00 && (size == 2 || p[2] == 0x0F || p[2] == 0xFF))
         p += 2;
     bool page = false;
+    m_work = 0;
+    size_t work = 0;  // what the segments looked at ahead and the searches for the next segment cost
+    const size_t workBudget = 8 * static_cast<size_t>(size) + 65536;
+    const uint8_t* noneFrom = end;  // a search for the next segment from here on finds none
+    const auto cutShort = [this]
+    {
+        if (!m_warnedDamage)
+            LTRACE(LT_WARN, 2, "Warning: a damaged DVB subtitle display set was cut short.");
+        m_warnedDamage = true;
+    };
     while (end - p >= 6 && p[0] == 0x0F)
     {
         const int type = p[1];
         const int pageId = AV_RB16(p + 2);
         const int len = AV_RB16(p + 4);
         const uint8_t* seg = p + 6;
-        if (len > end - seg)
+        // ** A SEGMENT ENDS WHERE THE NEXT ONE BEGINS. ** The segments of a display set follow one another by their
+        // lengths, each followed by the sync byte of the next or by the end marker of the data. After a segment that
+        // lost bytes, or whose length was damaged, the reader stood in the middle of the next ones: the rest of the
+        // display set was read as something else or left out without a word, and as the regions keep what is drawn
+        // into them, more than a second of subtitles came out wrong. A segment is now taken as damaged where what it
+        // holds does not fill its length, or where its length ends on a byte that begins no segment: a byte 0x0F of
+        // the data there begins the next segment only with a known type and the page being read, or with segments
+        // after it that end right, as a real segment keeps its type and page even where its own length is damaged.
+        // Reading then goes on at the next segment that ends right, with the two after it, said once. The damaged
+        // segment holds what lies up to there where that fills it; else it is taken as before where it lies in the
+        // data and fills its own length, or where no next segment is found, and is left out otherwise.
+        const auto ofThisPage = [&](const uint8_t* q)
         {
-            if (!m_warnedDamage)
-                LTRACE(LT_WARN, 2, "Warning: a damaged DVB subtitle display set was cut short.");
-            m_warnedDamage = true;
-            break;
+            if (end - q < 6 || q[0] != 0x0F || !((q[1] >= 0x10 && q[1] <= 0x16) || q[1] == 0x80))
+                return false;
+            const int at = AV_RB16(q + 2);
+            return m_compositionPage < 0 || at == m_compositionPage || at == m_ancillaryPage;
+        };
+        // ** THE LOOKING AHEAD IS HELD TO A FEW TIMES THE DATA. ** In data made of nothing but damaged lengths, the
+        // search for the next segment went over the rest of the data again for each damaged segment, and each place
+        // that looked like a segment had its whole list walked: one display set of 64 KB took over a minute. A search
+        // that found nothing is not made again from a later byte, which would find nothing either, and the bytes
+        // looked at ahead in one display set are held to eight times its data; past that, segments are read as before.
+        const bool careful = work <= workBudget;
+        const auto resume = [&]() -> const uint8_t*
+        {
+            const uint8_t* next = p + 1;
+            if (next >= noneFrom)
+                return nullptr;
+            while (end - next >= 6 && work <= workBudget && !(ofThisPage(next) && segmentsFollow(next, end, work)))
+                ++next;
+            if (end - next < 6 || work > workBudget)
+            {
+                noneFrom = p + 1;
+                return nullptr;
+            }
+            if (!m_warnedSegment)
+                LTRACE(LT_WARN, 2,
+                       "Warning: the length of a DVB subtitle segment is damaged; reading goes on at the next "
+                       "segment.");
+            m_warnedSegment = true;
+            return next;
+        };
+        const bool inData = len <= end - seg;
+        if (careful && inData)
+            work += len;
+        const bool fits = inData && (!careful || lengthFits(type, seg, len));
+        const uint8_t* after = inData ? seg + len : end;
+        const bool endsRight =
+            inData && (after == end || *after == 0xFF ||
+                       (*after == 0x0F && (!careful || ofThisPage(after) || segmentsFollow(after, end, work))));
+        int taken = len;
+        const uint8_t* next = nullptr;
+        bool stop = false;
+        if (!fits || !endsRight)
+        {
+            next = careful ? resume() : nullptr;
+            if (next && next >= seg && lengthFits(type, seg, static_cast<int>(next - seg)))
+                taken = static_cast<int>(next - seg);
+            else if (!inData || (next && !fits))
+                taken = -1;
+            stop = !next && !inData;
         }
-        if (m_compositionPage < 0 || pageId == m_compositionPage || pageId == m_ancillaryPage)
+        // an object segment that lost bytes on the way (setLosses): the bytes of it that came, up to the next segment.
+        // Not where its header lost bytes (it is taken as before); how many were lost only where they were lost at one
+        // place of it.
+        int cut = -1, shift = -1;
+        if (type == 0x13 && !m_losses.empty())
+        {
+            const int at = static_cast<int>(seg - data);
+            const int present = static_cast<int>((next ? next : inData ? seg + len : end) - data);
+            std::vector<int> places;  // packets lost one after the other leave one place
+            for (const int lost : m_losses)
+                if (lost >= at - 6 && (lost < present || (lost == present && !next && present == size)))
+                    places.push_back(lost);
+            std::sort(places.begin(), places.end());
+            places.erase(std::unique(places.begin(), places.end()), places.end());
+            if (!places.empty() && places.front() >= at + 7)
+            {
+                cut = places.front() - at;
+                taken = present - at;
+                if (places.size() == 1 && next && next - data < at + len)
+                    shift = at + len - static_cast<int>(next - data);
+            }
+        }
+        if (taken >= 0 && (m_compositionPage < 0 || pageId == m_compositionPage || pageId == m_ancillaryPage))
         {
             switch (type)
             {
             case 0x14:
-                displayDefinition(seg, len);
+                displayDefinition(seg, taken);
                 break;
             case 0x10:
-                pageComposition(seg, len);
+                pageComposition(seg, taken);
                 page = true;
                 break;
             case 0x11:
-                regionComposition(seg, len);
+                regionComposition(seg, taken);
                 break;
             case 0x12:
-                clutDefinition(seg, len);
+                clutDefinition(seg, taken);
                 break;
             case 0x13:
-                objectData(seg, len);
+                objectData(seg, taken, cut, shift);
                 break;
             default:  // the end of the display set, and what this reader does not use
                 break;
             }
         }
-        p = seg + len;
+        if (stop)
+        {
+            cutShort();
+            break;
+        }
+        p = next ? next : seg + len;
     }
+    m_losses.clear();
+    // the segments end at the end marker or at the end of the data; bytes that are neither are what is left of a
+    // damaged display set
+    if (p < end && *p != 0xFF)
+        cutShort();
     if (!m_canvasSet)
     {
         // Without a display definition, 720x576 (EN 300 743, 7.2.1). Without a video track in the file, 29.97 for

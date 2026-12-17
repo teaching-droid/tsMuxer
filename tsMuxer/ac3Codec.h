@@ -57,8 +57,11 @@ class AC3Codec
         m_periodRateSum = 0;
         m_periodRate = 0;
         m_nextFrameIsExt = false;
+        m_noExtBehind = false;
         m_bit_rate = 0;
         m_channels = 0;
+        m_layoutFromFrame = false;
+        m_layoutStandIn = false;
         m_lfeon = 0;
         m_extChannelsExists = false;
         m_bsid = m_bsidBase = 0;
@@ -73,8 +76,9 @@ class AC3Codec
         m_mixinfoexists = false;
         m_isAtmos = false;
         m_jocObjects = 0;
+        m_jocSubstream = 0;
         m_atmosHits = 0;
-        m_atmosFramesProbed = 0;
+        m_atmosProbed = false;
     }
 
     virtual ~AC3Codec() = default;
@@ -132,6 +136,8 @@ class AC3Codec
     int m_sample_rate;
     int m_bit_rate;
     uint8_t m_channels;
+    bool m_layoutFromFrame;  // acmod, lfeon, bsmod, fscod and dsurmod were read from a core or independent substream 0
+    bool m_layoutStandIn;    // they were read from a frame of any kind (of another kind: until such a frame comes)
     int m_frame_size;
     bool m_mixinfoexists;
     bool m_isAtmos;
@@ -144,11 +150,23 @@ class AC3Codec
     // fields, so a single frame landing on the pattern by accident used to latch the flag on for
     // the whole track and it was never cleared. Agreement across frames is demanded instead, on
     // the same object count, which is the discipline the DTS:X badge already uses.
-    uint8_t m_jocObjects;     // complexity_index_type_a, the number of objects
-    int m_atmosHits;          // frames agreeing on it
-    int m_atmosFramesProbed;  // frames looked at, so the probe can stop
+    // The frames that agree are those of one substream, and a frame of it without the marker
+    // clears the count: the first frame is decoded twice by the detection, which made two
+    // "agreeing" frames out of one. The probe ends when one substream has given ATMOS_PROBE_FRAMES
+    // frames, so it sees about as many periods of the stream however many substreams it has.
+    uint8_t m_jocObjects;    // complexity_index_type_a, the number of objects
+    uint8_t m_jocSubstream;  // strmtyp << 3 | substreamid of the frames that carry it
+    int m_atmosHits;         // frames agreeing on it, one after another
+    bool m_atmosProbed;      // the probe has ended: what it found stays
     static constexpr int ATMOS_MIN_HITS = 2;
-    static constexpr int ATMOS_PROBE_FRAMES = 10;  // checkStream decodes this many before asking
+    static constexpr int ATMOS_PROBE_FRAMES = 10;
+    static constexpr int ATMOS_AC3_KEY = 3 << 3;  // the AC-3 frames, counted apart from the E-AC-3 substreams
+    uint8_t m_atmosFramesSeen[ATMOS_AC3_KEY + 1]{};  // frames looked at, by substream
+    // The Atmos marker of the frames in [frame, end), each read once and in order, by a codec of its own. True when the
+    // data held the whole probe: m_isAtmos and m_jocObjects are then set from it. Otherwise nothing is changed.
+    bool atmosAhead(const uint8_t* frame, const uint8_t* end);
+    // Counts a frame of the substream key for the probe; false once the probe has ended
+    bool countAtmosFrame(int key);
 
     MLPCodec mlp;
 
@@ -168,7 +186,8 @@ class AC3Codec
             m_periodRate = m_periodRateSum;
         m_periodRateSum = 0;
     }
-    bool m_nextFrameIsExt;  // the frame after this AC-3 one is E-AC-3, so this one adds no time
+    bool m_nextFrameIsExt;  // the frame after this AC-3 one is E-AC-3 of its own (extendsCore): it adds no time
+    bool m_noExtBehind;     // no E-AC-3 frame of its own follows this AC-3 one: no core, it adds its time
     bool m_extChannelsExists;
     bool m_timecodeBlockSaid = false;
 
@@ -196,6 +215,10 @@ class AC3Codec
     int keepDamagedFrame(const uint8_t* buf, const uint8_t* end);
     bool m_keepDamaged = false;  // set by AC3StreamReader
     bool m_dataEnds = false;     // set by AC3StreamReader::flushPacket: nothing comes behind the data
+    // Set by AC3StreamReader for frames taken out of bursts (BurstUnpacker): such a frame ends where its burst says,
+    // and it is kept when its length is there, without the look at the frame behind it. That frame comes only with
+    // the samples behind it, in front of a pause of the source a pause later.
+    bool m_lengthGiven = false;
     static uint32_t headerKey(const uint8_t* buf);
     std::vector<uint32_t> m_goodHeaders;  // headerKey of the frames that passed, at most MAX_GOOD_HEADERS
     static constexpr size_t MAX_GOOD_HEADERS = 8;

@@ -77,6 +77,65 @@ extern "C"
 #include "zlib.h"
 }
 
+// ** A NAME THAT IS NOT UTF-8 IS A NAME TOO. ** On Windows the path of a name was made from its bytes as UTF-8, which
+// ends with an exception for bytes that are none: a meta file saved in the code page of the system (as older versions
+// of the window wrote it), with a letter outside ASCII in the name of a source. The mux ended there with the bare line
+// "No mapping for the Unicode character exists in the target multi-byte code page." and exit 2, though the file opens
+// by that name (File::open takes such a name by the code page, toWide). The path is made as a file is opened: from
+// UTF-8, and from the code page of the system for a name that is not UTF-8; a UTF-8 name gives the path it gave. The
+// other way a path is turned into text as the names of files are (toUtf8), which cannot end with an exception either.
+static std::filesystem::path pathOfName(const std::string& name)
+{
+#ifdef _WIN32
+    return {toWide(name).data()};
+#else
+    return {std::u8string(name.begin(), name.end())};
+#endif
+}
+
+static std::string textOfPath(const std::filesystem::path& path, const bool generic = false)
+{
+#ifdef _WIN32
+    return toUtf8(generic ? path.generic_wstring().c_str() : path.c_str());
+#else
+    const std::u8string u = generic ? path.generic_u8string() : path.u8string();
+    return {u.begin(), u.end()};
+#endif
+}
+
+#ifdef _WIN32
+// ** A LINE IS READ IN THE CODE PAGE FIELD BY FIELD. ** A meta line was read in the code page of the system as a whole
+// where any of it was not UTF-8, so a line with a UTF-8 name and a code-page letter in another field (a track-name=
+// written by another tool) garbled the name: "Can't open file". Each field (between commas or the + of a join outside
+// quotes) and each quoted name is read on its own: in UTF-8 where it is UTF-8, else in the code page; ASCII stays.
+static std::string utf8OfMetaLine(const std::string& line)
+{
+    std::string out;
+    size_t from = 0;
+    bool quoted = false;
+    const auto piece = [&](const size_t to)
+    {
+        const std::string part = line.substr(from, to - from);
+        const bool ascii = std::all_of(part.begin(), part.end(), [](const char c) { return (c & 0x80) == 0; });
+        out += ascii ? part : toUtf8(toWide(part).data());
+    };
+    for (size_t i = 0; i < line.size(); ++i)
+    {
+        const char c = line[i];
+        if (c == '"' || (!quoted && (c == ',' || c == '+')))
+        {
+            piece(i);
+            out += c;
+            from = i + 1;
+            if (c == '"')
+                quoted = !quoted;
+        }
+    }
+    piece(line.size());
+    return out;
+}
+#endif
+
 // The names and the byte layout are fixed by the muxer that writes them, and stated in the
 // manifest that travels beside them.
 static const char DV_RPU_ATTACHMENT[] = "dv-original-rpu.bin";
@@ -170,7 +229,10 @@ static bool tsHevcStartsAtRandomAccess(const BufferedReaderManager& readManager,
     DemuxedData demuxedData;
     const PIDSet video{pid};
     int64_t discardedSize = 0;
-    for (int block = 0; block < 16; block++)
+    // as far as the listing reads at first (DetectStreamReader), so that the two take the same rule; a track that
+    // begins later, which the listing reads on for (readLateTracks), is not looked at here
+    const int64_t blocks = DETECT_STREAM_BUFFER_SIZE / probe.getFileBlockSize();
+    for (int64_t block = 0; block < blocks; block++)
     {
         const bool eof = probe.simpleDemuxBlock(demuxedData, video, discardedSize) == BufferedReader::DATA_EOF;
         if (const int randomAccess = hevcStartsAtRandomAccess(demuxedData[pid]); randomAccess >= 0)
@@ -202,7 +264,8 @@ static bool tsHevcStartsAtRandomAccess(const BufferedReaderManager& readManager,
 static constexpr int64_t TS_NO_VIDEO_LIMIT = 64LL * 1024 * 1024;
 // how far the listing reads at most for a track that starts late: its 64 MB, and 1 GB more (readLateTracks)
 static constexpr int64_t TS_LATE_LIMIT = TS_NO_VIDEO_LIMIT + 1024LL * 1024 * 1024;
-static bool noVideoTrackStart(TSDemuxer& probe, const int pid, int64_t read, bool eof, int64_t& ticks)
+static bool noVideoTrackStart(TSDemuxer& probe, const int pid, int64_t read, bool eof, int64_t& ticks,
+                              bool* seen = nullptr)
 {
     static constexpr int64_t LATE_LIMIT = TS_LATE_LIMIT;
     DemuxedData demuxedData;
@@ -217,20 +280,45 @@ static bool noVideoTrackStart(TSDemuxer& probe, const int pid, int64_t read, boo
     bool farOff = false;
     if (!probe.getTrackStartInFile(pid, ticks, &farOff))
         return false;
+    if (seen)
+        *seen = true;  // its start is there, also where it is not taken
     if (farOff)
     {
+        // in a multiplex: a program whose video carries nothing (scrambled, a placeholder), beside one with pictures
+        const char* where = probe.videoPesRead() > 0 ? "program whose video is not read" : "file without video";
         LTRACE(LT_WARN, 2,
                "Warning: track " << pid
                                  << " starts more than 10 s before the sound of its program, or an hour or more after "
-                                    "it, in a file without video. Its start is not moved; give timeshift= on its line "
-                                    "to place it.");
+                                    "it, in a "
+                                 << where << ". Its start is not moved; give timeshift= on its line to place it.");
         return false;
     }
     return true;
 }
 
+// The first file of a join at or after index from that is not an empty file, which the reader steps over (the last one
+// where all are empty), for what is read of a track before the mux (tsTrackStart, the ARIB captions, the TextST style)
+static size_t joinFileWithData(const std::vector<std::string>& fileList, const size_t from = 0)
+{
+    size_t i = from;
+    while (i + 1 < fileList.size() && TSDemuxer::isEmptyJoinFile(unquoteStr(trimStr(fileList[i])))) ++i;
+    return i;
+}
+
+// The file a track of a join is probed in before the mux: the first one with data. An empty first file had the ARIB
+// captions of the join refused as "holds no ARIB captions" (a TextST track of a join is refused before its probe). A
+// pipe or a device that a later name is would be read by the probe and lose its data to the mux: the first name then,
+// as before.
+static std::string probedJoinFile(const std::vector<std::string>& fileList)
+{
+    const size_t at = joinFileWithData(fileList);
+    const std::string name = unquoteStr(trimStr(fileList[at]));
+    return at > 0 && TSDemuxer::isStreamFile(name) ? unquoteStr(trimStr(fileList[0])) : name;
+}
+
 static int64_t tsTrackStart(const BufferedReaderManager& readManager, const std::string& fileName, const int pid,
-                            bool* known = nullptr, bool* noVideo = nullptr)
+                            bool* known = nullptr, bool* noVideo = nullptr, bool* programOnly = nullptr,
+                            bool* ofItsProgram = nullptr, bool* ofItsSound = nullptr, bool* holdsTrack = nullptr)
 {
     if (known)
         *known = false;
@@ -242,6 +330,8 @@ static int64_t tsTrackStart(const BufferedReaderManager& readManager, const std:
     probe.openFile(fileName);
     std::map<int32_t, TrackInfo> tracks;
     probe.getTrackList(tracks);
+    if (holdsTrack)  // the track, or a video it would be measured against
+        *holdsTrack = tracks.find(pid) != tracks.end() || probe.hasVideoStream();
     if (tracks.find(pid) == tracks.end() || probe.getFileBlockSize() == 0)
         return 0;
     DemuxedData demuxedData;
@@ -253,8 +343,15 @@ static int64_t tsTrackStart(const BufferedReaderManager& readManager, const std:
     if (probe.hasVideoStream())
         for (; read < LATE_LIMIT; read += probe.getFileBlockSize())
         {
-            if (probe.videoPesRead() >= LEADING_PES && probe.trackStartSettled(pid) &&
+            // ** THE START OF A TRACK FROM THE VIDEO OF ITS OWN PROGRAM. ** The probe stopped after 34 video PES of the
+            // whole file. In a multiplex, those could all be of other programs: the sound of a program was measured
+            // against the video of another one, on a clock hours away. It waits for 34 PES of its own program now.
+            if (probe.programVideoPesRead(pid) >= LEADING_PES && probe.trackStartSettled(pid) &&
                 probe.getTrackStart(pid, false, ticks))
+                break;
+            // the video of the track's program carries nothing as far as the listing reads: as a program without
+            // video (scrambled, a placeholder), while another program has its pictures
+            if (read >= TS_NO_VIDEO_LIMIT && probe.videoPesRead() > 0 && probe.programVideoPesRead(pid) == 0)
                 break;
             if (probe.simpleDemuxBlock(demuxedData, none, discardedSize) == BufferedReader::DATA_EOF)
             {
@@ -264,23 +361,124 @@ static int64_t tsTrackStart(const BufferedReaderManager& readManager, const std:
         }
     // a video track the program map names that carries nothing up to the end, or the listing's limit (scrambled, a
     // placeholder): read as a file without video, as the listing measures it
-    if (!probe.hasVideoStream() || probe.videoPesRead() == 0)
+    if (!probe.hasVideoStream() || probe.programVideoPesRead(pid) == 0)
     {
-        const bool found = noVideoTrackStart(probe, pid, read, eof, ticks);
+        bool seen = false;
+        const bool found = noVideoTrackStart(probe, pid, read, eof, ticks, &seen);
         if (known)
             *known = found;
+        // a file with no PES of the track and no picture (the subtitles of a recording alone) holds neither; one whose
+        // start is refused as far off holds the track, and no later file is measured in its place
+        if (holdsTrack)
+            *holdsTrack = seen || probe.videoPesRead() > 0;
         if (noVideo)
             *noVideo = true;
+        if (programOnly)
+            *programOnly = probe.videoPesRead() > 0;
         return found ? ticks : 0;
     }
-    const auto video = tracks.find(probe.firstVideoPid());
+    const auto video = tracks.find(probe.programVideoPid(pid));
     const bool fromFirstPes = video != tracks.end() &&
                               video->second.m_trackType == static_cast<int>(StreamType::VIDEO_H265) &&
                               tsHevcStartsAtRandomAccess(readManager, fileName, video->first);
     const bool found = probe.getTrackStart(pid, fromFirstPes, ticks);
     if (known)
         *known = found;  // 0 can also be "not found": the name of a demuxed file tells the two apart (#259)
+    // measured against the video of its own program, which is not the first video of the file (a multiplex)
+    if (ofItsProgram)
+        *ofItsProgram = video != tracks.end() && video->first != probe.firstVideoPid();
+    // a program without video beside one with video (a radio service): against the earliest sound of its program
+    if (ofItsSound)
+        *ofItsSound = video == tracks.end() && probe.videoPesRead() > 0;
     return found ? ticks : 0;
+}
+
+// ** THE SOUND OF A FIRST FILE WITHOUT A PICTURE, AGAINST THE FIRST PICTURE OF THE JOIN. ** A recording split inside
+// its sound lead, where the sound is sent up to 1.6 s ahead of its picture, has a first file of sound alone. Its start
+// was measured in that file against its own earliest sound, which gave 0: the sound of the whole join came late by
+// the time from its first sound to the first picture of the next file, 1.2 to 1.6 s. Where the sound of the next files
+// runs on from it on one clock (the first PES of the track in each one within a second after the last one before),
+// the start is measured against the first picture of the first file that has one, as in the recording before it was
+// split. The join lays that picture after the span of the times of the files before it (TSDemuxer, m_prevFileLen),
+// so the track is moved by the start less that span (ticks); start and laid are the two parts, for the line that says
+// so. names: the file with the sound, then the later files of the join that have data, as they come. False where that
+// cannot be told (a file read to its end only up to the listing's limit), or where the start lies more than 10 s from
+// that picture: the start of the first file is kept then, as before.
+static bool tsSoundBeforePicture(const BufferedReaderManager& readManager, const std::vector<std::string>& names,
+                                 const int pid, int64_t& ticks, int64_t& start, int64_t& laid, std::string& pictureFile)
+{
+    static constexpr int64_t LATE_LIMIT = TS_LATE_LIMIT;
+    static constexpr int64_t LEADING_PES = 34;  // as tsTrackStart
+    static constexpr int64_t CLOCK_WRAP = 1LL << 33;
+    const auto apart = [](const int64_t a, const int64_t b)  // a - b across a wrap
+    {
+        int64_t d = (a - b) % CLOCK_WRAP;
+        if (d >= CLOCK_WRAP / 2)
+            d -= CLOCK_WRAP;
+        else if (d < -CLOCK_WRAP / 2)
+            d += CLOCK_WRAP;
+        return d;
+    };
+    int64_t soundStart = -1;  // the first time of the track in the first file
+    int64_t soundEnd = -1;    // the last one read so far
+    // the join lays the files without video one after another by the span of their times (TSDemuxer, m_prevFileLen),
+    // and the picture of the next file after them: its sound starts against it so much later
+    int64_t laidBefore = 0;
+    for (const std::string& name : names)
+    {
+        TSDemuxer probe(readManager, "");
+        probe.setNoteLastPts();
+        probe.openFile(name);
+        std::map<int32_t, TrackInfo> tracks;
+        probe.getTrackList(tracks);
+        if (tracks.find(pid) == tracks.end() || probe.getFileBlockSize() == 0)
+            return false;
+        DemuxedData demuxedData;
+        const PIDSet none;
+        int64_t discardedSize = 0;
+        bool eof = false;
+        for (int64_t read = 0; read < LATE_LIMIT && !eof; read += probe.getFileBlockSize())
+        {
+            // a file with a picture: until the start of the track is settled against it, as tsTrackStart
+            int64_t settled = 0;
+            if (probe.programVideoPesRead(pid) >= LEADING_PES && probe.trackStartSettled(pid) &&
+                probe.getTrackStart(pid, false, settled))
+                break;
+            eof = probe.simpleDemuxBlock(demuxedData, none, discardedSize) == BufferedReader::DATA_EOF;
+        }
+        int64_t first = 0;
+        int64_t last = 0;
+        if (!probe.trackTimes(pid, first, last))
+            return false;
+        if (soundStart == -1)
+            soundStart = first;
+        else if (const int64_t step = apart(first, soundEnd); step <= 0 || step > 90000)
+            return false;  // not the same sound on one clock
+        if (probe.programVideoPesRead(pid) == 0)
+        {
+            if (!eof || probe.videoPesRead() > 0)
+                return false;  // its end is not known, or another program has the pictures
+            soundEnd = last;
+            laidBefore += probe.pesSpan();
+            continue;
+        }
+        const auto video = tracks.find(probe.programVideoPid(pid));
+        const bool fromFirstPes = video != tracks.end() &&
+                                  video->second.m_trackType == static_cast<int>(StreamType::VIDEO_H265) &&
+                                  tsHevcStartsAtRandomAccess(readManager, name, video->first);
+        const int64_t reference = probe.trackReference(pid, fromFirstPes);
+        if (reference == -1)
+            return false;
+        // (the first picture as a file of its own holds its start, as the join does where no file before has video)
+        start = apart(soundStart, reference);
+        if (start < -10 * 90000 || start > 10 * 90000)
+            return false;
+        laid = laidBefore;
+        ticks = start + laidBefore;
+        pictureFile = name;
+        return true;
+    }
+    return false;
 }
 
 // ** THE SOUND OF A PROGRAM STREAM STARTS WHERE THE FILE SAYS. ** A VOB or MPEG-PS file whose sound starts after its
@@ -351,8 +549,13 @@ static int64_t tsVideoReference(const BufferedReaderManager& readManager, const 
     if (probe.hasVideoStream())
         for (; read < LATE_LIMIT; read += probe.getFileBlockSize())
         {
-            if (probe.videoPesRead() >= LEADING_PES && probe.trackStartSettled(pid) &&
+            // the video of its own program, as tsTrackStart
+            if (probe.programVideoPesRead(pid) >= LEADING_PES && probe.trackStartSettled(pid) &&
                 probe.getTrackStart(pid, false, ticks))
+                break;
+            // the video of the track's program carries nothing as far as the listing reads: as a program without
+            // video (scrambled, a placeholder), while another program has its pictures
+            if (read >= TS_NO_VIDEO_LIMIT && probe.videoPesRead() > 0 && probe.programVideoPesRead(pid) == 0)
                 break;
             if (probe.simpleDemuxBlock(demuxedData, none, discardedSize) == BufferedReader::DATA_EOF)
             {
@@ -363,7 +566,7 @@ static int64_t tsVideoReference(const BufferedReaderManager& readManager, const 
     // ** THE CONVERTED SOUND OF A FILE WITHOUT VIDEO KEEPS ITS PLACE TOO. ** Measured against the earliest sound of
     // its program, as the tracks the mux takes as they are (tsTrackStart): the converted track stayed at 0 while those
     // moved to their places.
-    if (!probe.hasVideoStream() || probe.videoPesRead() == 0)
+    if (!probe.hasVideoStream() || probe.programVideoPesRead(pid) == 0)
     {
         if (!noVideoTrackStart(probe, pid, read, eof, ticks))
             return 0;
@@ -371,7 +574,7 @@ static int64_t tsVideoReference(const BufferedReaderManager& readManager, const 
         *known = reference != -1;
         return reference;
     }
-    const auto video = tracks.find(probe.firstVideoPid());
+    const auto video = tracks.find(probe.programVideoPid(pid));
     const bool fromFirstPes = video != tracks.end() &&
                               video->second.m_trackType == static_cast<int>(StreamType::VIDEO_H265) &&
                               tsHevcStartsAtRandomAccess(readManager, fileName, video->first);
@@ -489,7 +692,12 @@ static std::array<unsigned, 6> keptHdr10()
 // picture up to (MAX_TMP_BUFFER_SIZE): a 250 MiB picture from Matroska was refused here, with a message about
 // the frame rate. The room above 256 MiB is for the data of the track that follows such a picture.
 static constexpr int MAX_DEMUX_BUFFER_SIZE = 1024 * 1024 * (256 + 16);
+// The least a reader gets of a track as its first block, where the track has more. The listing and the reader of a
+// track tell sound packed in an LPCM track by this much of its start (BurstUnpacker::LPCM_FIRST): the two are one
+// number, or they could tell differently.
 static constexpr int MIN_READED_BLOCK = 16384;
+static_assert(MIN_READED_BLOCK == BurstUnpacker::LPCM_FIRST,
+              "the first block of a track and BurstUnpacker::LPCM_FIRST");
 
 // ** THE FILE NAME DECIDES WHICH READER OPENS A FILE, AND A NAME CAN BE WRONG. **
 //
@@ -680,7 +888,8 @@ static bool isBcp47Tag(const std::string& value)
     return i == parts.size();
 }
 
-static NamedAs familyOfContent(const uint8_t* buf, const int len, const char** name, bool* isM2ts)
+// packet: the length of the packets of a transport stream (188, 192 or 204)
+static NamedAs familyOfContent(const uint8_t* buf, const int len, const char** name, bool* isM2ts, int* packet)
 {
     if (len >= 192 * 17)
     {
@@ -688,14 +897,34 @@ static NamedAs familyOfContent(const uint8_t* buf, const int len, const char** n
         {
             *name = "a transport stream of plain 188 byte packets, so rename it to .ts";
             *isM2ts = false;
+            *packet = 188;
             return NamedAs::ctTS;
         }
         if (syncsAt(buf, len, 192, 4))
         {
             *name = "a transport stream with arrival timestamps, so rename it to .m2ts";
             *isM2ts = true;
+            *packet = 192;
             return NamedAs::ctTS;
         }
+        // ** A TRANSPORT STREAM IS KNOWN BY ITS PACKETS FROM ANY BYTE, ALSO OF 204 BYTES. ** Only packets of 188 bytes
+        // from the first byte and of 192 bytes from the fifth were known here. A file of 204-byte packets, or a
+        // recording cut inside a packet, named .m2ts was read on the 192-byte grid of its name, and no track of it
+        // could be read; named .mpg it went to the program stream reader ("Invalid copyLen"), and without an extension
+        // it was "Can't detect stream type". The grid is now looked for from any of the first bytes of a packet, as
+        // the transport stream reader does (TSDemuxer::checkForRealM2ts), and such a file is read as a .ts, whose
+        // reader finds its grid; a cut of 192-byte packets as an .m2ts.
+        for (const int stride : {188, 192, 204})
+            for (int first = 0; first < stride; ++first)
+                if (syncsAt(buf, len, stride, first))
+                {
+                    *name = stride == 192   ? "a transport stream with arrival timestamps, so rename it to .m2ts"
+                            : stride == 188 ? "a transport stream of plain 188 byte packets, so rename it to .ts"
+                                            : "a transport stream of 204 byte packets, so rename it to .ts";
+                    *isM2ts = stride == 192;
+                    *packet = stride;
+                    return NamedAs::ctTS;
+                }
     }
     if (len >= 16)
     {
@@ -793,16 +1022,36 @@ static std::string readAsName(const std::string& fileName, const std::string& ex
 
     const char* what = nullptr;
     bool contentIsM2ts = false;
-    const NamedAs found = familyOfContent(buf, len, &what, &contentIsM2ts);
+    int packet = 0;
+    const NamedAs found = familyOfContent(buf, len, &what, &contentIsM2ts, &packet);
     // ** A FILE NAMED AS A TRANSPORT STREAM THAT HOLDS NONE SAYS SO. ** Some TVs and receivers encrypt a recording as a
     // whole before they store it: not one packet is left in it, and the reader stopped with "Invalid
     // tsPacket->getHeaderSize", which says nothing a user can act on. Where no run of packets of 188, 192 or 204 bytes
     // is in the first 32 MB (a recording can begin with some MB of rubbish before its packets), that is said instead.
     if (found == NamedAs::ctUnknown && named == NamedAs::ctTS && !packetRunWithin(fileName, 32 << 20))
+    {
+        // ** A BLU-RAY CLIP THAT IS STILL ENCRYPTED IS SAID TO BE SO. ** Its packets past the first of each unit
+        // cannot be read either, and such a clip was refused as a recording a TV encrypted, in a mux and in the
+        // listing of its playlist. A file with the marks of an encrypted clip is now refused as still encrypted.
+        // The first 16 bytes of each unit of 6144 bytes stay clear, so its first packet has its sync byte: asked of
+        // the first four units, so that a recording a TV encrypted is not taken for such a clip by chance
+        bool clearHeads = namedAsM2ts(strToLowerCase(ext));
+        if (File units; clearHeads && units.open(fileName.c_str(), File::ofRead))
+            for (int unit = 0; clearHeads && unit < 4; ++unit)
+            {
+                uint8_t head[5] = {};
+                clearHeads = units.seek(static_cast<int64_t>(unit) * 6144, File::SeekMethod::smBegin) != -1 &&
+                             units.read(head, 5) == 5 && head[4] == 0x47;
+            }
+        else
+            clearHeads = false;
+        if (clearHeads)
+            checkEncryptedInput(fileName, true);
         THROW(ERR_SOURCE, "The file " << fileName << " is named ." << ext
                                       << ", but no run of transport stream packets is in its first 32 MB, so it holds "
                                          "no stream tsMuxeR can read. A recording that a TV or a receiver encrypted as "
                                          "a whole looks like this, and only the device that made it can play it.")
+    }
     if (found == NamedAs::ctUnknown)
         return fileName;
     if (named == NamedAs::ctUnknown && found == NamedAs::ctElementary)
@@ -829,8 +1078,10 @@ static std::string readAsName(const std::string& fileName, const std::string& ex
         if (!fileExists(alias))
         {
             nameAlias::add(alias, fileName);
-            const char* kind = found == NamedAs::ctTS    ? (contentIsM2ts ? "a transport stream with arrival timestamps"
-                                                                          : "a transport stream of plain 188 byte packets")
+            const char* kind = found == NamedAs::ctTS
+                                   ? (contentIsM2ts   ? "a transport stream with arrival timestamps"
+                                      : packet == 204 ? "a transport stream of 204 byte packets"
+                                                      : "a transport stream of plain 188 byte packets")
                                : found == NamedAs::ctPS  ? "an MPEG program stream"
                                : found == NamedAs::ctMP4 ? "an mp4 or QuickTime file"
                                                          : "a Matroska file";
@@ -849,9 +1100,14 @@ static std::string readAsName(const std::string& fileName, const std::string& ex
                                   << " and try again.")
 }
 
+// The METADemuxers that exist: a mux job is being made, and the files it reads are looked at for it
+// (DetectStreamReader)
+static int metaDemuxersOpen = 0;
+
 METADemuxer::METADemuxer(const BufferedReaderManager& readManager)
     : m_containerReader(*this, readManager), m_shiftedSubReader(*this, readManager), m_readManager(readManager)
 {
+    ++metaDemuxersOpen;
     m_flushDataMode = false;
     m_HevcFound = false;
     m_MvcFound = false;
@@ -862,6 +1118,7 @@ METADemuxer::METADemuxer(const BufferedReaderManager& readManager)
 
 METADemuxer::~METADemuxer()
 {
+    --metaDemuxersOpen;
     readClose();
     for (FileListIterator*& m_iterator : m_iterators) delete m_iterator;
 }
@@ -883,13 +1140,16 @@ int METADemuxer::readPacket(AVPacket& avPacket)
     avPacket.addedBytes = 0;
     avPacket.codec = nullptr;
     m_lastReadRez = 0;
+    int delayedReadOn = 0;  // how often a held back stream was read on in this call (below)
     while (true)
     {
         int minDtsIndex = -1;
         int64_t minDts = LLONG_MAX;
         bool allDataDelayed = true;
+        bool someDelayed = false;  // a stream that held back its read (DATA_DELAYED) and has not ended
         while (allDataDelayed)
         {
+            someDelayed = false;
             for (int i = 0; i < static_cast<int>(m_codecInfo.size()); i++)
             {
                 StreamInfo& streamInfo = m_codecInfo[i];
@@ -904,7 +1164,10 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                                                   m_muxPos - streamInfo.m_timeShift + 10 * INTERNAL_PTS_FREQ);
                     streamInfo.lastReadRez = streamInfo.read();
                     if (streamInfo.lastReadRez == BufferedFileReader::DATA_DELAYED)
+                    {
+                        someDelayed = true;
                         continue;  // skip stream
+                    }
                     allDataDelayed = false;
                     if (streamInfo.lastReadRez == BufferedFileReader::DATA_NOT_READY)
                     {
@@ -980,12 +1243,38 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                     // sound after lost data of a TS goes on at its PES time (SimplePacketizerReader::applyPesMark):
                     // its packet waits for the other streams, as after the gap of a join (below). A read that gave no
                     // frame yet (the frame runs into the next block) hands the move on to the packet that does.
-                    chosen.m_markGap += m_codecInfo[minDtsIndex].m_streamReader->takeMarkGap();
+                    const int64_t moved = m_codecInfo[minDtsIndex].m_streamReader->takeMarkGap();
+                    chosen.m_markGap += moved;
+                    // the picture of a transport stream read: the sound set against it goes on at its own time after
+                    // whole PES lost with it only where the picture does, and is told how each loss of it ended
+                    // (SimplePacketizerReader::notePictureLossEnd)
+                    if (auto* video = dynamic_cast<MPEGStreamReader*>(chosen.m_streamReader);
+                        video != nullptr && chosen.m_dataReader == &m_containerReader)
+                    {
+                        int64_t lostTime = -1;
+                        int64_t fromCount = 0;
+                        int64_t lostCount = 0;
+                        const int outcome = video->takeLossOutcome(lostTime, fromCount, lostCount);
+                        const auto source = m_containerReader.m_demuxers.find(chosen.m_streamName);
+                        if (source != m_containerReader.m_demuxers.end() && source->second.m_demuxer != nullptr)
+                            for (StreamInfo& other : m_codecInfo)
+                                if (auto* sound = dynamic_cast<SimplePacketizerReader*>(other.m_streamReader);
+                                    sound != nullptr && &other != &chosen &&
+                                    other.m_dataReader == chosen.m_dataReader &&
+                                    other.m_streamName == chosen.m_streamName &&
+                                    source->second.m_demuxer->pictureTrackOf(other.m_pid) == chosen.m_pid)
+                                {
+                                    sound->notePictureFollowed();
+                                    if (outcome != 0)
+                                        sound->notePictureLossEnd(outcome > 0, moved, lostTime, chosen.m_pid, fromCount,
+                                                                  lostCount);
+                                }
+                    }
                 }
                 else
                 {
                     // flush single stream
-                    // a raw video file read to its end: whether its last picture is whole (K19)
+                    // a raw video file read to its end: whether its last picture is whole
                     StreamInfo& ended = m_codecInfo[minDtsIndex];
                     if (auto* video = dynamic_cast<MPEGStreamReader*>(ended.m_streamReader);
                         video && !m_quiet && !ended.m_sourceFiles.empty() &&
@@ -1054,6 +1343,20 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                 updateReport(true);
             return 0;
         }
+        // ** A STREAM THAT HELD BACK IS READ ON TO ITS END. ** A reader that runs ahead of the mux holds back its next
+        // read (DATA_DELAYED) until the other streams come up to it. Where every other stream had ended, as the
+        // picture and the sound of a join that ends before the subtitles of a line that plays more of the disc, no
+        // stream was left to read and the mux ended there: the rest of that reader was not read, and the job stopped
+        // with "The mux stopped before the source was finished". Such a reader is read on (up to 4096 times in a
+        // call, so a reader that never gives anything cannot hold the mux), and the mux ends where it gives nothing.
+        if (!m_flushDataMode && someDelayed && delayedReadOn < 4096)
+        {
+            ++delayedReadOn;
+            for (const StreamInfo& si : m_codecInfo)
+                if (const auto cReader = dynamic_cast<ContainerToReaderWrapper*>(si.m_dataReader))
+                    cReader->resetDelayedMark();
+            continue;
+        }
         if (!m_flushDataMode)
             m_flushDataMode = true;
         else
@@ -1093,6 +1396,16 @@ void METADemuxer::openFile(const string& streamName)
     file.readLine(str);
     while (str.length() > 0)
     {
+#ifdef _WIN32
+        // ** A META FILE IN THE CODE PAGE OF THE SYSTEM IS READ IN IT. ** Older versions of the window saved the meta
+        // file in the code page of the system (QString::toLocal8Bit), and so does an editor that saves in it. Its
+        // names were taken as UTF-8: the files opened (toWide takes such a name by the code page), but the mux
+        // ended with "No mapping for the Unicode character exists in the target multi-byte code page." where a path
+        // was made of a name, and what was printed of it showed signs in place of its letters. A line that is not
+        // UTF-8 is read in the code page of the system, as the name is opened, and goes on as UTF-8; a UTF-8 line
+        // stays as it is. By field (utf8OfMetaLine).
+        str = utf8OfMetaLine(str);
+#endif
         // A tab outside quotes is a space, as on the MUXOPT line: a tab between the fields of a track line, or a
         // line holding only a tab, stopped the job
         bool quoted = false;
@@ -1190,6 +1503,15 @@ void METADemuxer::openFile(const string& streamName)
         }
         string codec = trimStr(params[0]);
         string codecStreamName = trimStr(params[1]);
+        // ** A PIPE IS NO SOURCE. ** A pipe or a device named as a source was read by every look taken at the files
+        // before the mux (its tracks, the start of the sound, the captions, the clock of a next file): each took data
+        // the mux then did not have. A join gave wrong times or no frames, and a pipe alone hung once the looks had
+        // taken it all (4.0.0 too). It is refused before anything is read.
+        for (const string& part : extractFileList(codecStreamName))
+            if (TSDemuxer::isStreamFile(unquoteStr(trimStr(part))))
+                THROW(ERR_USAGE, unquoteStr(trimStr(part))
+                                     << " is a pipe or a device: tsMuxeR reads a source more than once. Save it to a "
+                                        "file first.")
         // title= names a title of a Blu-ray or DVD disc folder or image (discTitles.h, dvdTitles.h): the line reads the
         // title's playlist, or the cells of the DVD title, whose audio takes its language from the disc. dvd-title=
         // names a DVD title by the disc's own number, as the window writes it: that stays the same whatever the
@@ -1390,13 +1712,10 @@ void METADemuxer::openFile(const string& streamName)
             {
                 name = nameAlias::resolve(name);
                 std::error_code ec;
-                const std::filesystem::path p(std::u8string(name.begin(), name.end()));
+                const std::filesystem::path p = pathOfName(name);
                 const std::filesystem::path c = std::filesystem::weakly_canonical(p, ec);
                 if (!ec)
-                {
-                    const std::u8string u = c.generic_u8string();
-                    name.assign(u.begin(), u.end());
-                }
+                    name = textOfPath(c, true);
 #ifdef _WIN32
                 name = strToLowerCase(name);
 #endif
@@ -1591,6 +1910,28 @@ int64_t METADemuxer::esVideoLengthNs(const std::string& codec, const std::map<st
     return static_cast<int64_t>(static_cast<double>(last - first) * 1e9 / INTERNAL_PTS_FREQ + 1e9 / fps + 0.5);
 }
 
+// The decoding time of the first composition segment of a .sup file (its time where the file gives none), in 90 kHz
+// as in the file; -1 where none is found in its first 64 KiB
+static int64_t supFirstCompositionDts(const std::string& fileName)
+{
+    File file;
+    if (!file.open(fileName.c_str(), File::ofRead))
+        return -1;
+    std::vector<uint8_t> data(64 * 1024);
+    const int got = file.read(data.data(), static_cast<uint32_t>(data.size()));
+    file.close();
+    for (int pos = 0; got > 0 && pos + 13 <= got; pos += 13 + (data[pos + 11] << 8 | data[pos + 12]))
+    {
+        if (data[pos] != 'P' || data[pos + 1] != 'G')
+            return -1;
+        const auto at = [&](const int i)
+        { return static_cast<int64_t>(data[i]) << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]; };
+        if (data[pos + 10] == 0x16)
+            return at(pos + 6) != 0 ? at(pos + 6) : at(pos + 2);
+    }
+    return -1;
+}
+
 void METADemuxer::placeJoinedSubtitles()
 {
     for (StreamInfo& sub : m_codecInfo)
@@ -1627,13 +1968,35 @@ void METADemuxer::placeJoinedSubtitles()
             if (files.size() != subFiles.size())
                 continue;
             std::vector<int64_t> starts{0};
+            std::vector<int64_t> firstSets{-1};  // PGSStreamReader::setJoinFirstSets
             int64_t prevEnd = 0;
+            int64_t firstLead = -1;  // fileFirstPictureLeadNs of the first file
             for (size_t i = 0; i < files.size(); ++i)
             {
                 const std::string file = unquoteStr(trimStr(files[i]));
                 const std::string ext = strToUpperCase(extractFileExt(file));
                 int64_t start = 0;
                 int64_t end = 0;
+                bool byLead = false;  // placed by its first picture as it is read alone
+                // ** A LATER TS FILE FROM ITS FIRST PICTURE AS IT IS READ ALONE. ** Its subtitles, demuxed from it
+                // alone, count from its first picture with parameter sets; the join keeps the pictures before that
+                // one, read on from the file before, and lays the files by their decoding times. The subtitles of
+                // the second half of a broadcast recording split in two came early by those pictures, 0.8 s. A
+                // later file is placed by how far its first picture lies after its first decoding time, against
+                // the same of the first file.
+                const bool tsFile = ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T";
+                const int ownPid = SubTrackFilter::isSubTrack(video.m_pid) ? video.m_pid >> 16 : video.m_pid;
+                if (tsFile && (i == 0 || firstLead != -1))
+                {
+                    const int64_t lead = TSDemuxer::fileFirstPictureLeadNs(m_readManager, file, i == 0, ownPid);
+                    if (i == 0)
+                        firstLead = lead;
+                    else if (lead != -1)
+                    {
+                        start = firstLead - lead;
+                        byLead = true;
+                    }
+                }
                 if (ext == "MP4" || ext == "MOV" || ext == "M4V")
                 {
                     MovDemuxer part(m_readManager);
@@ -1655,7 +2018,9 @@ void METADemuxer::placeJoinedSubtitles()
                            "Subtitles joined from " << subFiles.size() << " files: reading " << file
                                                     << " for how long its video is.");
                     end = ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T"
-                              ? TSDemuxer::fileVideoLengthNs(m_readManager, file, i == 0)
+                              ? TSDemuxer::fileVideoLengthNs(
+                                    m_readManager, file, i == 0,
+                                    SubTrackFilter::isSubTrack(video.m_pid) ? video.m_pid >> 16 : video.m_pid)
                               : esVideoLengthNs(video.m_codec, video.m_addParams, file);
                 }
                 if (end <= 0)
@@ -1663,8 +2028,15 @@ void METADemuxer::placeJoinedSubtitles()
                     starts.clear();  // a length that cannot be read: the files are placed as before
                     break;
                 }
+                // (a later TS file is never placed before the one before it: then it goes where its video does)
                 if (i > 0)
-                    starts.push_back(starts.back() + prevEnd - start);
+                {
+                    starts.push_back(tsFile && start > prevEnd ? starts.back() + prevEnd
+                                                               : starts.back() + prevEnd - start);
+                    firstSets.push_back(pgs && byLead && start <= prevEnd
+                                            ? supFirstCompositionDts(unquoteStr(trimStr(subFiles[i])))
+                                            : -1);
+                }
                 prevEnd = end;
             }
             if (starts.size() == files.size())
@@ -1674,7 +2046,10 @@ void METADemuxer::placeJoinedSubtitles()
                 else if (srt)
                     srt->setJoinStarts(starts);
                 else
+                {
                     pgs->setJoinStarts(starts);
+                    pgs->setJoinFirstSets(firstSets);
+                }
                 LTRACE(LT_INFO, 2,
                        "Subtitles joined from " << subFiles.size()
                                                 << " files: each file starts where the video file at its place in "
@@ -1719,7 +2094,7 @@ std::string METADemuxer::playlistStreamDir(const std::string& mplsFileName)
     const auto toPath = [](const string& d)
     {
         const string s = d.empty() ? string(".") : d;
-        return std::filesystem::path(std::u8string(s.begin(), s.end()));
+        return pathOfName(s);
     };
     // A folder that holds something: an empty STREAM folder elsewhere is not the disc's
     const auto isFolder = [&](const string& d)
@@ -1738,8 +2113,7 @@ std::string METADemuxer::playlistStreamDir(const std::string& mplsFileName)
         std::filesystem::path p = std::filesystem::absolute(toPath(d), ec).lexically_normal();
         if (!p.has_filename())
             p = p.parent_path();
-        const std::u8string u = p.filename().u8string();
-        return strToUpperCase(string(u.begin(), u.end()));
+        return strToUpperCase(textOfPath(p.filename()));
     };
     const string bdmv = parentOf(toNativeSeparators(extractFileDir(mplsFileName)));
     const string stream = bdmv + "STREAM" + sep;
@@ -2046,9 +2420,9 @@ bool METADemuxer::addDvLayers(const string& codec, const string& lineStreamName,
     layer["subTrack"] = "2";
     layer["level"] = "5.1";  // the level the second layer of a disc has, whatever the encoder of the picture chose
     addStream(codec, lineStreamName, base);
-    if (auto* hevc = dynamic_cast<HEVCStreamReader*>(m_codecInfo.back().m_streamReader))
-        hevc->keepPicturesBeforeSets();  // the layer is made as the reader counted before (see there)
     addStream(codec, lineStreamName, layer);
+    if (auto* hevc = dynamic_cast<HEVCStreamReader*>(m_codecInfo.back().m_streamReader))
+        hevc->quietBeforeSets();  // the pictures it leaves out at its start are said by the track
     return true;
 }
 
@@ -2137,8 +2511,8 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
             "one Matroska file first, and convert the track of that file.");
     if (ext == "mpls" || ext == "mpl" || ext == "iso" || addParams.count("dvd-title") || addParams.count("angle") ||
         addParams.count("subTrack") || addParams.count("subClip") || addParams.count("merge-ac3-file") ||
-        addParams.count("merge-ac3-track") || std::filesystem::is_directory(std::u8string(file.begin(), file.end())) ||
-        !std::filesystem::is_regular_file(std::u8string(file.begin(), file.end())))
+        addParams.count("merge-ac3-track") || std::filesystem::is_directory(pathOfName(file)) ||
+        !std::filesystem::is_regular_file(pathOfName(file)))
         return refuse(
             "a track of a playlist, a disc or a disc title is not converted, as ffmpeg reads one file. Mux "
             "it into one Matroska file first, and convert the track of that file.");
@@ -2262,6 +2636,17 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
         // what is wrong with it; a raw file of its own is listed without a track number
         if (!stream && (track != 0 || !found.streams.empty()))
         {
+            // ** A CONVERSION ASKED ON AN A_LPCM LINE OF PACKED SOUND IS REFUSED WITH THE REASON. ** Such a track was
+            // listed as LPCM, and its samples were converted: noise, made into AC-3 or LPCM without a word. It is
+            // listed as the coded sound it holds now, so the line names no A_LPCM track of the listing: the reason
+            // is said here, with the line that muxes the sound.
+            if (codec == "A_LPCM" && (given != addParams.end() || besideGiven != addParams.end()))
+                for (const CheckStreamRez& s : found.streams)
+                    if ((track == 0 || s.trackID == track) && s.streamDescr.find(BurstUnpacker::LISTED) != string::npos)
+                        return refuse(
+                            "the track holds coded sound packed for a digital output in its PCM samples, "
+                            "and a conversion of the samples would be noise. Name the line " +
+                            s.codecInfo.programName + ", as the listing gives the track, to mux the sound it holds.");
             if (!byDefault || given != addParams.end() || besideGiven != addParams.end())
                 LTRACE(LT_WARN, 2,
                        "Warning: " << what << " on the " << codec << " line of " << lineStreamName
@@ -2309,6 +2694,12 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
         }
     }
     const CheckStreamRez* const stream = isListed ? &listed : nullptr;
+    // ** PACKED SOUND IN THE PCM OF A CONTAINER IS NOT CONVERTED. ** To ffmpeg such a track is the PCM its container
+    // names, and the converted sound would be made of the samples that hold the bursts: noise.
+    if (stream && stream->streamDescr.find(BurstUnpacker::LISTED_IN_PCM) != string::npos)
+        return refuse(
+            "the track holds its sound packed for a digital output in PCM samples, which ffmpeg reads as "
+            "samples. Demux the track to a file of its frames first, and convert that file.");
     // LPCM is converted by the MUXOPT choice only at a rate a disc does not have, or with too many channels for
     // 192 kHz: decided before the start of a transport stream is read (up to 1 GB), and kept for the second pass
     if (byDefault && specText.empty() && given == addParams.end() && codec == "A_LPCM" &&
@@ -2503,6 +2894,26 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
         convertOne(beside, besideParams);
     }
     return keep(true);
+}
+
+// Whether a file begins as an XML file does: an XML declaration or a BDN element, after a UTF-8 byte order mark and
+// white space. A .sup file begins with "PG", a container with its own signature.
+static bool startsAsXml(const std::string& fileName)
+{
+    File file;
+    if (!file.open(fileName.c_str(), File::ofRead | File::ofOpenExisting))
+        return false;  // the reader says why it cannot be opened
+    uint8_t head[64]{};
+    const int len = file.read(head, sizeof(head));
+    file.close();
+    int at = len >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF ? 3 : 0;
+    while (at < len && (head[at] == ' ' || head[at] == '\t' || head[at] == '\r' || head[at] == '\n')) ++at;
+    const auto startsWith = [&](const char* text)
+    {
+        const auto n = static_cast<int>(strlen(text));
+        return len - at >= n && memcmp(head + at, text, n) == 0;
+    };
+    return startsWith("<?xml") || startsWith("<BDN");
 }
 
 int METADemuxer::addStream(const string& codecName, const string& lineStreamName, const map<string, string>& addParams)
@@ -2724,12 +3135,11 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     const auto fileKey = [](const string& name)
     {
         std::error_code ec;
-        const std::filesystem::path p(std::u8string(name.begin(), name.end()));
+        const std::filesystem::path p = pathOfName(name);
         std::filesystem::path c = std::filesystem::weakly_canonical(p, ec);
         if (ec)
             c = p;
-        const std::u8string u = c.generic_u8string();
-        const string key(u.begin(), u.end());
+        const string key = textOfPath(c, true);
 #ifdef _WIN32
         return strToLowerCase(key);
 #else
@@ -2813,8 +3223,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             which << ", track " << pid;
         THROW(ERR_USAGE,
               which.str() << " is muxed by an earlier line of the meta file "
-                          << (addParams.find("subClip") == addParams.end() ? "as the second view of 3D video (subClip=)"
-                                                                           : "without subClip=")
+                          << (addParams.find("subClip") == addParams.end() ? "as the second view of 3D video"
+                                                                           : "not as the second view of 3D video")
                           << ", and the same track of a file can be muxed only once.")
     }
     std::vector<string> taken;  // files of this line whose track an earlier line already reads
@@ -2877,6 +3287,89 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         return -1;
     }
 
+    // ** EACH PLAN OF A FILE ITS OWN READER. ** The tracks of one file are read by one reader, which the first line
+    // that names the file opens, with that line's plan: its files, and the part of each clip a playlist plays. A later
+    // line that names the same first file in another plan (another join of the same clip, or the clip of a playlist
+    // where the first line names the file itself) was read through that reader all the same: every track of the file
+    // came out as the first line plays it, and what was said of the later line's join was not what was muxed. A line
+    // whose plan differs from that of the reader of its first file is read under a second name of its files, as a text
+    // track read a second time is (above): the same files to the system, with a reader of their own. Lines of the same
+    // plan share a reader, as before.
+    if (pid > 0 && !SubTrackFilter::isSubTrack(pid))
+    {
+        const bool planned = fileList.size() > 1 || !timelineRanges.empty() || anyPart;
+        const auto samePlan = [&](const ContainerToReaderWrapper::DemuxerData& reader)
+        {
+            const auto* other = dynamic_cast<const FileListIterator*>(reader.m_iterator);
+            if (other == nullptr || !planned)
+                return other == nullptr && !planned;
+            const std::vector<std::string>& files = other->getFiles();
+            if (files.size() != fileList.size())
+                return false;
+            for (size_t i = 0; i < files.size(); ++i)
+                if (unquoteStr(trimStr(nameAlias::resolve(files[i]))) !=
+                    unquoteStr(trimStr(nameAlias::resolve(fileList[i]))))
+                    return false;
+            const std::vector<JoinRange>& ranges = other->getRanges();
+            if (ranges.size() != timelineRanges.size())
+                return false;
+            for (size_t i = 0; i < ranges.size(); ++i)
+                if (ranges[i].startNs != timelineRanges[i].startNs || ranges[i].endNs != timelineRanges[i].endNs ||
+                    ranges[i].offsetNs != timelineRanges[i].offsetNs)
+                    return false;
+            const std::vector<ClipPart>& parts = other->getClipParts();
+            const size_t count = anyPart && timelineRanges.empty() ? fileList.size() : 0;
+            if (parts.size() != count)
+                return false;
+            for (size_t i = 0; i < count; ++i)
+            {
+                const ClipPart& a = parts[i];
+                const ClipPart b = i < clipParts.size() ? clipParts[i] : ClipPart();
+                if (a.startPts != b.startPts || a.endPts != b.endPts || a.shownEnd != b.shownEnd ||
+                    a.keepEndKey != b.keepEndKey || a.continuesPrevious != b.continuesPrevious ||
+                    a.continuedByNext != b.continuedByNext || a.startShown != b.startShown ||
+                    a.firstByte != b.firstByte || a.endByte != b.endByte || a.startCut != b.startCut)
+                    return false;
+            }
+            return true;
+        };
+        // the names the files of this line are read under: as given, or the second names "./" makes
+        const auto spelled = [](const string& name, const int times)
+        {
+            string given = unquoteStr(trimStr(name));
+            const size_t folder = given.find_last_of("/\\");
+            for (int k = 0; k < times; ++k)
+                given = folder == string::npos ? "./" + given
+                                               : given.substr(0, folder + 1) + "./" + given.substr(folder + 1);
+            return given;
+        };
+        for (int times = 0;; ++times)
+        {
+            const string first = times == 0 ? fileList[0] : spelled(fileList[0], times);
+            const auto reader = m_containerReader.m_demuxers.find(first);
+            if (times > 0 && reader == m_containerReader.m_demuxers.end() && m_secondReads.count(first) == 0)
+            {
+                LTRACE(LT_INFO, 2,
+                       "The " << codec << " line of track " << pid << " plays its file "
+                              << unquoteStr(trimStr(fileList[0]))
+                              << " in another way than an earlier line does: the file is read once more for it.");
+                for (string& name : fileList)
+                {
+                    const string second = spelled(name, times);
+                    m_secondReads.insert(second);
+                    nameAlias::add(second, nameAlias::resolve(unquoteStr(trimStr(name))));
+                    name = second;
+                }
+                break;
+            }
+            if (reader == m_containerReader.m_demuxers.end() || samePlan(reader->second))
+            {
+                if (times > 0)
+                    for (string& name : fileList) name = spelled(name, times);
+                break;
+            }
+        }
+    }
     FileListIterator* listIterator = nullptr;
     if (fileList.size() > 1 || !timelineRanges.empty() || anyPart)
     {
@@ -2991,6 +3484,20 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         }
     }
 
+    // ** AN S_SUP LINE IS REFUSED. ** Its reader reads no subtitle at all, so the track was written empty, with a
+    // warning only, and the job ended as a success. A .sup file of Blu-ray subtitles is read on an S_HDMV/PGS line.
+    if (codec == "S_SUP")
+        THROW(ERR_USAGE,
+              "S_SUP is not supported: no subtitle is read from such a line. A .sup file of Blu-ray "
+              "subtitles (PGS) is read on an S_HDMV/PGS line. Nothing was written.")
+    // ** A BDN XML FILE ON A PGS LINE IS REFUSED. ** It was read as PGS, nothing in it was found, and the track was
+    // written empty, with a warning only, and the job ended as a success.
+    if (codec == "S_HDMV/PGS")
+        for (const std::string& name : fileList)
+            if (const std::string file = unquoteStr(trimStr(name)); startsAsXml(file))
+                THROW(ERR_USAGE, file << " on the S_HDMV/PGS line is an XML file, as a BDN XML file is, not a .sup "
+                                         "file. BDN XML input is not supported. Nothing was written.")
+
     // ** EVERY FILE OF A JOIN IS TESTED FOR ENCRYPTION. ** A reader tests the file it opens (checkEncryptedInput),
     // and the files after the first of a join, or the later clips of a playlist, are read without opening them: an
     // encrypted VOB or .m2ts there was muxed as noise and "Mux successful complete". Each one is tested here; a file
@@ -3023,81 +3530,440 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // The probe is quiet, and leaves nothing behind: its lines, its warnings (counted for --scan), and the marks it
     // sets for the disc (V3_flags: the 4K size and the HDR kind of every video track of the file, which put the PGS
     // of a 1080p disc on the PIDs of a UHD one where only the sound of a join of UHD clips was named). Each file is
-    // probed once a job, whatever lines name it, and a playlist is not, as its table names the codec of every PID.
+    // probed once a reading of the meta file (a cut at the start can make two), whatever lines name it. The clips of a
+    // playlist are not: its table names the coding of every PID (below).
+    // ** AND OF AV1, VP8, VP9, MPEG-4 ASP AND PRORES. ** The check knew the video codecs of a disc and VVC only: an
+    // H.264 file joined to an AV1 one on a V_AV1 line was left out without a word, and on a V_VP9 line its bytes were
+    // muxed as VP9 frames, both with "Mux successful"; a join of the other kinds stopped with a message that did not
+    // say why. These lines are checked as the others are (the PMT check above keeps its own list).
+    const auto joinVideoCodecId = [&videoCodecId](const std::string& name)
+    {
+        return name == "V_AV1"             ? CODEC_V_AV1
+               : name == "V_VP8"           ? CODEC_V_VP8
+               : name == "V_VP9"           ? CODEC_V_VP9
+               : name == "V_MPEG4/ISO/ASP" ? CODEC_V_MPEG4_ASP
+               : name == "V_PRORES"        ? CODEC_V_PRORES
+                                           : videoCodecId(name);
+    };
+    const auto isJoinVideoCodecId = [&isVideoCodecId](const int id)
+    {
+        return isVideoCodecId(id) || id == CODEC_V_AV1 || id == CODEC_V_VP8 || id == CODEC_V_VP9 ||
+               id == CODEC_V_MPEG4_ASP || id == CODEC_V_PRORES;
+    };
     const auto soundLine = [](const std::string& name) { return name == "A_MLP" ? std::string("A_AC3") : name; };
-    if (const int named = videoCodecId(codec); (named != 0 || strStartWith(codec, "A_")) && fileList.size() > 1 &&
-                                               !SubTrackFilter::isSubTrack(pid) && mplsInfoList.empty())
+    // A file detected as the listing detects it, quietly; `probes` keeps the answer, so a file is read once
+    const auto quietProbe = [this](const std::string& file,
+                                   std::map<std::string, DetectStreamRez>& probes) -> const DetectStreamRez&
+    {
+        auto cached = probes.find(file);
+        if (cached == probes.end())
+        {
+            struct Quiet
+            {
+                struct NullBuffer final : std::streambuf
+                {
+                    int overflow(const int c) override { return traits_type::not_eof(c); }
+                } null;
+                std::streambuf* out = std::cout.rdbuf(&null);
+                std::streambuf* err = std::cerr.rdbuf(&null);
+                const bool lastMsg = sLastMsg;
+                const int flags = V3_flags;
+                const std::array<unsigned, 6> hdr10 = keptHdr10();
+                const bool wasSilent = traceWarnings::silent;
+                Quiet() { traceWarnings::silent = true; }
+                Quiet(const Quiet&) = delete;
+                Quiet& operator=(const Quiet&) = delete;
+                ~Quiet()
+                {
+                    std::cout.rdbuf(out);
+                    std::cerr.rdbuf(err);
+                    sLastMsg = lastMsg;
+                    V3_flags = flags;
+                    std::copy(hdr10.begin(), hdr10.end(), HDR10_metadata);
+                    traceWarnings::silent = wasSilent;
+                }
+            };
+            DetectStreamRez probe;
+            try
+            {
+                Quiet quiet;
+                probe = DetectStreamReader(m_readManager, file, false);
+            }
+            catch (...)
+            {
+                probe = DetectStreamRez();  // a file it cannot read is left to the rules that follow
+            }
+            cached = probes.emplace(file, std::move(probe)).first;
+        }
+        return cached->second;
+    };
+    // The track of the line in a probe; none where the probe does not answer for it
+    const auto trackOf = [pid](const DetectStreamRez& probe) -> const CheckStreamRez*
+    {
+        if (pid == 0)  // a container without track=: the mux says which track it would take
+            return probe.streams.size() == 1 ? &probe.streams[0] : nullptr;
+        for (const CheckStreamRez& s : probe.streams)
+            if (s.trackID == pid)
+                return &s;
+        return nullptr;  // no track of that number: the mux says so
+    };
+    // Whether a codec that was found is another than the line's: the one rule for a file and for a playlist
+    const int named = joinVideoCodecId(codec);
+    const auto otherThanLine = [&](const CodecInfo& found)
+    {
+        const int foundId = found.codecID == CODEC_V_MPEG4_H264_DEP ? CODEC_V_MPEG4_H264 : found.codecID;
+        const bool otherVideo = named != 0 && foundId != named && isJoinVideoCodecId(foundId);
+        const bool otherSound =
+            named == 0 && strStartWith(found.programName, "A_") && soundLine(found.programName) != soundLine(codec);
+        return otherVideo || otherSound;
+    };
+    const bool codecLine =
+        (named != 0 || strStartWith(codec, "A_")) && fileList.size() > 1 && !SubTrackFilter::isSubTrack(pid);
+    // ** AND IN ONE FORM. ** Sound packed for a digital output in PCM samples is listed under the line name of the
+    // coded sound it holds, and its reader tells the form of a track once, from the start of the first file. Plain
+    // frames joined to packed sound, or packed sound joined to plain frames, were read in the form of the first
+    // file: the sound of the other file was left out or read as noise, and the job ended as done. Such a join stops
+    // here. An A_LPCM line reads every such file as the samples it is stored as, as before.
+    int joinPacked = -1;  // the form of the first file of the join looked at: 1 packed, 0 plain frames
+    size_t joinPackedFile = 0;
+    if (codecLine && mplsInfoList.empty())
         for (size_t i = 0; i < fileList.size(); ++i)
         {
             const std::string file = unquoteStr(trimStr(fileList[i]));
-            auto cached = m_joinProbes.find(file);
-            if (cached == m_joinProbes.end())
-            {
-                struct Quiet
-                {
-                    struct NullBuffer final : std::streambuf
-                    {
-                        int overflow(const int c) override { return traits_type::not_eof(c); }
-                    } null;
-                    std::streambuf* out = std::cout.rdbuf(&null);
-                    std::streambuf* err = std::cerr.rdbuf(&null);
-                    const bool lastMsg = sLastMsg;
-                    const int flags = V3_flags;
-                    const std::array<unsigned, 6> hdr10 = keptHdr10();
-                    const bool wasSilent = traceWarnings::silent;
-                    Quiet() { traceWarnings::silent = true; }
-                    Quiet(const Quiet&) = delete;
-                    Quiet& operator=(const Quiet&) = delete;
-                    ~Quiet()
-                    {
-                        std::cout.rdbuf(out);
-                        std::cerr.rdbuf(err);
-                        sLastMsg = lastMsg;
-                        V3_flags = flags;
-                        std::copy(hdr10.begin(), hdr10.end(), HDR10_metadata);
-                        traceWarnings::silent = wasSilent;
-                    }
-                };
-                DetectStreamRez probe;
-                try
-                {
-                    Quiet quiet;
-                    probe = DetectStreamReader(m_readManager, file, false);
-                }
-                catch (...)
-                {
-                    probe = DetectStreamRez();  // a file it cannot read is left to the rules that follow
-                }
-                cached = m_joinProbes.emplace(file, std::move(probe)).first;
-            }
-            const DetectStreamRez& probe = cached->second;
-            const CheckStreamRez* track = nullptr;
-            if (pid == 0)
-            {
-                if (probe.streams.size() != 1)
-                    continue;  // a container without track=: the mux says which track it would take
-                track = &probe.streams[0];
-            }
-            else
-                for (const CheckStreamRez& s : probe.streams)
-                    if (s.trackID == pid)
-                    {
-                        track = &s;
-                        break;
-                    }
+            const CheckStreamRez* track = trackOf(quietProbe(file, m_joinProbes));
             if (track == nullptr)
-                continue;  // no track of that number: the mux says so
+                continue;
             const CodecInfo& found = track->codecInfo;
-            const int foundId = found.codecID == CODEC_V_MPEG4_H264_DEP ? CODEC_V_MPEG4_H264 : found.codecID;
-            const bool otherVideo = named != 0 && foundId != named && isVideoCodecId(foundId);
-            const bool otherSound =
-                named == 0 && strStartWith(found.programName, "A_") && soundLine(found.programName) != soundLine(codec);
-            if (otherVideo || otherSound)
+            // packed in the PCM of a container, or DTS packed in a WAV: listed as LPCM until such sound was taken out
+            const bool packed = track->streamDescr.find(BurstUnpacker::LISTED) != std::string::npos;
+            const bool storedAsPcm =
+                packed && (track->streamDescr.find(BurstUnpacker::LISTED_IN_PCM) != std::string::npos ||
+                           found.codecID == CODEC_A_DTS);
+            if (!(codec == "A_LPCM" && storedAsPcm) && otherThanLine(found))
                 THROW(ERR_USAGE, "File " << i + 1 << " of the join on the " << codec << " line, " << file
                                          << (pid > 0 ? ", track " + std::to_string(pid) : std::string()) << ", is "
                                          << found.displayName << ", not the codec of the line. Every file of a "
                                          << "join has to hold the codec of its line. Nothing was written.")
+            if (named == 0 && codec != "A_LPCM" && strStartWith(found.programName, "A_"))
+            {
+                if (joinPacked < 0)
+                {
+                    joinPacked = packed ? 1 : 0;
+                    joinPackedFile = i;
+                }
+                else if (packed != (joinPacked == 1))
+                    THROW(ERR_USAGE,
+                          "File " << i + 1 << " of the join on the " << codec << " line, " << file
+                                  << (pid > 0 ? ", track " + std::to_string(pid) : std::string())
+                                  << ", holds its sound "
+                                  << (packed ? "packed for a digital output in PCM samples" : "as plain frames")
+                                  << ", and file " << joinPackedFile + 1 << " holds it "
+                                  << (packed ? "as plain frames" : "packed for a digital output in PCM samples")
+                                  << ". The files of a join have to hold their sound in one form: demux the packed "
+                                  << "sound to a file of its frames first, and join that. Nothing was written.")
+            }
         }
+
+    // ** AND SO DOES EVERY PLAYLIST OF A JOIN, BY ITS STREAM TABLE. ** The table of a playlist names the coding of
+    // every PID of its clips, and a play item whose table contradicts it is left out where the playlist is read. The
+    // playlists of a join were compared neither with one another nor with the line: a playlist whose sound on the PID
+    // of the line is DTS, joined to one where it is AC-3, sent its DTS bytes to the AC-3 reader. The job ended with
+    // "Reading buffer overflow", or with a word on the bytes that could not be used, or, where that playlist was short
+    // against the others, with "Mux successful complete" and a stretch without sound. What the table of each playlist
+    // of a join names for the PID is now held against the line by the rule for files, under the names the readers give
+    // (the ones a listing prints), and the job stops before anything is written.
+    // ** AND THE PLAYLISTS OF A JOIN HOLD ONE KIND OF STREAM ON A TRACK. ** Sound of one line name but of another kind
+    // passes the rule of the line's codec, and a join of transport stream files with it is stopped by the rule of
+    // kinds further down: an E-AC-3 playlist followed by an AC-3 one gave "Mux successful complete" with the times of
+    // the AC-3 part standing still, and a DTS-HD one followed by a DTS one ended with "Reading buffer overflow". The
+    // coding a table names is the type a clip's own table gives the track, so the playlists are compared as files are,
+    // DTS-HD High Resolution against DTS-HD Master Audio too: a playlist of another kind than the first that has the
+    // track stops the job.
+    // ** NO CLIP IS OPENED WHERE THE TABLES ANSWER AND AGREE. ** A table answers with a coding of the list below: the
+    // video and sound read from a disc here, its subtitles and menus. Where the table of a playlist of the join names
+    // the PID, every playlist whose table does not name it, or names it with a coding that is none of the list, is
+    // asked through the one clip its table is of (the play item the playlist is described by): the type that clip's
+    // own table gives the PID is its kind, and its codec where that type is of the list. A line says so before the
+    // clip is opened, once for a clip: the answer is kept for the job, for every line that asks and for a second
+    // reading of the meta file. No other clip answers for a playlist: a clip beside the film, as a short logo before
+    // it, may hold what it likes on a PID the film does not have. A playlist whose clip has no such PID is without
+    // the track and no fault. A clip that cannot be read, and one of another name than a transport stream's (the
+    // .ssif of a 3D playlist read without its .m2ts files), leaves its playlist unjudged; a line says so for the
+    // first.
+    // ** BEFORE THE JOB IS STOPPED, THE DATA IS ASKED. ** A table can name another codec than the clip holds, and the
+    // line of a meta file is named by the data (a listing detects the clips): a right join of playlists whose tables
+    // are wrong would be refused, with no way round. So a playlist that is about to stop the job, and for the rule
+    // of kinds the playlist it is compared with, has that one clip detected quietly, as a file of a join is. Where
+    // the data is of the kind the tables named, or tells none, the job stops; where it is of another kind, the data
+    // is believed, a line says so, and the rules are asked again. A right join costs nothing by this: only a join
+    // about to be refused is read. A table that names the same coding in every playlist while the clips differ is
+    // not found by it.
+    // Not judged: one playlist alone, a PID that no table of the join names (the streams that hang off another
+    // track's entry, as the two views of a stereo subtitle), a line with subTrack=, and a line whose track is read
+    // from other clips than the play items' own (the second view of a 3D playlist).
+    const auto codecOfCoding = [](const StreamType coding) -> const CodecInfo*
+    {
+        switch (coding)
+        {
+        case StreamType::VIDEO_MPEG2:
+            return &mpeg2CodecInfo;
+        case StreamType::VIDEO_H264:
+            return &h264CodecInfo;
+        case StreamType::VIDEO_MVC:
+            return &h264DepCodecInfo;
+        case StreamType::VIDEO_H265:
+            return &hevcCodecInfo;
+        case StreamType::VIDEO_VC1:
+            return &vc1CodecInfo;
+        case StreamType::AUDIO_LPCM:
+            return &lpcmCodecInfo;
+        case StreamType::AUDIO_AC3:
+            return &ac3CodecInfo;
+        case StreamType::AUDIO_EAC3:
+        case StreamType::AUDIO_EAC3_SECONDARY:
+            return &eac3CodecInfo;
+        case StreamType::AUDIO_TRUE_HD:
+            return &trueHDCodecInfo;
+        case StreamType::AUDIO_DTS:
+            return &dtsCodecInfo;
+        case StreamType::AUDIO_DTS_HD:
+        case StreamType::AUDIO_DTS_HD_MA:
+        case StreamType::AUDIO_DTS_HD_SECONDARY:
+            return &dtshdCodecInfo;
+        default:
+            return nullptr;  // none of the video and sound read from a disc here
+        }
+    };
+    // The kind a coding is, in the number a clip's own table gives the reader of the clip (TSDemuxer::getTrackList,
+    // where a text subtitle stream has a number of its own); 0 for a coding that is none of the list
+    const auto kindOfCoding = [&codecOfCoding](const StreamType coding)
+    {
+        if (coding == StreamType::SUB_TGS)
+            return TRACKTYPE_SRT;
+        const bool ofDisc =
+            coding == StreamType::SUB_PGS || coding == StreamType::SUB_IGS || codecOfCoding(coding) != nullptr;
+        return ofDisc ? static_cast<int>(coding) : 0;
+    };
+    // The kind the data of a detected track is, in the same numbers; 0 where the detection tells none of the list
+    const auto kindOfData = [](const CheckStreamRez& track)
+    {
+        const std::string& name = track.codecInfo.displayName;
+        StreamType coding = StreamType::RESERVED;
+        if (name == mpeg2CodecInfo.displayName)
+            coding = StreamType::VIDEO_MPEG2;
+        else if (name == h264CodecInfo.displayName)
+            coding = StreamType::VIDEO_H264;
+        else if (name == h264DepCodecInfo.displayName)
+            coding = StreamType::VIDEO_MVC;
+        else if (name == hevcCodecInfo.displayName)
+            coding = StreamType::VIDEO_H265;
+        else if (name == vc1CodecInfo.displayName)
+            coding = StreamType::VIDEO_VC1;
+        else if (name == lpcmCodecInfo.displayName)
+            coding = StreamType::AUDIO_LPCM;
+        else if (name == ac3CodecInfo.displayName)
+            coding = StreamType::AUDIO_AC3;
+        else if (name == eac3CodecInfo.displayName)
+            coding = track.isSecondary ? StreamType::AUDIO_EAC3_SECONDARY : StreamType::AUDIO_EAC3;
+        else if (name == trueHDCodecInfo.displayName)
+            coding = StreamType::AUDIO_TRUE_HD;
+        else if (name == dtsCodecInfo.displayName)
+            coding = StreamType::AUDIO_DTS;
+        else if (name == dtshdCodecInfo.displayName && track.isSecondary)
+            coding = StreamType::AUDIO_DTS_HD_SECONDARY;
+        else if (name == dtshdCodecInfo.displayName && track.streamDescr.find("DTS Master Audio") != std::string::npos)
+            coding = StreamType::AUDIO_DTS_HD_MA;
+        else if (name == dtshdCodecInfo.displayName &&
+                 track.streamDescr.find("DTS High Resolution") != std::string::npos)
+            coding = StreamType::AUDIO_DTS_HD;
+        return static_cast<int>(coding);
+    };
+    // A kind in the words of a message
+    const auto kindName = [&codecOfCoding](const int kind) -> std::string
+    {
+        if (kind == TRACKTYPE_SRT)
+            return "text subtitles";
+        switch (static_cast<StreamType>(kind))
+        {
+        case StreamType::AUDIO_DTS_HD:
+            return "DTS-HD High Resolution";
+        case StreamType::AUDIO_DTS_HD_MA:
+            return "DTS-HD Master Audio";
+        case StreamType::AUDIO_DTS_HD_SECONDARY:
+            return "DTS-HD as secondary sound";
+        case StreamType::AUDIO_EAC3_SECONDARY:
+            return "E-AC3 (DD+) as secondary sound";
+        case StreamType::SUB_PGS:
+            return "PGS subtitles";
+        case StreamType::SUB_IGS:
+            return "menu graphics";
+        default:
+            break;
+        }
+        if (const CodecInfo* known = codecOfCoding(static_cast<StreamType>(kind)))
+            return known->displayName;
+        return "stream type " + std::to_string(kind);
+    };
+    size_t clipsOfPlaylists = 0;
+    for (const MPLSParser& mpls : mplsInfoList) clipsOfPlaylists += mpls.m_playItems.size();
+    const bool playlistJoin = mplsInfoList.size() > 1 && lineFiles.size() == mplsInfoList.size() && pid > 0 &&
+                              !isSubStream && clipsOfPlaylists == fileList.size();
+    if (playlistJoin && fileList.size() > 1 && !SubTrackFilter::isSubTrack(pid))
+    {
+        enum class By
+        {
+            Nothing,
+            PlaylistTable,
+            ClipTable,
+            ClipData
+        };
+        struct PlaylistAnswer
+        {
+            std::string clip;        // the clip of the play item whose table describes the playlist
+            CodecInfo codec;         // what the playlist holds on the PID; codecID 0: no answer
+            int kind = 0;            // the kind of stream on the PID; 0: no answer
+            By by = By::Nothing;     // what gave the answer
+            bool dataAsked = false;  // the clip was detected
+        };
+        std::vector<PlaylistAnswer> answers(mplsInfoList.size());
+        const auto playlistName = [&lineFiles](const size_t k) { return unquoteStr(trimStr(lineFiles[k])); };
+        bool tableNames = false;  // the table of a playlist of the join names the PID
+        size_t first = 0;
+        for (size_t k = 0; k < mplsInfoList.size(); first += mplsInfoList[k].m_playItems.size(), ++k)
+        {
+            const MPLSParser& mpls = mplsInfoList[k];
+            if (mpls.m_playItems.empty())
+                continue;
+            PlaylistAnswer& answer = answers[k];
+            const size_t item = (std::min)(mpls.chosenStnItem(), mpls.m_playItems.size() - 1);
+            answer.clip = unquoteStr(trimStr(fileList[first + item]));
+            const MPLSStreamInfo entry = mpls.getStreamByPID(pid);
+            if (entry.streamPID == 0)
+                continue;
+            tableNames = true;
+            answer.kind = kindOfCoding(entry.stream_coding_type);
+            if (answer.kind != 0)
+                answer.by = By::PlaylistTable;
+            if (const CodecInfo* byTable = codecOfCoding(entry.stream_coding_type))
+                answer.codec = *byTable;
+        }
+        // the types a clip's own table gives its PIDs, kept for the whole job
+        static std::map<std::string, std::map<int32_t, int>> clipTypes;
+        for (size_t k = 0; tableNames && k < mplsInfoList.size(); ++k)
+        {
+            PlaylistAnswer& answer = answers[k];
+            if (answer.kind != 0 || answer.clip.empty())
+                continue;
+            auto known = clipTypes.find(answer.clip);
+            if (known == clipTypes.end())
+            {
+                std::map<int32_t, int> types;
+                const std::string ext = strToUpperCase(extractFileExt(answer.clip));
+                if (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T")
+                {
+                    if (!m_quiet)
+                        LTRACE(LT_INFO, 2,
+                               "The stream table of playlist " << k + 1 << " of the join, " << playlistName(k)
+                                                               << ", does not tell what track " << pid
+                                                               << " is: its clip " << answer.clip << " is looked at.");
+                    try
+                    {
+                        TSDemuxer probe(m_readManager, "");
+                        probe.openFile(answer.clip);
+                        std::map<int32_t, TrackInfo> tracks;
+                        probe.getTrackList(tracks);
+                        for (const auto& [id, info] : tracks) types[id] = info.m_trackType;
+                    }
+                    catch (...)
+                    {
+                        types.clear();
+                    }
+                    // no rule follows for a playlist: the mux reads the clip as it is
+                    if (types.empty() && !m_quiet)
+                        LTRACE(LT_INFO, 2,
+                               "The clip could not be read for it: playlist " << k + 1 << " of the join is not judged "
+                                                                              << "on its tracks.");
+                }
+                known = clipTypes.emplace(answer.clip, std::move(types)).first;
+            }
+            const auto type = known->second.find(pid);
+            if (type == known->second.end() || type->second == 0)
+                continue;
+            answer.kind = type->second;
+            answer.by = By::ClipTable;
+            if (const CodecInfo* byClip = codecOfCoding(static_cast<StreamType>(type->second)))
+                answer.codec = *byClip;
+        }
+        // The data of the one clip of a playlist, asked once a line; true where it is of another kind than the
+        // tables named and is now the answer
+        static std::map<std::string, DetectStreamRez> clipProbes;  // kept for a second reading of the meta file
+        const auto askData = [&](const size_t k)
+        {
+            PlaylistAnswer& answer = answers[k];
+            if (answer.dataAsked || answer.clip.empty())
+                return false;
+            answer.dataAsked = true;
+            const CheckStreamRez* track = trackOf(quietProbe(answer.clip, clipProbes));
+            const int data = track == nullptr ? 0 : kindOfData(*track);
+            if (data == 0)
+                return false;
+            const bool same = data == answer.kind;
+            if (!same && !m_quiet)
+                LTRACE(LT_INFO, 2,
+                       "The tables of playlist " << k + 1 << " of the join, " << playlistName(k) << ", name track "
+                                                 << pid << " as " << kindName(answer.kind) << ", but its clip "
+                                                 << answer.clip << " holds " << kindName(data)
+                                                 << ": the clip is believed.");
+            answer.kind = data;
+            answer.codec = track->codecInfo;
+            answer.by = By::ClipData;
+            return !same;
+        };
+        const auto where = [&answers](const size_t k)
+        {
+            const PlaylistAnswer& answer = answers[k];
+            return answer.by == By::ClipData    ? " in its clip " + answer.clip
+                   : answer.by == By::ClipTable ? " by the table of its clip " + answer.clip
+                                                : std::string(" by its stream table");
+        };
+        for (bool again = true; again;)
+        {
+            again = false;
+            for (size_t k = 0; codecLine && !again && k < mplsInfoList.size(); ++k)
+                if (answers[k].codec.codecID != 0 && otherThanLine(answers[k].codec))
+                {
+                    if (askData(k))
+                        again = true;
+                    else
+                        THROW(ERR_USAGE, "Playlist " << k + 1 << " of the join on the " << codec << " line, "
+                                                     << playlistName(k) << ", track " << pid << ", is "
+                                                     << answers[k].codec.displayName << where(k)
+                                                     << ", not the codec of the line. Every playlist of a join has to "
+                                                     << "hold the codec of its line. Nothing was written.")
+                }
+            size_t firstWith = 0;  // the first playlist that has the track
+            for (size_t k = 0; !again && k < mplsInfoList.size(); ++k)
+            {
+                if (answers[k].kind == 0)
+                    continue;
+                if (answers[firstWith].kind == 0)
+                    firstWith = k;
+                else if (answers[k].kind != answers[firstWith].kind)
+                {
+                    const bool firstOther = askData(firstWith);
+                    if (askData(k) || firstOther)
+                        again = true;
+                    else
+                        THROW(ERR_USAGE, "Playlist " << k + 1 << " of the join, " << playlistName(k) << ", has "
+                                                     << kindName(answers[k].kind) << " on track " << pid << where(k)
+                                                     << ", and playlist " << firstWith + 1 << " of the join has "
+                                                     << kindName(answers[firstWith].kind) << where(firstWith)
+                                                     << ". Every playlist of a join has to hold the same kind of "
+                                                     << "stream on a track. Nothing was written.")
+                }
+            }
+        }
+    }
 
     map<string, string> readerParams = addParams;
     bool fpsFromPulldown = false;
@@ -3224,7 +4090,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     if (codecReader == nullptr && m_matroskaOutput == 1 && codec == "S_TEXT/UTF8" && addParams.count("keep-text") &&
         addParams.count("keep-textst") && pid >= 0x1800 && pid <= 0x18FF && !fileList.empty())
     {
-        const std::string first = unquoteStr(trimStr(fileList[0]));
+        const std::string first = probedJoinFile(fileList);
         const std::string ext = strToUpperCase(extractFileExt(first));
         if (ext == "M2TS" || ext == "MTS" || ext == "TS" || ext == "M2T")
         {
@@ -3266,18 +4132,33 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                   "ARIB captions can only go into a Matroska file: a disc, a TS, a WebM file and a demux "
                   "have no form for them. Leave track "
                       << pid << " out, or mux to .mkv. Nothing was written.")
-        const std::string first = unquoteStr(trimStr(fileList[0]));
-        TSDemuxer probe(m_readManager, "");
-        probe.openFile(first);
-        std::map<int32_t, TrackInfo> tracks;
-        probe.getTrackList(tracks);
-        const auto track = tracks.find(pid);
-        if (track == tracks.end() || !probe.isAribPid(pid))
+        // in the first file of the join with data whose program map lists the captions (a join whose first file has
+        // none is refused by the check of the join's tracks all the same)
+        const std::string first = probedJoinFile(fileList);
+        int id = -1, tag = -1;
+        for (size_t at = joinFileWithData(fileList); id < 0 && at < fileList.size(); ++at)
+        {
+            const std::string name = unquoteStr(trimStr(fileList[at]));
+            if (name != first && (TSDemuxer::isStreamFile(name) || TSDemuxer::isEmptyJoinFile(name)))
+            {
+                if (TSDemuxer::isStreamFile(name))
+                    break;
+                continue;
+            }
+            TSDemuxer probe(m_readManager, "");
+            probe.openFile(name);
+            std::map<int32_t, TrackInfo> tracks;
+            probe.getTrackList(tracks);
+            const auto track = tracks.find(pid);
+            if (track == tracks.end() || !probe.isAribPid(pid))
+                continue;
+            id = track->second.m_dataComponentId;
+            // A file without a PAT has no PMT to give the component tag of its captions: they get 0x30, the tag of
+            // the first caption stream of a service (ARIB TR-B14), which is what such a track nearly always is
+            tag = probe.tracksFromPesHeaders() ? 0x30 : track->second.m_componentTag;
+        }
+        if (id < 0)
             THROW(ERR_SOURCE, "Track " << pid << " of " << first << " holds no ARIB captions. Nothing was written.")
-        const int id = track->second.m_dataComponentId;
-        // A file without a PAT has no PMT to give the component tag of its captions: they get 0x30, the tag of the
-        // first caption stream of a service (ARIB TR-B14), which is what such a track nearly always is
-        const int tag = probe.tracksFromPesHeaders() ? 0x30 : track->second.m_componentTag;
         codecReader = new MatroskaCopyStreamReader(
             aribCodecInfo.programName,
             {static_cast<uint8_t>(tag), static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id)}, {}, 0);
@@ -3390,9 +4271,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                             "the subtitles of track " + std::to_string(pid) + " of " + unquoteStr(fileList[0]),
                             static_cast<uint16_t>(videoWidth), static_cast<uint16_t>(videoHeight), drawing.fps);
                     // A fonts-dir that is not there, as a mistyped name, was passed over without a word
-                    if (std::error_code ec; !drawing.fontsDir.empty() &&
-                                            !std::filesystem::is_directory(
-                                                std::u8string(drawing.fontsDir.begin(), drawing.fontsDir.end()), ec))
+                    if (std::error_code ec;
+                        !drawing.fontsDir.empty() && !std::filesystem::is_directory(pathOfName(drawing.fontsDir), ec))
                         LTRACE(LT_WARN, 2,
                                "Warning: fonts-dir names " << drawing.fontsDir
                                                            << ", which is not a folder. The track is drawn with the "
@@ -3711,7 +4591,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             if (value > 0)
                 streamInfo.m_lastDTS = value;
             timeShiftGiven = true;
-            LTRACE(LT_INFO, 2, "Applying delay " << delayMs << " ms taken from the file name");
+            LTRACE(LT_INFO, 2,
+                   "Applying delay " << delayMs << " ms taken from the file name " << unquoteStr(trimStr(fileList[0])));
         }
     }
     // save-srt writes the subtitles at the times of their pictures, which the timeshift moves
@@ -3739,7 +4620,9 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     {
         streamInfo.m_addParams["default"] = "forced";
         streamInfo.m_addParams["defaultfromname"] = "";  // given way to a default= on another subtitle line
-        LTRACE(LT_INFO, 2, "Marking this subtitle as the forced track, taken from the file name");
+        LTRACE(
+            LT_INFO, 2,
+            "Marking this subtitle as the forced track, taken from the file name " << unquoteStr(trimStr(fileList[0])));
     }
     // With default= given, the name still says what the track is: a Matroska output marks it forced (FlagForced)
     // unless forced= says otherwise. The window writes default=all for the subtitle chosen as the default one, and
@@ -3799,7 +4682,11 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         // a name that merely contains three such letters is not mistaken for a tagged one.
         streamInfo.m_lang = langFromFileName(fileList[0]);
         streamInfo.m_langFromName = true;
-        LTRACE(LT_INFO, 2, "Applying language " << streamInfo.m_lang << " taken from the file name");
+        // ** THE LINE NAMES ITS FILE. ** Two raw tracks named ..._eng printed two lines alike, which looked like one
+        // line said twice, and did not say which track each was about (#77)
+        LTRACE(LT_INFO, 2,
+               "Applying language " << streamInfo.m_lang << " taken from the file name "
+                                    << unquoteStr(trimStr(fileList[0])));
     }
     int64_t mergeAc3StartNs = 0;  // where the AC-3 track of merge-ac3-track starts against the TrueHD track
     if (dataReader == &m_containerReader)
@@ -4047,10 +4934,12 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // A clip of a disc named on its own: the listing shows the language of its clip information file, and the mux now
     // takes it too. A disc clip need not name the language in the clip itself (one tsMuxeR wrote does not), so its
     // subtitles went into a Matroska file as und while the listing gave their language.
+    // ** AND SO DOES THE .SSIF FILE OF A 3D CLIP. ** The listing took the language of the clip information for an .ssif
+    // file too, the mux only for .m2ts and .mts: the same track was listed as deu and muxed as und.
     else if (pid > 0 && !SubTrackFilter::isSubTrack(pid) && addParams.find("lang") == addParams.end())
     {
         const std::string ext = strToLowerCase(extractFileExt(unquoteStr(trimStr(fileList[0]))));
-        if (ext == "m2ts" || ext == "mts")
+        if (ext == "m2ts" || ext == "mts" || ext == "ssif")
             takeClipInfoLang(".");
     }
     // A join: every Matroska, MP4 or transport stream file of it is asked whether it has the track, as a single file
@@ -4253,17 +5142,85 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         }
     }
     int64_t tsStart = 0;  // 90 kHz ticks
+    // the file the start is measured in
+    std::string startFile = fileList.empty() ? std::string() : unquoteStr(trimStr(fileList[0]));
     bool tsStartKnown = false;
-    bool tsStartOfFile = false;  // measured against the first track of a file without video
+    bool tsStartOfFile = false;      // measured against the first track of a file without video
+    bool tsStartOfProgram = false;   // or of a program whose video is not read, in a file with video
+    bool tsStartOfItsVideo = false;  // against the video of its own program, not the first one of the file
+    bool tsStartOfItsSound = false;  // against the earliest sound of a program without video, in a file with video
+
+    // against the first picture of this later file of the join (tsSoundBeforePicture): the start against that picture,
+    // and where the join lays it
+    std::string startVideoFile;
+    int64_t startAgainstPicture = 0;
+    int64_t startPictureLaid = 0;
     if (!timeShiftGiven && pid > 0 && !codec.empty() && codec[0] == 'A' && !fileList.empty() &&
         streamInfo.m_addParams.find("srcstartdelay") == streamInfo.m_addParams.end() &&
         !(anyPart && !clipParts.empty() && clipParts[0].startCut))
     {
-        const std::string first = unquoteStr(trimStr(fileList[0]));
+        // ** IN THE FIRST FILE OF A JOIN THAT HAS DATA. ** The start of the sound against its picture was measured in
+        // the first file of the join: where that is an empty file, which the reader steps over, nothing was measured,
+        // and the sound of a recording whose sound is sent ahead of its picture came late by that lead, 1.6 s.
+        // ** AND IN THE FIRST ONE THAT HOLDS THE TRACK. ** A first file with data but without the track or a video (a
+        // file of the subtitles alone) measured nothing as well, and the sound came 1.6 s late all the same. The start
+        // is measured in the next file then. Nothing is measured in a pipe or a device that a later name of the join
+        // is: it would be read here, and its data would be lost to the mux.
+        std::string& first = startFile;
+        size_t at = joinFileWithData(fileList);
+        first = unquoteStr(trimStr(fileList[at]));
+        const auto isTs = [](const std::string& name)
+        {
+            const std::string e = strToUpperCase(extractFileExt(name));
+            return e == "TS" || e == "M2TS" || e == "MTS" || e == "M2T" || e == "SSIF";
+        };
         const std::string ext = strToUpperCase(extractFileExt(first));
-        if (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T" || ext == "SSIF")
-            tsStart = tsTrackStart(m_readManager, first, SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid,
-                                   &tsStartKnown, &tsStartOfFile);
+        if (at > 0 && TSDemuxer::isStreamFile(first))
+        {
+            // nothing measured
+        }
+        else if (isTs(first))
+            for (;;)
+            {
+                bool holds = true;
+                // what a file before said of itself goes with it
+                tsStartOfFile = tsStartOfProgram = tsStartOfItsVideo = tsStartOfItsSound = false;
+                tsStart =
+                    tsTrackStart(m_readManager, first, SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid, &tsStartKnown,
+                                 &tsStartOfFile, &tsStartOfProgram, &tsStartOfItsVideo, &tsStartOfItsSound, &holds);
+                // a file of the sound alone: against the first picture of a later file, where its sound runs on
+                if (holds && tsStartOfFile && !tsStartOfProgram && at + 1 < fileList.size())
+                {
+                    std::vector<std::string> names{first};
+                    for (size_t later = joinFileWithData(fileList, at + 1); later < fileList.size() && later > at;
+                         later = joinFileWithData(fileList, later + 1))
+                    {
+                        const std::string name = unquoteStr(trimStr(fileList[later]));
+                        if (!isTs(name) || TSDemuxer::isStreamFile(name) || TSDemuxer::isEmptyJoinFile(name))
+                            break;
+                        names.push_back(name);
+                        if (later + 1 >= fileList.size())
+                            break;
+                    }
+                    int64_t across = 0;
+                    if (names.size() > 1 &&
+                        tsSoundBeforePicture(m_readManager, names, SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid,
+                                             across, startAgainstPicture, startPictureLaid, startVideoFile))
+                    {
+                        tsStart = across;
+                        tsStartKnown = true;
+                        tsStartOfFile = false;
+                    }
+                }
+                const size_t next = holds ? fileList.size() : joinFileWithData(fileList, at + 1);
+                if (next >= fileList.size())
+                    break;
+                const std::string name = unquoteStr(trimStr(fileList[next]));
+                if (!isTs(name) || TSDemuxer::isStreamFile(name))
+                    break;
+                at = next;
+                first = name;
+            }
         else if ((ext == "VOB" || ext == "MPG" || ext == "MPEG" || ext == "M2P" || ext == "EVO" || ext == "VRO" ||
                   ext == "PS" || ext == "MOD") &&
                  !SubTrackFilter::isSubTrack(pid))
@@ -4285,13 +5242,29 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 streamInfo.m_timeShift += ticks;
                 if (streamInfo.m_timeShift > 0)
                     streamInfo.m_lastDTS = FFMAX(streamInfo.m_lastDTS, streamInfo.m_timeShift);
-                LTRACE(LT_INFO, 2,
-                       "Track " << pid << " of " << unquoteStr(fileList[0]) << " starts "
-                                << doubleToStr(static_cast<double>(ns > 0 ? ns : -ns) / 1e6, 3) << " ms "
-                                << (ns > 0 ? "after" : "before")
-                                << (tsStartOfFile ? " the earliest sound of its program (the file has no video)"
-                                                  : " the first video track of the file")
-                                << ", so its times are moved by that much.");
+                const auto msText = [](const int64_t t)
+                { return doubleToStr(static_cast<double>(t > 0 ? t : -t) / 90.0, 3) + " ms"; };
+                if (!startVideoFile.empty())
+                    LTRACE(LT_INFO, 2,
+                           "Track " << pid << " of " << startFile << " starts " << msText(startAgainstPicture)
+                                    << (startAgainstPicture > 0 ? " after" : " before") << " the first video track of "
+                                    << startVideoFile
+                                    << ", the first file of the join with a picture, on one clock with it. The join "
+                                       "lays that picture "
+                                    << msText(startPictureLaid) << " after the start of " << startFile
+                                    << ", so the times of the track are moved " << (tsStart > 0 ? "on" : "back")
+                                    << " by " << msText(tsStart) << ".");
+                else
+                    LTRACE(LT_INFO, 2,
+                           "Track " << pid << " of " << startFile << " starts "
+                                    << doubleToStr(static_cast<double>(ns > 0 ? ns : -ns) / 1e6, 3) << " ms "
+                                    << (ns > 0 ? "after" : "before")
+                                    << (tsStartOfProgram ? " the earliest sound of its program (its video is not read)"
+                                        : tsStartOfFile  ? " the earliest sound of its program (the file has no video)"
+                                        : tsStartOfItsSound ? " the earliest sound of its program (it has no video)"
+                                        : tsStartOfItsVideo ? " the first video track of its program"
+                                                            : " the first video track of the file")
+                                    << ", so its times are moved by that much.");
             }
         }
     if (mp4EditStart)
@@ -4635,6 +5608,22 @@ static std::vector<AVChapter> joinedMatroskaChapters(const BufferedReaderManager
     return chapters;
 }
 
+// The cache of playlists (m_mplsStreamMap) holds each playlist cut by itself under its name, as the line names it,
+// the same as read under uncutKey, and the playlists of a line that joins playlists that go on from each other in one
+// clip, cut together, under joinKey (cutJoin). No file name holds a line break.
+static string uncutKey(const string& playlist) { return "\n" + playlist; }
+static string joinKey(const string& line) { return line + "\n"; }
+
+// The k-th playlist of a line as it is muxed: cut together with the others of a join, or by itself
+static const MPLSParser* linePlaylist(const MPLSCache& cache, const string& line, const size_t k,
+                                      const string& playlist)
+{
+    auto it = cache.find(joinKey(line) + std::to_string(k));
+    if (it == cache.end())
+        it = cache.find(playlist);
+    return it == cache.end() ? nullptr : &it->second;
+}
+
 std::vector<AVChapter> METADemuxer::getChapters()
 {
     // A Blu-ray playlist keeps its chapters as playlist marks rather than in any demuxer, so it
@@ -4652,14 +5641,15 @@ std::vector<AVChapter> METADemuxer::getChapters()
     {
         std::vector<AVChapter> chapters;
         int64_t playItemOffset = 0;
-        for (const std::string& playlist : splitQuotedStr(stream.m_fullStreamName.c_str(), '+'))
+        const std::vector<std::string> playlists = splitQuotedStr(stream.m_fullStreamName.c_str(), '+');
+        for (size_t k = 0; k < playlists.size(); ++k)
         {
             // The same split getMplsInfo used to fill the cache, so a playlist is found under the
             // name it was stored with. A line that names anything else is not a playlist line.
-            const auto cached = m_mplsStreamMap.find(playlist);
-            if (cached == m_mplsStreamMap.end())
+            const MPLSParser* cached = linePlaylist(m_mplsStreamMap, stream.m_fullStreamName, k, playlists[k]);
+            if (cached == nullptr)
                 break;
-            const MPLSParser& mpls = cached->second;
+            const MPLSParser& mpls = *cached;
             size_t markIndex = 0;
             for (size_t i = 0; i < mpls.m_playItems.size(); ++i)
             {
@@ -4746,9 +5736,12 @@ static int64_t fileDurationNano(const BufferedReaderManager& readManager, const 
 
 // The share of a transport stream file that the given tracks take, from the packets of 32 windows of 1 MB spread over
 // the file; -1 when the file cannot be read or holds no packets there. pids as the meta gives them: a sub track is the
-// stream of pid >> 16.
-static double transportStreamShare(const std::string& fileName, const std::map<int32_t, DemuxerReadPolicy>& pids)
+// stream of pid >> 16. payload: the part of the file's bytes that are packets, 188/204 for a file of 204-byte packets
+// (below), else 1.
+static double transportStreamShare(const std::string& fileName, const std::map<int32_t, DemuxerReadPolicy>& pids,
+                                   double* payload)
 {
+    *payload = 1.0;
     File file;
     if (!file.open(fileName.c_str(), File::ofRead))
         return -1.0;
@@ -4761,6 +5754,7 @@ static double transportStreamShare(const std::string& fileName, const std::map<i
     std::vector<uint8_t> buf(WINDOW_BYTES);
     int64_t all = 0;
     int64_t kept = 0;
+    int64_t of204 = 0;  // of all, the packets of 204 bytes
     for (int w = 0; w < WINDOW_COUNT; ++w)
     {
         const int64_t pos = fileSize > WINDOW_BYTES ? (fileSize - WINDOW_BYTES) / (WINDOW_COUNT - 1) * w : 0;
@@ -4769,13 +5763,21 @@ static double transportStreamShare(const std::string& fileName, const std::map<i
         const int n = file.read(buf.data(), WINDOW_BYTES);
         if (n <= 0)
             break;
-        // the first sync byte that is followed by two more at the distance of a packet, of 188 or 192 bytes
+        // the first sync byte that is followed by two more at the distance of a packet, of 188, 192 or 204 bytes
         for (int i = 0; i + 2 * 192 < n;)
         {
             int size = 0;
             for (const int ps : {188, 192})
                 if (buf[i] == 0x47 && buf[i + ps] == 0x47 && buf[i + 2 * ps] == 0x47)
                     size = ps;
+            // ** AND OF 204 BYTES. ** A file of 204-byte packets, which is read since 4.0.0, gave only the few sync
+            // bytes that met by chance at 188 or 192: its share was about 1 % of what it is, so a disc was estimated at
+            // 68 KB for 2.8 MB and a --disc-size far too small was taken before the mux. Its packets are counted now,
+            // where neither of the other lengths fits. The 16 bytes after each go to no output (a packet is 188 bytes,
+            // and the 16 are its Reed-Solomon check bytes, RS(204,188)): payload gives the part of the file that is
+            // packets, so the same packets give the estimate they give in a .ts.
+            if (size == 0 && i + 2 * 204 < n && buf[i] == 0x47 && buf[i + 204] == 0x47 && buf[i + 2 * 204] == 0x47)
+                size = 204;
             if (size == 0)
             {
                 ++i;
@@ -4784,6 +5786,7 @@ static double transportStreamShare(const std::string& fileName, const std::map<i
             for (; i + size <= n && buf[i] == 0x47; i += size)
             {
                 ++all;
+                of204 += size == 204 ? 1 : 0;
                 if (wanted.count((buf[i + 1] & 0x1f) << 8 | buf[i + 2]))
                     ++kept;
             }
@@ -4792,6 +5795,8 @@ static double transportStreamShare(const std::string& fileName, const std::map<i
             break;
     }
     file.close();
+    if (all > 0)
+        *payload = 1.0 - 16.0 / 204.0 * static_cast<double>(of204) / static_cast<double>(all);
     return all > 0 ? static_cast<double>(kept) / static_cast<double>(all) : -1.0;
 }
 
@@ -4808,7 +5813,8 @@ int64_t METADemuxer::selectedSourceSize()
         const std::string ext = strToUpperCase(extractFileExt(name));
         if (ext != "TS" && ext != "M2TS" && ext != "MTS" && ext != "M2T")
             continue;
-        const double share = transportStreamShare(name, demuxerData.m_pids);
+        double payload = 1.0;
+        const double share = transportStreamShare(name, demuxerData.m_pids, &payload);
         if (share < 0)
             continue;
         int64_t fileSize = 0;
@@ -4817,8 +5823,9 @@ int64_t METADemuxer::selectedSourceSize()
             file.size(&fileSize);
             file.close();
         }
-        // a tenth more and a point, as the windows are a sample of the file
-        const double keep = (std::min)(1.0, share * 1.1 + 0.01);
+        // a tenth more and a point, as the windows are a sample of the file; of a file of 204-byte packets the packets
+        // only (payload)
+        const double keep = (std::min)(1.0, share * 1.1 + 0.01) * payload;
         size -= static_cast<int64_t>(static_cast<double>(fileSize) * (1.0 - keep));
     }
     return (std::max)(int64_t{0}, size);
@@ -4831,19 +5838,20 @@ int64_t METADemuxer::statedDurationNano(const bool sumJoins)
     for (const StreamInfo& stream : m_codecInfo)
     {
         int64_t ticks = 0;  // 45 kHz, as in getChapters
-        for (const std::string& playlist : splitQuotedStr(stream.m_fullStreamName.c_str(), '+'))
+        const std::vector<std::string> playlists = splitQuotedStr(stream.m_fullStreamName.c_str(), '+');
+        for (size_t k = 0; k < playlists.size(); ++k)
         {
-            const auto cached = m_mplsStreamMap.find(playlist);
-            if (cached == m_mplsStreamMap.end())
+            const MPLSParser* cached = linePlaylist(m_mplsStreamMap, stream.m_fullStreamName, k, playlists[k]);
+            if (cached == nullptr)
                 break;
-            for (const auto& item : cached->second.m_playItems)
-                ticks += static_cast<int64_t>(item.OUT_time) - item.IN_time;
+            for (const auto& item : cached->m_playItems) ticks += static_cast<int64_t>(item.OUT_time) - item.IN_time;
         }
         longest = (std::max)(longest, static_cast<int64_t>(ticks * 1000000000LL / 45000LL));
         // A join of files ("a.mkv"+"b.mkv") plays them one after the other, so its length is the sum of theirs. Its
         // demuxer, below, has only the first file open and states that file's length: a CBR disc of three joined
-        // files was estimated at a third of its size and reported as fitting before the mux. Asked for by that
-        // estimate only, as each file is opened again for it.
+        // files was estimated at a third of its size and reported as fitting before the mux. Asked for only by that
+        // estimate and the one of a cut, by the chapter count and by the checks of the clock's range where the times
+        // are moved, as each file is opened again for it.
         if (!sumJoins || ticks != 0)
             continue;
         const std::vector<std::string> files = extractFileList(stream.m_fullStreamName);
@@ -5010,6 +6018,9 @@ std::vector<StreamDiscoveryData> METADemuxer::discoverStreams() const
 
         if (demuxer)
         {
+            // its pauses of the sound are said by the mux (DetectStreamReader)
+            if (const auto ts = dynamic_cast<TSDemuxer*>(demuxer.get()))
+                ts->setQuietPauses();
             // Open and demux initial data
             try
             {
@@ -5382,7 +6393,7 @@ const Iso639_1 ISO639_1[] = {
 std::string discSourceHint(const std::string& fileName)
 {
     std::error_code ec;
-    const std::filesystem::path path(std::u8string(fileName.begin(), fileName.end()));
+    const std::filesystem::path path = pathOfName(fileName);
     std::string name = fileName;
     while (!name.empty() && (name.back() == '/' || name.back() == '\\')) name.pop_back();
     // A folder inside a disc image counts as one on the drive.
@@ -5409,7 +6420,7 @@ std::string discSourceHint(const std::string& fileName)
         return "it is a folder. Give a file as the source";
     }
     if (!inImage && strToLowerCase(extractFileExt(name)) == "iso" &&
-        std::filesystem::is_regular_file(std::u8string(name.begin(), name.end()), ec))
+        std::filesystem::is_regular_file(pathOfName(name), ec))
     {
         // An image is read where the path goes on inside it.
         if (discImage::isDir(name + "/BDMV"))
@@ -5429,7 +6440,7 @@ std::string discSourceHint(const std::string& fileName)
 std::string openFailureReason(const std::string& fileName)
 {
     std::error_code ec;
-    const std::filesystem::path path(std::u8string(fileName.begin(), fileName.end()));
+    const std::filesystem::path path = pathOfName(fileName);
     if (discImage::isInside(fileName))
         return discImage::isDir(fileName) ? " (" + discSourceHint(fileName) + ")"
                                           : " (the disc image has no such file)";
@@ -5580,8 +6591,9 @@ static void warnKindMismatch(const std::string& fileName, const int trackId, con
     const bool video = strStartWith(program, "V_");
     if (!(declared == DeclaredKind::Sound && video) && !(declared == DeclaredKind::Video && sound))
         return;
+    // Said once per file and track; a quiet look at the file says nothing and does not use the once up
     static std::set<std::pair<std::string, int>> said;
-    if (!said.insert({fileName, trackId}).second)
+    if (traceWarnings::silent || !said.insert({fileName, trackId}).second)
         return;
     std::ostringstream how;
     if (const auto id = track.m_srcParams.find("srccodecid"); id != track.m_srcParams.end() && !id->second.empty())
@@ -5678,6 +6690,12 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
 
         if (const auto ts = dynamic_cast<TSDemuxer*>(demuxer.get()))
             ts->setLaterFiles(laterFiles);
+        // ** A PAUSE OF THE SOUND IS SAID ONCE, OF A TRACK THE MUX TAKES. ** The look a mux job takes at a TS reads
+        // every track of the file, and said the pauses of the sound of tracks the job does not take, and the first
+        // pause of a track it takes once more before the mux said it. Only the mux says them now; a listing of the
+        // file says them as before.
+        if (const auto ts = dynamic_cast<TSDemuxer*>(demuxer.get()); ts && metaDemuxersOpen > 0)
+            ts->setQuietPauses();
         demuxer->openFile(fileName);
         int64_t discardedSize = 0;
         DemuxedData demuxedData;
@@ -5728,14 +6746,16 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
         readLateTracks(demuxer.get(), demuxedData, acceptedPidMap, discardedSize);
         // The Stream delay of the sound is taken against the picture the video reader shows first, as the mux takes it
         // (tsTrackStart): an HEVC stream that begins with a random access picture is timed from that picture
+        // ** EACH PROGRAM BY ITS OWN VIDEO. ** Of a multiplex the rule was taken from the first video of the file, and
+        // the sound of an HEVC program beside an H.264 one was listed against its first picture shown, not its first
+        // PES, as the mux places it. Each video track is asked now, and a track's delay takes the rule of the video
+        // of its own program (TSDemuxer::getTrackDelay).
         if (auto* ts = dynamic_cast<TSDemuxer*>(demuxer.get()))
-        {
-            const auto video = acceptedPidMap.find(ts->firstVideoPid());
-            const auto data = demuxedData.find(ts->firstVideoPid());
-            ts->setVideoTimedFromFirstPes(video != acceptedPidMap.end() &&
-                                          video->second.m_trackType == static_cast<int>(StreamType::VIDEO_H265) &&
-                                          data != demuxedData.end() && hevcStartsAtRandomAccess(data->second) == 1);
-        }
+            for (const auto& [videoPid, video] : acceptedPidMap)
+                if (const auto data = demuxedData.find(videoPid);
+                    video.m_trackType == static_cast<int>(StreamType::VIDEO_H265) && data != demuxedData.end() &&
+                    hevcStartsAtRandomAccess(data->second) == 1)
+                    ts->setVideoTimedFromFirstPes(videoPid);
 
         for (auto& itr : demuxedData)
         {
@@ -5760,6 +6780,57 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
                 av1.setDeclaredAv1(true);
                 av1.setBareTrack(!acceptedPidMap[itr.first].m_av1Declared);
                 trackRez = av1.checkStream(vect.data(), static_cast<int>(vect.size()));
+            }
+            // ** CODED SOUND IN THE PCM OF A CONTAINER IS LISTED AS WHAT IT IS. ** AC-3, E-AC-3 or DTS packed for a
+            // digital output, as a capture of S/PDIF or HDMI holds it, in the PCM of a Matroska or MP4 file (handed on
+            // in the form of a WAV) or in the LPCM track of an M2TS, was listed as LPCM and muxed as such, which plays
+            // as noise, with a warning. It is listed as the coded sound it holds, from its frames, as from a WAV file,
+            // and the reader of a mux takes the frames out of the bursts (BurstUnpacker).
+            if (!trackRez.codecInfo.codecID && vect.size() >= 64)
+            {
+                const int size = static_cast<int>(vect.size());
+                const bool wavTrack = (containerType == AbstractStreamReader::ContainerType::ctMKV ||
+                                       containerType == AbstractStreamReader::ContainerType::ctMOV) &&
+                                      memcmp(vect.data(), "RIFF", 4) == 0;
+                const bool lpcmTrack =
+                    dynamic_cast<TSDemuxer*>(demuxer.get()) &&
+                    acceptedPidMap[itr.first].m_trackType == static_cast<int>(StreamType::AUDIO_LPCM);
+                std::vector<uint8_t> samples, frames;
+                for (const auto codec : {BurstUnpacker::Codec::ac3, BurstUnpacker::Codec::dts})
+                {
+                    int wavData = 0;
+                    if (wavTrack && BurstUnpacker::wavForm(vect.data(), size, wavData, nullptr, codec) ==
+                                        BurstUnpacker::WavForm::bursts)
+                        samples.assign(vect.data() + wavData, vect.data() + vect.size());
+                    else if (lpcmTrack && BurstUnpacker::lpcmBurstsAt(vect.data(), size, codec))
+                    {
+                        std::vector<uint8_t> lpcm(vect.data(), vect.data() + vect.size());
+                        BurstUnpacker::lpcmToWav(lpcm, samples, false);
+                    }
+                    if (samples.empty())
+                        continue;
+                    BurstUnpacker::unpackBursts(samples, frames, false, nullptr, codec);
+                    break;
+                }
+                if (!frames.empty())
+                {
+                    CheckStreamRez coded;
+                    try
+                    {
+                        coded = detectTrackReader(frames.data(), static_cast<int>(frames.size()),
+                                                  AbstractStreamReader::ContainerType::ctNone, 0, 0);
+                    }
+                    catch (const VodCoreException&)
+                    {
+                        // not read as frames: listed as the PCM it is handed on as, below
+                    }
+                    if (coded.codecInfo.codecID == CODEC_A_AC3 || coded.codecInfo.codecID == CODEC_A_EAC3 ||
+                        coded.codecInfo.codecID == CODEC_A_DTS)
+                    {
+                        trackRez = coded;
+                        trackRez.streamDescr += std::string(" ") + BurstUnpacker::LISTED_IN_PCM;
+                    }
+                }
             }
             // ** ONE PCM TRACK THAT CANNOT BE READ DOES NOT END THE LISTING. ** An LPCM track the reader refuses, as
             // one of a DVD at 44.1 or 32 kHz, ended the listing of the whole file with the reader's message, and no
@@ -5849,6 +6920,8 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
                     trackRez.codecInfo = CodecInfo();
                     trackRez.streamDescr.clear();
                 }
+                if (const auto why = srcParams.find("srcleftout"); why != srcParams.end())
+                    trackRez.leftOut = why->second;
             }
             // ASS, SSA and WebVTT from a Matroska file go through the SRT reader, which called every one of them
             // "SRT text subtitles". The listing names what the file holds. Stream type and Stream ID stay SRT and
@@ -6017,25 +7090,52 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
             containerType == AbstractStreamReader::ContainerType::ctLPCM && len > 0
                 ? DTSStreamReader::wordFormAt(tmpBuffer.get(), tmpBuffer.get() + len)
                 : DTSStreamReader::WordForm::unknown;
-        using WavAc3 = AC3StreamReader::WavForm;
+        using WavAc3 = BurstUnpacker::WavForm;
         int wavData = 0;
         const WavAc3 wavAc3 = containerType == AbstractStreamReader::ContainerType::ctLPCM && len > 0 &&
                                       wavDts == DTSStreamReader::WordForm::unknown
-                                  ? AC3StreamReader::wavForm(tmpBuffer.get(), len, wavData)
+                                  ? BurstUnpacker::wavForm(tmpBuffer.get(), len, wavData)
                                   : WavAc3::none;
         CheckStreamRez trackRez;
-        if (wavAc3 == WavAc3::bursts)
+        // ** DTS PACKED FOR A DIGITAL OUTPUT INSIDE A WAV. ** A WAVE file whose samples hold DTS in bursts, as a
+        // capture of S/PDIF or HDMI holds it, was listed as LPCM and muxed as such, which plays as noise: only AC-3
+        // and E-AC-3 were taken out of bursts. It is listed as the DTS it holds, from its frames, as the reader of a
+        // mux reads it.
+        CheckStreamRez packedDts;
+        if (int dtsData = 0;
+            wavAc3 == WavAc3::none && containerType == AbstractStreamReader::ContainerType::ctLPCM && len > 0 &&
+            BurstUnpacker::wavForm(tmpBuffer.get(), len, dtsData, nullptr, BurstUnpacker::Codec::dts) == WavAc3::bursts)
+        {
+            std::vector<uint8_t> in(tmpBuffer.get() + dtsData, tmpBuffer.get() + len), frames;
+            BurstUnpacker::unpackBursts(in, frames, false, nullptr, BurstUnpacker::Codec::dts);
+            try
+            {
+                packedDts = detectTrackReader(frames.data(), static_cast<int>(frames.size()),
+                                              AbstractStreamReader::ContainerType::ctNone, 0, 0);
+            }
+            catch (const VodCoreException&)
+            {
+                // not read as frames: listed as the samples it is stored as, below
+            }
+        }
+        const bool wavDtsBursts = packedDts.codecInfo.codecID == CODEC_A_DTS;
+        if (wavDtsBursts)
+        {
+            trackRez = packedDts;
+            trackRez.streamDescr += std::string(" ") + BurstUnpacker::LISTED_IN_WAV;
+        }
+        else if (wavAc3 == WavAc3::bursts)
         {
             // listed as the reader of a mux reads it: its frames, taken out of the bursts
             std::vector<uint8_t> in(tmpBuffer.get() + wavData, tmpBuffer.get() + len), frames;
-            AC3StreamReader::unpackBursts(in, frames, false);
+            BurstUnpacker::unpackBursts(in, frames, false);
             trackRez = detectTrackReader(frames.data(), static_cast<int>(frames.size()),
                                          AbstractStreamReader::ContainerType::ctNone, 0, 0);
             if (trackRez.codecInfo.programName.empty())
                 THROW(ERR_SOURCE, fileName << " holds coded sound packed for a digital audio output (IEC 61937) in "
                                            << "the samples of a WAVE file, and its frames could not be read as AC-3 "
                                            << "or E-AC-3. Read as samples it would be noise.")
-            trackRez.streamDescr += " (packed for a digital output, in a WAV)";
+            trackRez.streamDescr += std::string(" ") + BurstUnpacker::LISTED_IN_WAV;
         }
         else if (wavAc3 == WavAc3::frames)
             trackRez = detectTrackReader(tmpBuffer.get() + wavData, len - wavData,
@@ -6049,7 +7149,8 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
         // DTS in 16-bit little-endian words, or 14 bits to a word, as on a DTS music CD: listed as the reader of a mux
         // reads it, in 16-bit big-endian words. A little-endian stream was "Can't detect stream type", and a 14-bit one
         // was listed but muxed as it was.
-        if (len > 0 && (trackRez.codecInfo.programName.empty() || trackRez.codecInfo.codecID == CODEC_A_DTS))
+        if (len > 0 && !wavDtsBursts &&
+            (trackRez.codecInfo.programName.empty() || trackRez.codecInfo.codecID == CODEC_A_DTS))
             if (const auto form = DTSStreamReader::wordFormAt(tmpBuffer.get(), tmpBuffer.get() + len);
                 form != DTSStreamReader::WordForm::unknown && form != DTSStreamReader::WordForm::be16)
             {
@@ -6669,8 +7770,8 @@ static int pipNumber(const std::string& name, const std::string& value, const in
 static bool sameExistingFile(const std::string& a, const std::string& b)
 {
     std::error_code ec;
-    const std::filesystem::path pa(std::u8string(a.begin(), a.end()));
-    const std::filesystem::path pb(std::u8string(b.begin(), b.end()));
+    const std::filesystem::path pa = pathOfName(a);
+    const std::filesystem::path pb = pathOfName(b);
     return std::filesystem::equivalent(pa, pb, ec) && !ec;
 }
 
@@ -7021,7 +8122,8 @@ AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const ma
         // The picture size and frame rate are only needed to draw the subtitles. Kept as text they
         // are not drawn, unless the output cannot carry text, and that output says so when it is.
         // The message named "SRT tracks" also for an ASS track and for a demux, and did not say which value was
-        // missing or that keep-text needs none of them.
+        // missing or that keep-text needs none of them. A value missing from the line is a fault of the meta file and
+        // ends with exit code 1; it ended with 2, the code of a source that cannot be read.
         if (!srtReader->keepText() && (srtWidth == 0 || srtHeight == 0 || fps == 0.0))
         {
             std::vector<const char*> missing;
@@ -7035,13 +8137,13 @@ AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const ma
             for (size_t i = 1; i < missing.size(); ++i)
                 list += (i + 1 == missing.size() ? " and " : ", ") + std::string(missing[i]);
             const auto track = addParams.find("track");
-            THROW(ERR_SOURCE, "The text subtitles of "
-                                  << (track != addParams.end() ? "track " + track->second + " of " : std::string())
-                                  << unquoteStr(codecStreamName)
-                                  << " are drawn as pictures, which needs the size and frame rate of the video: "
-                                  << list << (missing.size() > 1 ? " are" : " is")
-                                  << " not given on the line. Give video-width, video-height and fps, or keep-text "
-                                     "to keep the subtitles as text (in a Matroska output or a demux).")
+            THROW(ERR_USAGE, "The text subtitles of "
+                                 << (track != addParams.end() ? "track " + track->second + " of " : std::string())
+                                 << unquoteStr(codecStreamName)
+                                 << " are drawn as pictures, which needs the size and frame rate of the video: " << list
+                                 << (missing.size() > 1 ? " are" : " is")
+                                 << " not given on the line. Give video-width, video-height and fps, or keep-text "
+                                    "to keep the subtitles as text (in a Matroska output or a demux).")
         }
         if (srtWidth && srtHeight && fps != 0.0)
         {
@@ -7094,6 +8196,9 @@ AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const ma
     return rez;
 }
 
+static void cutJoin(MPLSCache& cache, const string& line, const std::vector<string>& names,
+                    std::vector<MPLSParser>& result);
+
 std::vector<MPLSParser> METADemuxer::getMplsInfo(const string& mplsFileName, const int angle)
 {
     std::vector<MPLSParser> result;
@@ -7127,7 +8232,9 @@ std::vector<MPLSParser> METADemuxer::getMplsInfo(const string& mplsFileName, con
             }
             catch (const VodCoreException& e)
             {
-                THROW(ERR_SOURCE, e.m_errStr << ": " << unquoteStr(i) << ".")
+                // ** A MISSING ANGLE IS AN ERROR OF THE LINE. ** It was said as one of the source (exit code 2); a
+                // title the disc does not have gives 1. The code of the error is now kept.
+                THROW(e.m_errCode, e.m_errStr << ": " << unquoteStr(i) << ".")
             }
             if (angle > 1 && parser.isDependStreamExist)
                 THROW(ERR_USAGE, "angle=" << angle << " on the 3D playlist " << unquoteStr(i)
@@ -7136,11 +8243,14 @@ std::vector<MPLSParser> METADemuxer::getMplsInfo(const string& mplsFileName, con
             m_playlistAngle[i] = angle;
             if (!m_quiet)
                 parser.reportLeftOut(unquoteStr(i), false);
+            m_mplsStreamMap[uncutKey(i)] = parser;  // as read, for a join that goes on from it (cutJoin)
             cutPlayItems(parser, unquoteStr(i), m_playlistClipsPlayed);
             m_mplsStreamMap[i] = parser;
             result.push_back(parser);
         }
     }
+    if (mplsFiles.size() > 1 && m_playlistClipsPlayed)
+        cutJoin(m_mplsStreamMap, mplsFileName, mplsFiles, result);
     return result;
 }
 
@@ -7211,30 +8321,109 @@ static bool keyPictureTimes(const string& m2tsFileName, const int pid, const Cli
 //
 // --playlist-clips=whole keeps the whole clips; the log says when a playlist plays only parts of them. A 3D playlist
 // keeps them too: the second view is read from files the map does not count in.
-void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, const bool played)
+namespace
 {
-    struct Plan
-    {
-        int pid = -1;
-        std::vector<ClipEntryPoint> keys;
-        size_t first = 0;      // the key picture the part starts at
-        size_t last = 0;       // the key picture the part ends at; keys.size() at the end of the clip
-        bool inFirst = false;  // IN_time is after the first key picture, inside its group of pictures
-    };
-    const string streamDir = playlistStreamDir(mplsFileName);
-    std::vector<Plan> plans(mpls.m_playItems.size());
+// The key pictures one play item is cut at (cutPlayItems)
+struct ItemPlan
+{
+    int pid = -1;
+    std::vector<ClipEntryPoint> keys;
+    size_t first = 0;      // the key picture the part starts at
+    size_t last = 0;       // the key picture the part ends at; keys.size() at the end of the clip
+    bool inFirst = false;  // IN_time is after the first key picture, inside its group of pictures
+};
+
+// One playlist of a line, as its clips are cut (cutPlaylists)
+struct PlaylistCut
+{
+    MPLSParser* mpls = nullptr;
+    string name;            // the playlist file
+    bool cutAlone = false;  // cut by itself, it was cut to the parts it plays (a join may go on from it)
+    std::vector<ItemPlan> plans;
+    std::vector<string> clips;      // the clip file of each play item, by its full name
+    std::vector<uint32_t> inTimes;  // the IN_time of each play item, before a clip muxed whole moves it
     size_t cutItems = 0;
+    string what;
+    bool cut = false;             // its clips are cut to the parts played
+    std::vector<bool> continues;  // a play item goes on from the part before it, in this playlist or the one before
+    bool continuedAfter = false;  // its last part goes on in the first part of the next playlist of the line
+    bool joinedAfter = false;     // its last part ends where the first part of the next playlist starts
+};
+
+// One clip file under two names: the full names of two playlists of one disc, written in other ways
+bool sameClipFile(const string& a, const string& b)
+{
+    if (a == b)
+        return true;
+    std::error_code ec, ec2;
+    const auto normal = [](const string& s, std::error_code& e)
+    { return std::filesystem::absolute(pathOfName(s), e).lexically_normal(); };
+    const auto pa = normal(a, ec);
+    const auto pb = normal(b, ec2);
+    if (ec || ec2)
+        return false;
+    if (pa == pb)
+        return true;
+    // the same file by another spelling: a link, or on Windows the other case of its letters (not inside a disc image,
+    // whose names the file system does not know)
+    std::error_code same;
+    return std::filesystem::equivalent(pa, pb, same) && !same;
+}
+
+// A play item that goes on in the same clip where the one before it ends, or inside its last group of pictures
+bool goesOn(const uint32_t prevIn, const ItemPlan& prev, const string& prevClip, const uint32_t nextIn,
+            const ItemPlan& next, const string& nextClip)
+{
+    // the file names last: comparing them may open both files (sameClipFile), the key pictures are known already
+    return !prev.keys.empty() && !next.keys.empty() && next.first >= prev.first && next.first <= prev.last &&
+           next.first + 1 >= prev.last && nextIn > prevIn && sameClipFile(nextClip, prevClip);
+}
+
+// ** A CLIP MUXED WHOLE IS PLACED AS A WHOLE CLIP. ** The play items kept their IN_time and OUT_time, so the
+// chapters, the listing and the place each clip starts at were those of the parts the playlist plays, while the
+// output holds the whole clips: a mark 10.4 s into a clip played from there was a chapter at 0, and the marks of
+// the next clip came as much early as the parts before them were short of their clips. Each play item now spans
+// its clip as the clip information gives it (SequenceInfo), where the play item lies inside that span.
+void wholeClipsOf(MPLSParser& mpls, const string& mplsFileName)
+{
+    const string streamDir = METADemuxer::playlistStreamDir(mplsFileName);
+    for (MPLSPlayItem& item : mpls.m_playItems)
+    {
+        const string clpiName = METADemuxer::findBluRayFile(streamDir, "CLIPINF", item.fileName + ".clpi");
+        CLPIParser clpi;
+        if (clpiName.empty() || !clpi.parse(clpiName.c_str()) ||
+            clpi.presentation_start_time >= clpi.presentation_end_time || item.IN_time < clpi.presentation_start_time ||
+            item.OUT_time > clpi.presentation_end_time)
+            continue;
+        item.IN_time = clpi.presentation_start_time;
+        item.OUT_time = clpi.presentation_end_time;
+    }
+}
+
+// The key pictures of each play item of a playlist; cut is set when its clips are cut to the parts played. quiet: the
+// playlist was cut by itself before, and said so.
+void planPlaylist(PlaylistCut& c, const bool played, const bool quiet)
+{
+    MPLSParser& mpls = *c.mpls;
+    const string streamDir = METADemuxer::playlistStreamDir(c.name);
+    c.plans.assign(mpls.m_playItems.size(), ItemPlan());
+    c.clips.clear();
+    c.inTimes.clear();
+    c.cutItems = 0;
+    c.cut = false;
     string unread;
-    std::map<string, Plan> maps;  // a clip played in many items is read once
-    for (size_t i = 0; i < plans.size(); ++i)
+    std::map<string, ItemPlan> maps;  // a clip played in many items is read once
+    for (size_t i = 0; i < c.plans.size(); ++i)
     {
         const MPLSPlayItem& item = mpls.m_playItems[i];
-        Plan& plan = plans[i];
+        ItemPlan& plan = c.plans[i];
+        c.clips.push_back(METADemuxer::mplsTrackToFullName(c.name, item.fileName));
+        c.inTimes.push_back(item.IN_time);
         auto known = maps.find(item.fileName);
         if (known == maps.end())
         {
-            Plan read;
-            const string clpi = findBluRayFile(streamDir, "CLIPINF", item.fileName + ".clpi");
+            ItemPlan read;
+            const string clpi = METADemuxer::findBluRayFile(streamDir, "CLIPINF", item.fileName + ".clpi");
             if (clpi.empty() || !readClipEntryPoints(clpi, read.pid, read.keys))
                 read.keys.clear();
             known = maps.emplace(item.fileName, std::move(read)).first;
@@ -7260,86 +8449,131 @@ void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, con
         if (plan.first == 0 && in > plan.keys[0].pts + 511)
         {
             int64_t keyPts = -1, firstShown = -1, lastBefore = -1;
-            const string m2ts = mplsTrackToFullName(mplsFileName, item.fileName);
-            plan.inFirst = keyPictureTimes(m2ts, plan.pid, plan.keys[0], keyPts, firstShown, lastBefore) && in > keyPts;
+            plan.inFirst =
+                keyPictureTimes(c.clips[i], plan.pid, plan.keys[0], keyPts, firstShown, lastBefore) && in > keyPts;
         }
         if (plan.first > 0 || plan.inFirst || plan.last < plan.keys.size())
-            ++cutItems;
+            ++c.cutItems;
     }
-    if (cutItems == 0)
+    if (c.cutItems == 0)
         return;
-    // ** A CLIP MUXED WHOLE IS PLACED AS A WHOLE CLIP. ** The play items kept their IN_time and OUT_time, so the
-    // chapters, the listing and the place each clip starts at were those of the parts the playlist plays, while the
-    // output holds the whole clips: a mark 10.4 s into a clip played from there was a chapter at 0, and the marks of
-    // the next clip came as much early as the parts before them were short of their clips. Each play item now spans
-    // its clip as the clip information gives it (SequenceInfo), where the play item lies inside that span.
-    const auto wholeClips = [&]()
-    {
-        for (MPLSPlayItem& item : mpls.m_playItems)
-        {
-            const string clpiName = findBluRayFile(streamDir, "CLIPINF", item.fileName + ".clpi");
-            CLPIParser clpi;
-            if (clpiName.empty() || !clpi.parse(clpiName.c_str()) ||
-                clpi.presentation_start_time >= clpi.presentation_end_time ||
-                item.IN_time < clpi.presentation_start_time || item.OUT_time > clpi.presentation_end_time)
-                continue;
-            item.IN_time = clpi.presentation_start_time;
-            item.OUT_time = clpi.presentation_end_time;
-        }
-    };
-    const string name = extractFileName2(mplsFileName, true);
     std::ostringstream what;
-    what << name << " plays only a part of its clip in " << cutItems << " of its " << plans.size() << " play items";
+    what << extractFileName2(c.name, true) << " plays only a part of its clip in " << c.cutItems << " of its "
+         << c.plans.size() << " play items";
+    c.what = what.str();
     if (!played)
     {
-        LTRACE(LT_INFO, 2,
-               "Playlist " << what.str()
-                           << ". Each clip is muxed whole (--playlist-clips=whole); --playlist-clips=played muxes only "
-                              "the parts the playlist plays.");
-        wholeClips();
+        if (!quiet)
+            LTRACE(LT_INFO, 2,
+                   "Playlist " << c.what
+                               << ". Each clip is muxed whole (--playlist-clips=whole); --playlist-clips=played muxes "
+                                  "only the parts the playlist plays.");
+        wholeClipsOf(mpls, c.name);
         return;
     }
     if (mpls.isDependStreamExist)
     {
-        LTRACE(LT_WARN, 2,
-               "Warning: playlist " << what.str() << ", but it is a 3D playlist, and its clips are muxed whole.");
-        wholeClips();
+        if (!quiet)
+            LTRACE(LT_WARN, 2,
+                   "Warning: playlist " << c.what << ", but it is a 3D playlist, and its clips are muxed whole.");
+        wholeClipsOf(mpls, c.name);
         return;
     }
     if (!unread.empty())
     {
-        LTRACE(LT_WARN, 2,
-               "Warning: playlist " << what.str() << ", but the clip information of clip " << unread
-                                    << " gives no map of its key pictures, so the clips are muxed whole.");
-        wholeClips();
+        if (!quiet)
+            LTRACE(LT_WARN, 2,
+                   "Warning: playlist " << c.what << ", but the clip information of clip " << unread
+                                        << " gives no map of its key pictures, so the clips are muxed whole.");
+        wholeClipsOf(mpls, c.name);
         return;
     }
-    // A play item that goes on in the same clip where the one before it ends, or inside its last group of pictures,
-    // continues the same stretch of the clip. Each cut at its own key pictures, the group of pictures between them came
-    // in twice. The first one now ends where the next one starts, and the next one goes on from it with nothing left
-    // out. One that starts at the same key picture as the one before leaves nothing to that one, and goes on from the
-    // one before that when that one is continued.
-    // A play item that starts earlier in the stretch of the one before, or at the same time, plays a part of it again:
-    // that is no continuation. It was taken for one, as its start lay between the first and the last key picture of
-    // the one before, which was then cut back to it: a stretch played twice was muxed once, the first play item
-    // listed with a length of 0, and two play items that overlap gave only the stretch from the start of the first to
-    // the end of the second. Such a play item is now muxed as a part of its own, as a player plays it.
-    std::vector<bool> continues(plans.size(), false);
-    for (size_t i = 0; i + 1 < plans.size(); ++i)
-        if (mpls.m_playItems[i + 1].fileName == mpls.m_playItems[i].fileName && plans[i + 1].first >= plans[i].first &&
-            plans[i + 1].first <= plans[i].last && plans[i + 1].first + 1 >= plans[i].last &&
-            mpls.m_playItems[i + 1].IN_time > mpls.m_playItems[i].IN_time)
+    c.cut = true;
+}
+
+// A play item that goes on in the same clip where the one before it ends, or inside its last group of pictures,
+// continues the same stretch of the clip. Each cut at its own key pictures, the group of pictures between them came
+// in twice. The first one now ends where the next one starts, and the next one goes on from it with nothing left
+// out. One that starts at the same key picture as the one before leaves nothing to that one, and goes on from the
+// one before that when that one is continued.
+// A play item that starts earlier in the stretch of the one before, or at the same time, plays a part of it again:
+// that is no continuation. It was taken for one, as its start lay between the first and the last key picture of
+// the one before, which was then cut back to it: a stretch played twice was muxed once, the first play item
+// listed with a length of 0, and two play items that overlap gave only the stretch from the start of the first to
+// the end of the second. Such a play item is now muxed as a part of its own, as a player plays it.
+//
+// ** PLAYLISTS OF A JOIN THAT GO ON FROM EACH OTHER IN ONE CLIP ARE MUXED STRAIGHT THROUGH. ** A disc may play one
+// clip in several playlists, a part each ("a.mpls"+"b.mpls"+... joins them again). Each playlist was cut by itself,
+// from the key picture at or before its start to the one at or after its end, so at every joint the group of
+// pictures between the two, with its sound and subtitles, was in the output twice: up to a whole group a joint, one
+// second and more. The last play item of a playlist and the first of the next one on the line are now taken as two
+// play items of one playlist are, by the same test: the clip goes on straight through the joint. The clip is the
+// same by its full name, as two discs both have a clip 00000. A playlist whose clips are muxed whole, or that could
+// not be cut by itself, does not go on from its neighbours; a 3D playlist says so. Returns the lines to log.
+std::vector<string> continueParts(std::vector<PlaylistCut>& line)
+{
+    std::vector<string> said;
+    for (PlaylistCut& c : line) c.continues.assign(c.plans.size(), false);
+    for (size_t k = 0; k < line.size(); ++k)
+    {
+        PlaylistCut& c = line[k];
+        if (c.cut)
+            for (size_t i = 0; i + 1 < c.plans.size(); ++i)
+                if (goesOn(c.inTimes[i], c.plans[i], c.clips[i], c.inTimes[i + 1], c.plans[i + 1], c.clips[i + 1]))
+                {
+                    c.plans[i].last = c.plans[i + 1].first;
+                    c.continues[i + 1] = c.plans[i + 1].first > c.plans[i].first || c.continues[i];
+                }
+        if (k + 1 == line.size() || c.plans.empty() || line[k + 1].plans.empty() || c.cutItems == 0 ||
+            line[k + 1].cutItems == 0)
+            continue;
+        PlaylistCut& d = line[k + 1];
+        ItemPlan& prev = c.plans.back();
+        ItemPlan& next = d.plans.front();
+        if (!goesOn(c.inTimes.back(), prev, c.clips.back(), d.inTimes.front(), next, d.clips.front()))
+            continue;
+        const string clip = d.mpls->m_playItems.front().fileName;
+        const string prevName = extractFileName2(c.name, true);
+        const string nextName = extractFileName2(d.name, true);
+        if (c.cut && d.cut && c.cutAlone && d.cutAlone)
         {
-            plans[i].last = plans[i + 1].first;
-            continues[i + 1] = plans[i + 1].first > plans[i].first || continues[i];
+            prev.last = next.first;
+            d.continues[0] = next.first > prev.first || c.continues.back();
+            c.continuedAfter = d.continues[0];
+            c.joinedAfter = true;
+            said.push_back("Playlist " + nextName + " goes on in clip " + clip + " from the end of playlist " +
+                           prevName +
+                           " (inside its last group of pictures): the two are not cut there, and the clip is muxed "
+                           "straight through, with nothing in twice.");
         }
+        else if (c.mpls->isDependStreamExist || d.mpls->isDependStreamExist)
+        {
+            const bool both = c.mpls->isDependStreamExist && d.mpls->isDependStreamExist;
+            said.push_back("Warning: playlist " + nextName + " goes on in clip " + clip + " from the end of playlist " +
+                           prevName + ", but " +
+                           (both ? string("both are 3D playlists, whose clips are muxed whole: the output holds "
+                                          "that clip once for each of them")
+                                 : (c.mpls->isDependStreamExist ? prevName : nextName) +
+                                       " is a 3D playlist, whose clips are muxed whole: the part of the clip that "
+                                       "the other playlist plays is in the output twice") +
+                           ". Mux the clip file itself to have it once.");
+        }
+    }
+    return said;
+}
+
+// The part of the clip each play item of a cut playlist muxes. False, with the clip, when a clip does not have a key
+// picture where its clip information says; nothing is changed then.
+bool cutParts(PlaylistCut& c, string& missing)
+{
+    MPLSParser& mpls = *c.mpls;
     struct KeyTimes
     {
         bool found = false;
         int64_t pts = -1, firstShown = -1, lastBefore = -1;
     };
     std::map<std::pair<string, size_t>, KeyTimes> keyTimes;  // a key picture where one part ends and the next starts
-    const auto timesOf = [&](const string& m2ts, const Plan& plan, const size_t key)
+    const auto timesOf = [&](const string& m2ts, const ItemPlan& plan, const size_t key)
     {
         const auto it = keyTimes.find({m2ts, key});
         if (it != keyTimes.end())
@@ -7351,12 +8585,12 @@ void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, con
     std::vector<MPLSPlayItem> items = mpls.m_playItems;
     for (size_t i = 0; i < items.size(); ++i)
     {
-        const Plan& plan = plans[i];
-        const string m2ts = mplsTrackToFullName(mplsFileName, items[i].fileName);
+        const ItemPlan& plan = c.plans[i];
+        const string& m2ts = c.clips[i];
         ClipPart part;
         part.startCut = plan.first > 0 || plan.inFirst;
-        part.continuesPrevious = continues[i];
-        part.continuedByNext = i + 1 < items.size() && continues[i + 1];
+        part.continuesPrevious = c.continues[i];
+        part.continuedByNext = i + 1 < items.size() ? c.continues[i + 1] : c.continuedAfter;
         int64_t before = -1;
         KeyTimes t = timesOf(m2ts, plan, plan.first);
         bool found = t.found;
@@ -7394,12 +8628,8 @@ void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, con
         }
         if (!found)
         {
-            LTRACE(LT_WARN, 2,
-                   "Warning: playlist " << what.str() << ", but clip " << items[i].fileName
-                                        << " does not have a key picture where its clip information says, so the "
-                                           "clips are muxed whole.");
-            wholeClips();
-            return;
+            missing = items[i].fileName;
+            return false;
         }
         if (part.startCut)
             items[i].IN_time = static_cast<uint32_t>(part.firstShown() / 2);
@@ -7408,10 +8638,107 @@ void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, con
         items[i].part = part;
     }
     mpls.m_playItems = items;
-    LTRACE(LT_INFO, 2,
-           "Playlist " << what.str()
-                       << ": only the parts played are muxed, each from the key picture at or before where it starts "
-                          "to the key picture at or after where it ends (--playlist-clips=played).");
+    return true;
+}
+
+// The playlists of a line, cut together (cutPlayItems). quiet: each was cut by itself before and said what was done
+// to it; only the joints are said. False, with the playlist in failed, when a playlist of a join could not be cut:
+// nothing is said then, and the caller cuts the line again without the joints of that playlist (cutJoin).
+bool cutPlaylists(std::vector<PlaylistCut>& line, const bool played, const bool quiet, size_t* failed = nullptr)
+{
+    for (PlaylistCut& c : line) planPlaylist(c, played, quiet);
+    const std::vector<string> said = continueParts(line);
+    for (size_t k = 0; k < line.size(); ++k)
+    {
+        PlaylistCut& c = line[k];
+        if (!c.cut)
+            continue;
+        string missing;
+        if (!cutParts(c, missing))
+        {
+            // a playlist cut by itself that cannot be cut with its neighbours; one muxed whole by itself stays whole,
+            // and the joints of the others are kept
+            if (line.size() > 1 && c.cutAlone)
+            {
+                if (failed)
+                    *failed = k;
+                return false;
+            }
+            if (!quiet)
+                LTRACE(LT_WARN, 2,
+                       "Warning: playlist " << c.what << ", but clip " << missing
+                                            << " does not have a key picture where its clip information says, so the "
+                                               "clips are muxed whole.");
+            wholeClipsOf(*c.mpls, c.name);
+            continue;
+        }
+        if (!quiet)
+            LTRACE(LT_INFO, 2,
+                   "Playlist " << c.what
+                               << ": only the parts played are muxed, each from the key picture at or before where it "
+                                  "starts to the key picture at or after where it ends (--playlist-clips=played).");
+    }
+    for (const string& s : said) LTRACE(s.rfind("Warning", 0) == 0 ? LT_WARN : LT_INFO, 2, s);
+    return true;
+}
+}  // namespace
+
+void METADemuxer::cutPlayItems(MPLSParser& mpls, const string& mplsFileName, const bool played)
+{
+    std::vector<PlaylistCut> line(1);
+    line[0].mpls = &mpls;
+    line[0].name = mplsFileName;
+    cutPlaylists(line, played, false);
+}
+
+// A line that joins playlists ("a.mpls"+"b.mpls"): where one goes on from the one before in the same clip, the
+// playlists of the line are cut again, together (continueParts), and kept for the line under joinKey. Each playlist
+// stays in the cache as it is cut by itself, for the lines that name it alone. A line whose playlists do not go on
+// from each other keeps them as they are; that is noted, so that the next line of the join is not planned again.
+static void cutJoin(MPLSCache& cache, const string& line, const std::vector<string>& names,
+                    std::vector<MPLSParser>& result)
+{
+    const string key = joinKey(line);
+    if (cache.count(key + "-") > 0)
+        return;
+    if (cache.count(key + "0") > 0)
+    {
+        for (size_t k = 0; k < names.size(); ++k) result[k] = cache[key + std::to_string(k)];
+        return;
+    }
+    std::vector<MPLSParser> joined(names.size());
+    std::vector<bool> mayJoin(names.size(), false);  // cut by itself to the parts it plays
+    for (size_t k = 0; k < names.size(); ++k)
+        for (const MPLSPlayItem& item : result[k].m_playItems) mayJoin[k] = mayJoin[k] || item.part.isCut();
+    // A playlist that could not be cut together with its neighbours keeps its own cut, and only its joints are left
+    // as they were (each try leaves out one more playlist, so it ends)
+    bool any = false;
+    for (size_t tries = 0; tries <= names.size(); ++tries)
+    {
+        std::vector<PlaylistCut> cuts(names.size());
+        for (size_t k = 0; k < names.size(); ++k)
+        {
+            joined[k] = cache[uncutKey(names[k])];
+            cuts[k].mpls = &joined[k];
+            cuts[k].name = unquoteStr(names[k]);
+            cuts[k].cutAlone = mayJoin[k];
+        }
+        size_t failed = names.size();
+        if (cutPlaylists(cuts, true, true, &failed))
+        {
+            for (const PlaylistCut& c : cuts) any = any || c.joinedAfter;
+            break;
+        }
+        if (failed >= names.size() || !mayJoin[failed])
+            break;  // (a playlist muxed whole by itself is taken whole above, and does not fail)
+        mayJoin[failed] = false;
+    }
+    if (!any)
+    {
+        cache[key + "-"] = MPLSParser();
+        return;
+    }
+    for (size_t k = 0; k < names.size(); ++k) result[k] = cache[key + std::to_string(k)] = joined[k];
 }
 
 // Where a playlist of the disc plays a TextST clip, for its Stream delay: the lowest playlist that has it
@@ -7539,6 +8866,17 @@ void METADemuxer::lineBack()
 }
 
 // ------------------- StreamInfo ---------------------
+// A reader that keeps the first blocks of its track back until it can tell the form of the sound in them
+// (BurstUnpacker): it has no frame to show yet
+static bool awaitsForm(AbstractStreamReader* reader)
+{
+    if (const auto* ac3 = dynamic_cast<AC3StreamReader*>(reader))
+        return ac3->awaitsForm();
+    if (const auto* dts = dynamic_cast<DTSStreamReader*>(reader))
+        return dts->awaitsForm();
+    return false;
+}
+
 int StreamInfo::read()
 {
     int readRez = 0;
@@ -7618,6 +8956,8 @@ int StreamInfo::read()
         if (readRez == BufferedFileReader::DATA_NOT_READY || readRez == BufferedFileReader::DATA_DELAYED)
         {
             m_lastAVRez = readRez;
+            if (readRez == BufferedFileReader::DATA_DELAYED)
+                m_waited = true;
             return readRez;
         }
         if (readRez == BufferedFileReader::DATA_EOF)
@@ -7635,7 +8975,7 @@ int StreamInfo::read()
             {
                 m_streamReader->addTimeJump(jump.atByte, jump.toNs, jump.atNs, jump.gapNs);
                 // a PES mark is no gap: where it moves the clock, the reader says so (takeMarkGap)
-                if (jump.gapNs != AbstractDemuxer::PES_MARK)
+                if (jump.gapNs != AbstractDemuxer::PES_MARK && jump.gapNs != AbstractDemuxer::HOLE_MARK)
                     m_joinGaps.push_back(llround(static_cast<double>(jump.gapNs) * INTERNAL_PTS_FREQ / 1e9));
             }
             // where a later file of a join of transport streams or Matroska files begins in the track's data, as
@@ -7651,6 +8991,11 @@ int StreamInfo::read()
         // The file reader begins each later file of a join ("a.264"+"b.264") with a block of its own
         if (firstBlockOfFile && m_readCnt > 0 && m_blockSize > 0)
             m_streamReader->onJoinedFileStart();
+        if (m_waited && m_blockSize > 0)
+        {
+            m_waited = false;
+            m_streamReader->afterWait();
+        }
         m_streamReader->setBuffer(m_data, m_blockSize, m_isEOF);
         m_readCnt += m_blockSize;
         m_notificated = false;
@@ -7671,6 +9016,17 @@ int StreamInfo::read()
                     m_lastDTS = FFMAX(m_lastDTS, m_timeShift);
                 }
             }
+        }
+        // ** A TRACK IS ASKED WHAT IT IS ONCE ITS READER HAS FRAMES. ** The mux reads one block of each track and then
+        // asks its reader for the kind of the stream. A reader of sound packed in samples keeps the first blocks back
+        // until it can tell their form: a WAV whose data begin behind a large chunk, or a track whose first bursts
+        // lie behind its first block. It had nothing to show then, and E-AC-3 so packed was declared as AC-3 in a
+        // transport stream (stream type 0x81) and demuxed under the name .ac3, AC-3 without its descriptor. The
+        // track is read on at once until its reader has told.
+        if (!m_isEOF && m_blockSize > 0 && awaitsForm(m_streamReader))
+        {
+            m_lastAVRez = AbstractStreamReader::NEED_MORE_DATA;
+            return read();
         }
     }
     return readRez;
@@ -7760,6 +9116,25 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
                 return true;
         return false;
     };
+    // ** THE MARKS OF A HOLE COME BEFORE ITS PICTURES DO. ** A hole in the source's picture times is found some
+    // pictures after its first one (AbstractDemuxer::heldTail). At a high rate a block of the video held that picture
+    // and the reader read it before its marks came: up to 8 pictures after the hole kept the count, early against the
+    // sound by the whole hole. The data whose marks may still come is held back, but at the end of the file, or where
+    // another track of the file holds a quarter of the buffer limit (it waits as it would for any data). A track that
+    // waited (DATA_DELAYED) reads on while it has data, held back or not: where all it had was held, it waited on, and
+    // the other tracks were muxed before it, so that a file without a hole was put out in another order than before.
+    uint32_t buffered = 0;  // what handOut would give without holding back
+    const auto handOut = [&]()
+    {
+        const auto count = static_cast<uint32_t>((FFMIN(streamData.size(), nFileBlockSize) - m_readBuffOffset));
+        buffered = count;
+        const int64_t tail = demuxerData.m_demuxer->heldTail(pid);
+        if (tail <= 0 || count == 0 || demuxerData.m_demuxer->getLastReadRez() == DATA_EOF || othersHeld())
+            return count;
+        const int64_t free = static_cast<int64_t>(streamData.size()) - m_readBuffOffset - tail;
+        return static_cast<uint32_t>(std::clamp(free, int64_t{0}, static_cast<int64_t>(count)));
+    };
+    readCnt = handOut();
     // A short rest is handed on as it is once the demuxer has reached the end: reading on cannot add to it. The test
     // read lastReadCnt, a byte count that is always 0 here (taken above), twice against DATA_EOF2, so it never held.
     if ((readCnt > 0 && (policy == DemuxerReadPolicy::drpFragmented || demuxerData.lastReadRez[pid] == DATA_EOF ||
@@ -7772,7 +9147,7 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
         itr->second.m_gotData = true;
     }
     else if (demuxerData.lastReadRez[pid] != DATA_DELAYED || demuxerData.m_allFragmented || readAhead() ||
-             ((waitsForStart || waitsInGap) && readCnt > 0))
+             ((waitsForStart || waitsInGap) && buffered > 0))
     {
         int demuxRez;
         // what the file has given since this track asked, for the message below
@@ -7819,7 +9194,7 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
                 }
             }
             m_discardedSize += discardSize;
-            readCnt = static_cast<uint32_t>((FFMIN(streamData.size(), nFileBlockSize) - m_readBuffOffset));
+            readCnt = handOut();
         } while (demuxRez == 0 && !m_terminated &&
                  ((readCnt < MIN_READED_BLOCK && policy != DemuxerReadPolicy::drpFragmented &&
                    !(waitsForStart && readCnt == 0 && othersHeld()) && !(waitsInGap && othersHeld())) ||

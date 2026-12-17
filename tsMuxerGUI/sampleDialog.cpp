@@ -18,10 +18,12 @@
 #include <QRadioButton>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QThread>
 #include <QTimeEdit>
 #include <QVBoxLayout>
 
 #include "muxForm.h"
+#include "tsmuxerwindow.h"
 
 namespace
 {
@@ -228,6 +230,7 @@ void SampleDialog::onMake()
     m_running = m_target->text();
     setRunning(true);
     m_state->setText(tr("Making the sample..."));
+    nameWindowTo(m_proc, false);  // it stops when the window ends, as Close stops it
     m_proc.start(m_exePath, args);
 }
 
@@ -251,17 +254,78 @@ void SampleDialog::onError(const QProcess::ProcessError error)
     QFile::remove(m_sampleReport);
 }
 
+// ** THE ZIP IT BEGAN, NOT THE ONE THAT WAS THERE. ** Close removed the zip of the name given. tsMuxeR writes the zip
+// under a temporary name, <zip>.tsmuxer-new-<process>, and gives it its name when it is complete, so a Close while the
+// zip was written left the temporary zip, and a Close before removed a zip of that name that the run had not touched.
+// Only the temporary zip goes now. And once tsMuxeR has said that the sample is written, the zip is complete: it is
+// given up to 3 seconds to end by itself, as a mux after its end line (MuxForm::onAbort), and the zip is kept.
 void SampleDialog::reject()
 {
     if (!m_running.isEmpty() && m_proc.state() != QProcess::NotRunning)
     {
         m_closing = true;
-        m_proc.kill();
-        m_proc.waitForFinished(5000);
-        QFile::remove(m_running);  // the zip it began
+        const qint64 pid = m_proc.processId();
+        m_proc.waitForReadyRead(0);  // what it has printed so far; it is read only here and at its end
+        bool written = false;
+        for (const QString& line : QString::fromUtf8(m_proc.readAll()).split('\n'))
+            written = written || line.startsWith(QLatin1String("The sample is written to "));
+        if (!written || !m_proc.waitForFinished(3000))
+        {
+            m_proc.kill();
+            m_proc.waitForFinished(5000);
+        }
+        if (!written)
+            QFile::remove(zipWrittenAt(m_running) + QLatin1String(".tsmuxer-new-") + QString::number(pid));
+        if (m_proc.state() == QProcess::NotRunning)
+        {
+            removeSampleCopy(pid);
+            // ** THE LOCK FILE OF THE ZIP GOES TOO. ** tsMuxeR holds <zip>.tsmuxer-lock while it makes the sample.
+            // Ended by Close it could not remove it, and the file stayed beside the zip until the next sample of that
+            // name. A virus scanner may have it open a moment longer, and Windows may free the lock of the ended run a
+            // moment after the wait: up to ten tries, 100 ms apart, only while a try can still help (not for a file
+            // that cannot be opened). The name is the zip's own with ".tsmuxer-lock". A lock file whose name tsMuxeR
+            // had to shorten (a name over 255 bytes) is not removed, nor on Windows one whose path is longer than 259
+            // characters: it stays, as before.
+            const QString lock = QDir::toNativeSeparators(zipWrittenAt(m_running) + QLatin1String(".tsmuxer-lock"));
+            for (int attempt = 1; removeFreeLock(lock, true) && attempt < 10; ++attempt) QThread::msleep(100);
+        }
         QFile::remove(m_sampleReport);
     }
     QDialog::reject();
+}
+
+// ** THE COPY OF THE PART GOES TOO. ** tsMuxeR copies the part of the source into its folder for temporary files and
+// removes the copy at its end; a run ended by Close left it there, often hundreds of megabytes, under a name the window
+// could not tell. Its name begins with tsMuxeR_sample_<process number>_ now: once the run has ended, what has that name
+// goes. Its folder is the one tsMuxeR takes, which on Linux and macOS is named by the first of TMPDIR, TMP, TEMP and
+// TEMPDIR that is set, else /tmp.
+void SampleDialog::removeSampleCopy(const qint64 pid)
+{
+#ifdef Q_OS_WIN
+    QString folder = QDir::tempPath();
+#else
+    QString folder = QStringLiteral("/tmp");
+    for (const char* name : {"TMPDIR", "TMP", "TEMP", "TEMPDIR"})
+        if (const QString value = qEnvironmentVariable(name); !value.isEmpty())
+        {
+            folder = value;
+            break;
+        }
+#endif
+    const QString copy = QLatin1String("tsMuxeR_sample_") + QString::number(pid) + '_';
+    const QDir dir(folder);
+    for (const QString& name : dir.entryList({copy + '*'}, QDir::Files | QDir::Hidden))
+        if (name.startsWith(copy))
+            QFile::remove(dir.filePath(name));
+}
+
+// The file a zip name stands for: a zip named by a symbolic link is written beside the file the link names, as
+// tsMuxeR follows it, and so is its temporary name
+QString SampleDialog::zipWrittenAt(const QString& zip)
+{
+    QString path = zip;
+    for (int links = 0; links < 40 && QFileInfo(path).isSymbolicLink(); ++links) path = QFileInfo(path).symLinkTarget();
+    return path;
 }
 
 void SampleDialog::onFinished(const int exitCode, const QProcess::ExitStatus status)

@@ -239,12 +239,31 @@ class AbstractDemuxer
     // applyPesMark). atNs & 3: PES_MARK_HOLE where the PES follows packets of the track missing by the continuity
     // counter, PES_MARK_NEW_CLOCK where the clock or the picture went on anew (only a measure); atNs & PES_MARK_VIDEO:
     // a PES of the picture came since the mark before (a loss of the sound moves the clock only once the picture has
-    // gone on after it and the next PES of the sound confirms its time)
+    // gone on after it and the next PES of the sound confirms its time); atNs & PES_MARK_PICTURE_LOSS: packets of the
+    // picture of the track's program went missing by its continuity counter since the mark before of this track, and
+    // its reader can go on at its own time after such a loss: the sound may have lost whole PES at that place. On
+    // every mark of a track with a picture: the picture's PID times PES_MARK_PICTURE_PID, and times
+    // PES_MARK_PICTURE_COUNT the packets of the picture missing by its counter SO FAR (a total of the file, or of a
+    // join, that only grows, as MPEGStreamReader::LOSS_MARK_LOST counts them): the losses of the picture a sign stands
+    // for are those between the count at the mark before and the count at the sign.
     static constexpr int64_t PES_MARK = -1;
+    // ** A MARK OF SAMPLES MISSING. ** (gapNs) The samples of a PCM track do not go on at the byte of the mark: data of
+    // the track is missing there, and its time is closed or given apart. No time goes with it: only a reader that
+    // takes coded sound out of the samples (BurstUnpacker) uses it, so that no frame reaches across the hole.
+    static constexpr int64_t HOLE_MARK = -2;
     static constexpr int64_t PES_MARK_HOLE = 1;
     static constexpr int64_t PES_MARK_NEW_CLOCK = 2;
     static constexpr int64_t PES_MARK_VIDEO = 4;
+    static constexpr int64_t PES_MARK_PICTURE_LOSS = 32;
+    static constexpr int64_t PES_MARK_PICTURE_PID = 64;
+    static constexpr int64_t PES_MARK_PICTURE_COUNT = INT64_C(1) << 19;
     virtual std::vector<TimeJump> takeTimeJumps(int pid) { return {}; }
+    // How many bytes at the end of the data handed on for a track its PES marks may still come for, as those of a hole
+    // in the source's picture times, which is found only some pictures after it (PictureHoles::firstOpen): the reader
+    // is not given them before (ContainerToReaderWrapper::readBlock). 0 for none.
+    [[nodiscard]] virtual int64_t heldTail(int pid) const { return 0; }
+    // The track of the picture the PES marks of the sound of pid are set against (PES_MARK_PICTURE_LOSS); -1 for none
+    virtual int pictureTrackOf(int pid) { return -1; }
     // Where each later file of a plain join begins in the data handed on for a track, in bytes, taken out once asked
     // for (AbstractStreamReader::addJoinStart)
     virtual std::vector<int64_t> takeJoinStarts(int pid) { return {}; }

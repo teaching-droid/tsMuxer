@@ -39,11 +39,16 @@ class SampleDialog : public QDialog
     void setRunning(bool running);
     // Close, Esc or the window's X while tsMuxeR runs: it is stopped, and the zip it began is removed
     void reject() override;
+    // the copy of the part a run of that process number left in the folder for temporary files
+    static void removeSampleCopy(qint64 pid);
+    static QString zipWrittenAt(const QString& zip);
 
     QString m_exePath;
     QString m_lastReport;
     QString m_sampleReport;  // the report of making the sample, shown when it is made
     QString m_running;       // the zip being made; empty when tsMuxeR does not run
+    // m_closing before m_proc: a process still running when the dialog goes is ended by the member's own end, which
+    // comes first and signals its end to the dialog's slots, and they look at m_closing
     bool m_closing = false;
     QProcess m_proc;
     QLineEdit* m_source;

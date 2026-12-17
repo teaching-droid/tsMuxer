@@ -6,6 +6,8 @@
 #include <windows.h>
 // After windows.h, which it needs.
 #include <VersionHelpers.h>
+
+#include <types/types.h>
 #else
 #include <dlfcn.h>
 #if !defined(__APPLE__)
@@ -54,19 +56,24 @@ void closeLib(void* h)
 // needs something this Windows does not have. The published dovi.dll is the second case on
 // Windows 7: it uses functions that came with Windows 8. Searching for the file tells the two apart,
 // so the message does not send a user to fetch a file that is already beside tsMuxeR.
+//
+// ** THE MESSAGE NAMES THE FILE AS IT IS CALLED. ** Where the file lies was asked for in the code page of the system
+// and in 260 characters: in a folder with letters outside the code page the message showed a ? for each of them, and
+// in a longer path the file was "not found" though it was there. The path is taken as Windows holds it.
 #if defined(_WIN32) || defined(_WIN64)
 std::string foundPath(const char* name)
 {
-    char path[MAX_PATH];
-    const DWORD n = SearchPathA(nullptr, name, nullptr, MAX_PATH, path, nullptr);
-    return n > 0 && n < MAX_PATH ? std::string(path) : std::string();
+    std::vector<wchar_t> path(32768);
+    const DWORD n =
+        SearchPathW(nullptr, toWide(name).data(), nullptr, static_cast<DWORD>(path.size()), path.data(), nullptr);
+    return n > 0 && n < path.size() ? toUtf8(path.data()) : std::string();
 }
 
 std::string unloadableReason(const std::string& path, const DWORD err)
 {
     // A folder of that name is found as well, and then failed with "access denied" (5) and the guess that the file
     // was damaged or built for another platform.
-    const DWORD attributes = GetFileAttributesA(path.c_str());
+    const DWORD attributes = GetFileAttributesW(toWide(windowsPath(path)).data());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
         return "was found at " + path + ", but that is a folder, not the library file";
     std::string reason = "was found at " + path + " but Windows could not load it (error " + std::to_string(err) + ")";
@@ -145,10 +152,10 @@ DoviLib::DoviLib()
     // old one, and the right one is to be fetched. The message named no file and no longer said where to get it.
     std::string where = openedName;
 #if defined(_WIN32) || defined(_WIN64)
-    char path[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(static_cast<HMODULE>(m_handle), path, MAX_PATH);
-    if (n > 0 && n < MAX_PATH)
-        where = path;
+    std::vector<wchar_t> path(32768);
+    const DWORD n = GetModuleFileNameW(static_cast<HMODULE>(m_handle), path.data(), static_cast<DWORD>(path.size()));
+    if (n > 0 && n < path.size())
+        where = toUtf8(path.data());
 #elif !defined(__APPLE__)
     const link_map* map = nullptr;
     if (dlinfo(m_handle, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr && map->l_name != nullptr && *map->l_name)

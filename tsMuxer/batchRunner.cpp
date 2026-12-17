@@ -12,14 +12,18 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <thread>
 
 #include "vod_common.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,8 +75,13 @@ string ownProgram(const string& argv0)
 #ifdef _WIN32
     wchar_t path[32768];
     const DWORD len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    // ** A PROGRAM ON A LONG PATH KNOWS ITSELF BY A PATH THAT WORKS. ** Started by its plain name from a folder that
+    // makes its own path 260 characters or more, the program had that plain path for itself, by which Windows starts
+    // and finds nothing: every job of a job list "could not be started", and an ffmpeg beside the program was not
+    // found. A path of that length is given in the form Windows takes at any length (windowsPath); a shorter one as
+    // it is, as before.
     if (len > 0 && len < std::size(path))
-        return toUtf8(path);
+        return len >= MAX_PATH ? windowsPath(toUtf8(path)) : toUtf8(path);
 #elif defined(__APPLE__)
     char path[4096];
     uint32_t size = sizeof(path);
@@ -159,6 +168,59 @@ void watchStopRequests()
 #endif
 }
 
+// ** A QUEUE STOPS WHEN THE WINDOW THAT RUNS IT ENDS. ** The window names itself to what it starts (BATCH_PARENT), as a
+// batch does to its jobs, and a single job stopped when the window was ended hard (the task manager, a crash). A batch
+// did not look: its job ran on unseen to its end and replaced its target, and the next ones after it. The batch now
+// watches the window. On Windows it ends at once, and its job stops as when its batch ends (main.cpp,
+// watchBatchParent): it removes its unfinished output, and the target stays as it was. Elsewhere the batch is asked to
+// stop, as by SIGTERM, which it passes on to its job. Called before the batch names itself to its jobs.
+void watchCaller()
+{
+#ifdef _WIN32
+    wchar_t value[32];
+    const DWORD n = GetEnvironmentVariableW(BATCH_PARENT, value, 32);
+    if (n == 0 || n >= 32)
+        return;
+    const DWORD pid = wcstoul(value, nullptr, 10);
+    const HANDLE caller = pid != 0 ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    if (caller == nullptr)
+    {
+        if (pid != 0 && GetLastError() == ERROR_INVALID_PARAMETER)
+            std::_Exit(ExitCode::Stopped);  // the window ended before the batch looked: no job is started
+        return;
+    }
+    std::thread(
+        [caller]
+        {
+            WaitForSingleObject(caller, INFINITE);
+            CloseHandle(caller);
+            stopAsked.store(1);
+            std::_Exit(ExitCode::Stopped);
+        })
+        .detach();
+#else
+    const char* value = std::getenv(BATCH_PARENT_NAME);
+    if (value == nullptr)
+        return;
+    const long pid = std::strtol(value, nullptr, 10);
+    if (pid <= 1)
+        return;
+    if (getppid() != static_cast<pid_t>(pid))
+    {
+        onStopRequest(SIGTERM);  // the window ended before the batch looked
+        return;
+    }
+    std::thread(
+        [pid]
+        {
+            while (getppid() == static_cast<pid_t>(pid)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (stopAsked.load() == 0)
+                kill(getpid(), SIGTERM);  // onStopRequest: passed on to the job
+        })
+        .detach();
+#endif
+}
+
 // Runs one job and waits for its end. Returns whether it could be started; exitCode is what it ended with.
 bool runJob(const string& program, const vector<string>& args, int& exitCode)
 {
@@ -171,6 +233,7 @@ bool runJob(const string& program, const vector<string>& args, int& exitCode)
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
     const vector<wchar_t> wideProgram = toWide(program);
+    // the job stops by itself when this program ends, also by a hard end (BATCH_PARENT, main.cpp watchBatchParent)
     if (!CreateProcessW(wideProgram.data(), commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup,
                         &process))
         return false;
@@ -343,27 +406,80 @@ int runHelper(const string& program, const vector<string>& args, const int secon
     argv.push_back(programCopy.data());
     for (string& arg : copies) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    const pid_t parent = getpid();
+    // ** THE HELPER ENDS WITH TSMUXER, ON EVERY SYSTEM. ** On Linux the system ended it when tsMuxeR ended
+    // (PR_SET_PDEATHSIG); macOS has no such call, and a conversion by ffmpeg went on writing its file for hours after
+    // tsMuxeR had been ended hard (the window's Abort kills it). The helper is now started by a small watch of its own:
+    // a process that holds one end of a pipe whose other end only tsMuxeR holds. When tsMuxeR ends, in whatever way,
+    // the system closes its end, and the watch ends the helper; tsMuxeR ends it the same way, by closing its end. The
+    // watch ends with the helper's own exit code. Both stay in tsMuxeR's process group, so Ctrl+C in a terminal still
+    // reaches the helper; the watch itself takes no stop request, it ends with the helper.
+    int ends[2];
+#ifdef __linux__
+    if (pipe2(ends, O_CLOEXEC) != 0)  // tsMuxeR's end goes to no program it starts
+        return 1;
+#else
+    if (pipe(ends) != 0)
+        return 1;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+#endif
     const pid_t child = fork();
     if (child < 0)
+    {
+        close(ends[0]);
+        close(ends[1]);
         return 1;
+    }
     if (child == 0)
     {
+        close(ends[1]);
+        signal(SIGCHLD, SIG_DFL);  // the helper's end is seen here, also when tsMuxeR was started with it ignored
 #ifdef __linux__
-        // ends with tsMuxeR, also when it is killed (SIGKILL): a conversion by ffmpeg went on writing its file
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (getppid() != parent)
-            _exit(127);
+        const pid_t watch = getpid();
 #endif
-        if (FILE* nothing = fopen("/dev/null", "r+"))
+        const pid_t helper = fork();
+        if (helper < 0)
+            _exit(127);
+        if (helper == 0)
         {
-            dup2(fileno(nothing), 0);
-            dup2(fileno(nothing), 1);
-            dup2(fileno(nothing), 2);
+#ifdef __linux__
+            // and with this watch, when it is ended itself (SIGKILL to every process named tsMuxeR)
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != watch)
+                _exit(127);
+#endif
+            if (FILE* nothing = fopen("/dev/null", "r+"))
+            {
+                dup2(fileno(nothing), 0);
+                dup2(fileno(nothing), 1);
+                dup2(fileno(nothing), 2);
+            }
+            execv(program.c_str(), argv.data());
+            _exit(127);  // the program could not be started
         }
-        execv(program.c_str(), argv.data());
-        _exit(127);  // the program could not be started
+        for (const int sig : {SIGINT, SIGTERM, SIGHUP}) signal(sig, SIG_IGN);
+        for (;;)
+        {
+            int status = 0;
+            if (waitpid(helper, &status, WNOHANG) == helper)
+            {
+                if (WIFEXITED(status))
+                    _exit(WEXITSTATUS(status));
+                raise(SIGKILL);  // ended by a signal, as the helper was (no core of this process)
+                _exit(1);
+            }
+            pollfd end{ends[0], POLLIN, 0};
+            if (poll(&end, 1, 10) > 0)  // tsMuxeR has closed its end or ended: nothing is ever written to the pipe
+            {
+                kill(helper, SIGKILL);
+                while (waitpid(helper, &status, 0) < 0 && errno == EINTR)
+                {
+                }
+                _exit(1);
+            }
+        }
     }
+    close(ends[0]);
     const auto limit = chrono::steady_clock::now() + chrono::seconds(seconds);
     int status = 0;
     for (;;)
@@ -372,11 +488,14 @@ int runHelper(const string& program, const vector<string>& args, const int secon
         if (ended == child)
             break;
         if (ended < 0 && errno != EINTR)
+        {
+            close(ends[1]);
             return 1;
+        }
         const bool stopped = stoppable && stopSignal() != 0;
         if (stopped || chrono::steady_clock::now() > limit)
         {
-            kill(child, SIGKILL);
+            close(ends[1]);  // the watch ends the helper, and itself
             while (waitpid(child, &status, 0) < 0 && errno == EINTR)
             {
             }
@@ -384,6 +503,7 @@ int runHelper(const string& program, const vector<string>& args, const int secon
         }
         usleep(20000);
     }
+    close(ends[1]);
     if (WIFEXITED(status))
     {
         exitCode = WEXITSTATUS(status);
@@ -464,6 +584,22 @@ int run(const string& listFile, const bool stopOnError, const string& argv0)
     bool stopped = false;
     const auto batchStart = chrono::steady_clock::now();
     watchStopRequests();
+    watchCaller();  // before the batch names itself to its jobs below
+#ifdef _WIN32
+    // ** THE JOB STOPS WITH THE BATCH. ** A hard end of the batch (taskkill /F, the window's Abort, which ends the
+    // process at once) left its job running unseen to its end, and it replaced its target (#70). Each job is told
+    // which process runs it, and stops on its own as on Ctrl+Break when that one ends (main.cpp, watchBatchParent):
+    // it removes its unfinished output, and the target stays as it was.
+    SetEnvironmentVariableW(BATCH_PARENT, std::to_wstring(GetCurrentProcessId()).c_str());
+#else
+    // ** ON LINUX AND macOS TOO. ** The job watches for its batch to end, as on Windows (main.cpp, watchBatchParent).
+    // ** THE END OF THE BATCH IS NO SECOND SIGNAL. ** On Linux the system also sent the job SIGTERM when its batch
+    // ended (PR_SET_PDEATHSIG). Ctrl+C in the terminal reaches the batch and its job alike, and the
+    // batch ends at once: the job then had two signals together, and the second could end it at once while it was
+    // removing its unfinished output, which then stayed beside the target. That signal is gone; the watch asks for
+    // the stop only when none is under way, a moment after the batch has ended.
+    setenv(BATCH_PARENT_NAME, std::to_string(getpid()).c_str(), 1);
+#endif
     for (size_t i = 0; i < total; ++i)
     {
         string shown;

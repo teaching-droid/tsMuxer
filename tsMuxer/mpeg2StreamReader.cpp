@@ -593,6 +593,17 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
         }
         // The packets take one frame off the decoding time (readPacket)
         m_curDts = dts + m_pcrIncPerFrame;
+        // after a loss: the I picture goes on at its PES time, and the pictures after it with it, the B pictures
+        // shown before it too (MPEGStreamReader::lossMove)
+        if (const int64_t move = lossMove(byteOf(buff), m_frame.pict_type == PictureCodingType::I_FRAME && !secondField,
+                                          m_curPts, m_curDts);
+            move > 0)
+        {
+            m_curPts += move;
+            m_curDts += move;
+            m_anchorPts += move;
+            m_nextShownPts += move;
+        }
 
         if (m_removePulldown)
         {
@@ -602,6 +613,8 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
             m_testPulldownDts += shownFor;
         }
     }
+    else
+        lossField(byteOf(buff));  // the second field of a picture: not a picture of its own (lossMove)
     m_isFirstFrame = false;
     m_lastIFrame = m_frame.pict_type == PictureCodingType::I_FRAME;
 
@@ -766,4 +779,131 @@ void MPEG2StreamReader::checkFileEnd(const std::string& fileName)
     reportPictureEnd(mpeg2PictureEnd(tail.data(), tail.data() + tail.size(), m_sequence.width, m_sequence.height,
                                      m_sequence.chroma_format, m_sequence.progressive_sequence != 0),
                      "macroblocks");
+}
+
+// Whether two sequence headers, each with the extensions after it as they go out, give the same sequence: the same
+// picture size, aspect ratio, frame rate, bit rate and buffer size, and the same sequence extension (profile and level,
+// scan, chroma format and the rest). The quantiser matrices may differ within one sequence, and
+// the constrained parameters flag is not looked at.
+bool MPEG2StreamReader::sameSequence(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
+{
+    static constexpr size_t HEADER_END = 12;  // the start code and the 8 bytes up to the buffer size
+    if (a.size() < HEADER_END || b.size() < HEADER_END || memcmp(a.data(), b.data(), HEADER_END - 1) != 0 ||
+        (a[HEADER_END - 1] & 0xf8) != (b[HEADER_END - 1] & 0xf8))
+        return false;
+    // the 6 bytes of the sequence extension after its start code, or none
+    const auto extension = [](const std::vector<uint8_t>& v) -> const uint8_t*
+    {
+        for (size_t i = HEADER_END; i + 10 <= v.size(); ++i)
+            if (v[i] == 0 && v[i + 1] == 0 && v[i + 2] == 1 && v[i + 3] == EXT_START_SHORT_CODE &&
+                (v[i + 4] >> 4) == SEQUENCE_EXT)
+                return v.data() + i + 4;
+        return nullptr;
+    };
+    const uint8_t* extA = extension(a);
+    const uint8_t* extB = extension(b);
+    if (extA == nullptr || extB == nullptr)
+        return extA == extB;
+    return memcmp(extA, extB, 6) == 0;
+}
+
+// ** A LATER FILE OF A JOIN THAT BEGINS ANOTHER SEQUENCE. ** A sequence end code ends an MPEG-2 video sequence, and
+// the sequence after it may have another picture size, aspect ratio, frame rate, bit rate, buffer size or profile.
+// Within one sequence a repeated header must say what the first one said. A file that ends with an end code keeps it,
+// also where another file of a join follows, and so does every end code inside a stream: nothing is taken out. A file
+// that ends without one, as a recording cut from a broadcast does, went straight on into the next file of the join,
+// and where that file's sequence header gave other values, the two files were one sequence whose header changed in
+// the middle. Such a join now has a sequence end code at the end of the last picture of the file before, so that the
+// next file begins a sequence of its own. Where the values are the same, nothing is written, and a single file is
+// never changed.
+int MPEG2StreamReader::readPacket(AVPacket& avPacket)
+{
+    if (m_heldFrame)
+    {
+        m_heldFrame = false;
+        avPacket = m_held;
+        return 0;
+    }
+    if (m_joinPos && m_curPos >= m_joinPos && m_bufEnd - m_curPos >= 4 && m_curPos[0] == 0 && m_curPos[1] == 0 &&
+        m_curPos[2] == 1)
+    {
+        // the first unit of the later file
+        m_joinPos = nullptr;
+        m_joinHeader = m_curPos[3] == SEQ_START_SHORT_CODE && m_lastUnitCode != SEQ_END_SHORT_CODE &&
+                       m_lastUnitCode != -1 && !m_seqHeaderCopy.empty();
+        if (m_joinHeader)
+            m_partBefore = m_seqHeaderCopy;
+    }
+    const int rez = MPEGStreamReader::readPacket(avPacket);
+    if (rez != 0)
+        return rez;
+    if (avPacket.size == 0)
+    {
+        // a new picture begins: at a join, its sequence header has been read (and its frame rate and aspect ratio
+        // written as they go out)
+        if (m_joinHeader && avPacket.data == nullptr)
+        {
+            m_joinHeader = false;
+            if (!sameSequence(m_partBefore, m_seqHeaderCopy))
+            {
+                static uint8_t sequenceEnd[4] = {0, 0, 1, SEQ_END_SHORT_CODE};
+                m_held = avPacket;
+                m_heldFrame = true;
+                avPacket.data = sequenceEnd;
+                avPacket.size = 4;
+                avPacket.pts = m_lastPts;
+                avPacket.dts = m_lastDts;
+                avPacket.flags = m_flags;
+                m_lastUnitCode = -1;  // not one of the source, which the info line counts
+                LTRACE(LT_INFO, 2,
+                       "MPEG-2 track " << m_streamIndex
+                                       << ": a later file of the join begins a sequence with other values, and the "
+                                          "file before ends without a sequence end code; one is written there.");
+            }
+        }
+        return 0;
+    }
+    m_joinHeader = false;
+    const uint8_t* d = avPacket.data;
+    if (d != nullptr && avPacket.size >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 1)
+    {
+        if (m_lastUnitCode == SEQ_END_SHORT_CODE)
+            ++m_endCodesInside;
+        m_lastUnitCode = d[3];
+    }
+    m_lastPts = avPacket.pts;
+    m_lastDts = avPacket.dts;
+    return 0;
+}
+
+int MPEG2StreamReader::flushPacket(AVPacket& avPacket)
+{
+    m_heldFrame = false;  // a new picture's mark carries no data
+    const int rez = MPEGStreamReader::flushPacket(avPacket);
+    // the rest of the stream, in one packet: its units after an end code
+    if (avPacket.data != nullptr)
+        for (int i = 0; i + 3 < avPacket.size; ++i)
+            if (avPacket.data[i] == 0 && avPacket.data[i + 1] == 0 && avPacket.data[i + 2] == 1)
+            {
+                if (m_lastUnitCode == SEQ_END_SHORT_CODE)
+                    ++m_endCodesInside;
+                m_lastUnitCode = avPacket.data[i + 3];
+                i += 3;
+            }
+    m_lastUnitCode = -1;
+    if (m_endCodesInside > 0)
+    {
+        if (m_endCodesInside == 1)
+            LTRACE(LT_INFO, 2,
+                   "MPEG-2 track " << m_streamIndex
+                                   << ": 1 sequence end code inside the stream is kept as it is; a new sequence "
+                                      "begins after it.");
+        else
+            LTRACE(LT_INFO, 2,
+                   "MPEG-2 track " << m_streamIndex << ": " << m_endCodesInside
+                                   << " sequence end codes inside the stream are kept as they are; a new sequence "
+                                      "begins after each.");
+        m_endCodesInside = 0;
+    }
+    return rez;
 }

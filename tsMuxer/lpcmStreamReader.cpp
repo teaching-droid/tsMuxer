@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 
 #include <fs/systemlog.h>
 
 #include "ioContextDemuxer.h"
+#include "tsMuxer.h"  // V3_flags
 #include "tsPacket.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -70,6 +72,296 @@ uint8_t* writeLE64(uint8_t* dst, const uint64_t value)
 static constexpr int m2tsFreqs[] = {0, 48000, 0, 0, 96000, 192000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 static constexpr int MAX_HEADER_SIZE = 192;
 
+// ** THE START BIT OF A HEADER IS NO DIFFERENCE BETWEEN TWO FRAMES. ** Bit 5 of the fourth byte of a header can be
+// set on the first frame of a track and on no other. A frame is known as one by the header of the frame beside it,
+// where frames are read (skipDamagedFrames) and where a track is known by its headers: two headers are the same
+// where they differ in that bit only, so that such a first frame is a frame beside the second.
+static bool sameHeader(const uint8_t* a, const uint8_t* b)
+{
+    return memcmp(a, b, 3) == 0 && ((a[3] ^ b[3]) & 0xdf) == 0;
+}
+
+// ** LPCM FRAMES THAT ARE NOT 5 MS LONG ARE KNOWN BY THEIR HEADERS. ** A track was taken for the LPCM of a transport
+// stream only where every frame had one of the sizes a 5 ms frame of a disc has. A file can hold other frames, 360
+// samples of 24 bit at every rate: its track was "Can't detect stream type", and a mux of it wrote nothing. Such a
+// track is taken now where its headers say what it is: each has channels, a rate and a sample size the format has,
+// a size that is a whole number of samples, and the channels, rate and sample size of the first one; each is the
+// header of the frame before or after it, as the frames are read (skipDamagedFrames); and there are two of them, or
+// one whose frame is whole, with fewer bytes than a header behind it.
+// A header the format has: channels, a rate and a sample size it knows, a size that is a whole number of samples and
+// no more than the frame that is read can hold (skipDamagedFrames).
+static bool headerOfTheFormat(const uint8_t* p)
+{
+    static constexpr int CHANNELS[16] = {0, 1, 0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 0};
+    const int size = AV_RB16(p);
+    const int channels = CHANNELS[p[2] >> 4];
+    const int sampleBytes = (p[3] >> 6) == 0 ? 0 : (p[3] >> 6) == 1 ? 2 : 3;
+    // an odd number of channels is stored with one more
+    const int block = ((channels + 1) & ~1) * sampleBytes;
+    return block != 0 && m2tsFreqs[p[2] & 0x0f] != 0 && size != 0 && size % block == 0 &&
+           size + 4 <= MAX_AV_PACKET_SIZE;
+}
+
+// A header where frames are read and where a track is checked for the listing (frameAt): a size that fits a frame,
+// channels, a rate and a sample size
+static bool plausibleHeader(const uint8_t* p)
+{
+    const int size = AV_RB16(p);
+    return size > 0 && size + 4 <= MAX_AV_PACKET_SIZE && (p[2] >> 4) <= 11 && m2tsFreqs[p[2] & 0x0f] != 0 &&
+           (p[3] >> 6) != 0;
+}
+
+// the header and the samples of the frame whose header is at p
+static int64_t frameLength(const uint8_t* p) { return 4 + static_cast<int64_t>(AV_RB16(p)); }
+
+// ** A RUN OF ONE VALUE IS NO FRAME. ** Samples of one value held for a while, as 01 40 01 40, look like a header
+// whose frame is followed by the same header once more, again and again: behind damage they were taken for frames of
+// another layout. Such bytes repeat 24 bytes on where the run has one value a channel, at 16 bit with up to six
+// channels and at 24 bit with up to four, seven or eight; the header and the first samples of a frame of sound do
+// not. A run of another period (16 bit with seven or eight channels, 24 bit with five or six, a tone) whose headers
+// have another layout than the track is kept off where the next frame behind damage is looked for
+// (frameBehindDamage) only where its frames do not reach as far as a frame of the track (runReaches): samples that
+// repeat with the period of a frame of the track (an exact tone, one value a channel, a square wave) can reach so far,
+// and such a run is taken there, as before. It is not kept off where the frame behind a frame is looked at (frameAt).
+// A frame too short to hold the test is not tested.
+static bool runOfOneValue(const uint8_t* p, const uint8_t* end)
+{
+    return end - p >= 36 && frameLength(p) >= 36 && memcmp(p, p + 24, 12) == 0;
+}
+
+// the same channels, rate and sample size; the start bit apart (sameHeader)
+static bool sameLayout(const uint8_t* a, const uint8_t* b) { return a[2] == b[2] && ((a[3] ^ b[3]) & 0xdf) == 0; }
+
+// The frames of the layout of the header at p, read by their sizes from p: 1 where they put a header of that layout
+// span bytes or more on, or end exactly at the end of the data; 0 where they break before that, on four bytes that are
+// no header of that layout; -1 where the data end first. A run in samples that do not repeat does not reach as far as
+// a frame of the track (span), and a new layout does. Samples that repeat with the period of a frame of the track (an
+// exact tone, one value a channel, a square wave) repeat its headers too, and a run in them can cross them and reach
+// so far: such a run is taken, as every first two headers in a row were before. last, where given: the last header of
+// the run.
+static int runReaches(const uint8_t* p, const uint8_t* end, const int64_t span, const uint8_t** last = nullptr)
+{
+    const uint8_t* h = p;
+    int reach = 1;
+    for (;;)
+    {
+        const int64_t length = frameLength(h);
+        if (end - h - length < 4)
+        {
+            reach = end - h == length ? 1 : -1;
+            break;
+        }
+        if (!plausibleHeader(h + length) || !sameLayout(h + length, p))
+        {
+            reach = 0;
+            break;
+        }
+        h += length;
+        if (h - p >= span)
+            break;
+    }
+    if (last != nullptr)
+        *last = h;
+    return reach;
+}
+
+// ** A LONE FRAME OF ANOTHER SIZE IS A FRAME. ** A header was taken where it was the header of the frame before, or
+// where the header behind its frame was the same once more. A track whose frames all have one size but one, as the
+// short last frame of a file of a join, lost that frame and the one in front of it, with two lines "data of the track
+// is lost", although nothing was lost. A header is also taken now where the header behind its frame has the same
+// channels, rate and sample size and is followed, behind its own frame, by the same header once more; or by one more
+// frame of that layout and another size, followed by its same header (two such frames in a row, as where a file of a
+// join ends on a short frame and the next begins with one). Such frames are also taken where they have the layout of
+// the frame before and the frames behind them have another layout and reach as far as a frame of the track
+// (runReaches): the next file of a join can have another layout, and the short frame in front of it was left out with
+// the one before.
+// before: the header of the frame before, or nullptr. A header is also taken where what would decide is not in the
+// data yet; notYet, where given, is then set: the answer can change with more data (skipDamagedFrames). Where the data
+// end exactly at the end of a frame it is not set: a track whose data stop there is taken as it is, and not held back
+// until more of it comes, which can be the end of the whole input. A new layout behind lone frames is not taken before
+// its frames are in the data: notYet is set, and the answer is no until then.
+static bool headerConfirmed(const uint8_t* p, const uint8_t* before, const uint8_t* end, bool* notYet = nullptr)
+{
+    if (before != nullptr && sameHeader(p, before))
+        return true;
+    const int64_t rest = end - p;  // the bytes from p to the end of the data
+    // what decides lies at "upTo" from p, and its header is not in the data: taken, and not yet decided
+    const auto undecided = [&](const int64_t upTo)
+    {
+        if (notYet != nullptr && rest != upTo)
+            *notYet = true;
+        return true;
+    };
+    int64_t at = frameLength(p);
+    if (rest - at < 4)
+        return undecided(at);
+    const uint8_t* const next = p + at;
+    if (sameHeader(next, p))
+        return true;
+    // up to two frames of the same layout and other sizes, then the same header twice or a frame of another layout
+    const uint8_t* q = p;
+    for (int lone = 0; lone < 2; ++lone)
+    {
+        const uint8_t* const r = q + frameLength(q);
+        if (!plausibleHeader(r))
+            return false;
+        if (!sameLayout(r, p))
+        {
+            const int reach = before != nullptr && sameLayout(p, before) ? runReaches(r, end, frameLength(before)) : 0;
+            if (reach < 0 && notYet != nullptr)
+                *notYet = true;
+            return reach > 0;
+        }
+        at += frameLength(r);
+        if (rest - at < 4)
+            return undecided(at);
+        if (sameHeader(p + at, r))
+            return true;
+        q = r;
+    }
+    return false;
+}
+
+// The header at p, or the header before it (or nullptr), once more among the samples of its frame, where the packets
+// of a transport stream put it: a lost packet makes a frame shorter, and the header of the next frame then stands
+// inside the length its own header gives. ** A HEADER IN THE SAMPLES IS NO LOSS WHERE NO LOST PACKET PUTS IT THERE. **
+// Every copy was counted, and a whole frame whose samples held one by chance was left out at the end of the data, with
+// a false "data of the track is lost". A frame comes in packets whose first one holds 170 bytes of it, every other
+// one 184 and the last one the rest, with stuffing, and whole packets are lost: in front of such a header stand
+// 170 + 184 j bytes of the frame (its last packet lost) or its length less 184 k. The 170 bytes are those behind the
+// PES header of a disc and of tsMuxeR (14 bytes, a PTS only, no adaptation field); where the first packet has an
+// adaptation field, a lost last packet is not seen this way (the frame is taken, as before). A lost packet inside the
+// frame is seen whatever the first packet holds. Only these places are looked at.
+static bool holdsHeader(const uint8_t* p, const uint8_t* before)
+{
+    const int64_t length = frameLength(p);
+    const auto headerAt = [&](const int64_t at)
+    { return sameHeader(p + at, p) || (before != nullptr && sameHeader(p + at, before)); };
+    for (int64_t at = 170; at <= length - 4; at += 184)  // its last packet or packets lost
+        if (headerAt(at))
+            return true;
+    for (int64_t at = length - 184; at >= 4; at -= 184)  // whole packets inside it lost
+        if (headerAt(at))
+            return true;
+    return false;
+}
+
+// ** THE FRAME TO READ. ** One rule where frames are read (skipDamagedFrames) and where a track is checked for the
+// listing: a header that can be one and is confirmed, and, where the header behind its frame is in the data, that one
+// too. before: the header of the frame before, or nullptr. notYet: see headerConfirmed. ** A FRAME AT THE END OF THE
+// DATA WAITS ONLY WHERE IT CAN BE DAMAGED. ** Where the data end at a frame or up to three bytes behind it, no header
+// behind it confirms the frame: one that a lost packet had made shorter was handed on whole, with the start of the
+// next frame in it, where its length ended exactly at the end of the data. notYet is set there now where the frame
+// holds a header of the track among its samples where a lost packet puts it (holdsHeader), as such a frame does; a
+// whole frame whose samples hold none there is taken at once.
+static bool frameAt(const uint8_t* p, const uint8_t* before, const uint8_t* end, bool* notYet = nullptr)
+{
+    if (end - p < 4 || !plausibleHeader(p) || runOfOneValue(p, end) || !headerConfirmed(p, before, end, notYet))
+        return false;
+    if (end - p < frameLength(p) + 4)
+    {
+        if (notYet != nullptr && end - p >= frameLength(p) && holdsHeader(p, before))
+            *notYet = true;
+        return true;
+    }
+    const uint8_t* const next = p + frameLength(p);
+    return plausibleHeader(next) && !runOfOneValue(next, end) && headerConfirmed(next, p, end, notYet);
+}
+
+// the first header from p on whose frame is followed by the same header once more
+static uint8_t* twoHeadersInARow(uint8_t* p, const uint8_t* end)
+{
+    for (; end - p >= 4; ++p)
+        if (plausibleHeader(p) && end - p >= frameLength(p) + 4 && sameHeader(p + frameLength(p), p) &&
+            !runOfOneValue(p, end))
+            return p;
+    return nullptr;
+}
+
+// ** BEHIND DAMAGE THE NEXT FRAME HAS THE LAYOUT OF THE TRACK, OR BEGINS A NEW ONE. ** Samples that repeat, a tone or
+// one value a channel, can hold "two headers in a row" of another layout, and they were handed on as frames; and where
+// only the layout of the track was looked for, a track whose layout changed behind damage lost all of its new layout
+// where the old one came back within the data at hand. The next frame is now the first two headers in a row
+// (twoHeadersInARow) with the channels, rate and sample size of the track (layout: the header of the frame before, or
+// nullptr where it is not known), or with another layout where their frames reach as far as a frame of the track
+// (runReaches). Two headers of another layout that do not reach so far are passed over, with the run behind them.
+// undecided, where given, is set where the data end before that is known; those two are taken then.
+static uint8_t* frameBehindDamage(uint8_t* p, const uint8_t* end, const uint8_t* layout, bool* undecided = nullptr)
+{
+    while ((p = twoHeadersInARow(p, end)) != nullptr)
+    {
+        if (layout == nullptr || sameLayout(p, layout))
+            return p;
+        const uint8_t* last = p;
+        const int reach = runReaches(p, end, frameLength(layout), &last);
+        if (reach != 0)
+        {
+            if (reach < 0 && undecided != nullptr)
+                *undecided = true;
+            return p;
+        }
+        p += last - p + 1;  // on behind the last header of the run
+    }
+    return nullptr;
+}
+
+// firstCut: the data are one header of the format and a part of its frame, no more
+static bool framesByTheirHeaders(const uint8_t* buffer, const uint8_t* end, bool& firstCut)
+{
+    firstCut = false;
+    int headers = 0;
+    const uint8_t* before = nullptr;  // the header of the frame before
+    const uint8_t* p = buffer;
+    while (end - p >= 4)
+    {
+        const int size = AV_RB16(p);
+        if (!headerOfTheFormat(p))
+            return false;
+        if (headers > 0 && (p[2] != buffer[2] || (p[3] & 0xc0) != (buffer[3] & 0xc0)))
+            return false;
+        ++headers;
+        if (end - p < 4 + size)
+        {
+            firstCut = headers == 1;
+            return headers >= 2;  // the last frame is cut by the end of the data
+        }
+        const uint8_t* const next = p + 4 + size;
+        if (!headerConfirmed(p, before, end))
+            return false;  // a frame alone among frames of other sizes is not read
+        before = p;
+        p = next;
+    }
+    return headers >= 1;  // fewer bytes than a header are left: they are no frame (flushPacket)
+}
+
+// ** DAMAGE IN THE FIRST DATA OF A TRACK DOES NOT HIDE THE TRACK. ** A track is taken for LPCM where every frame of
+// the data first read fits. One transport packet lost in those data makes a frame shorter, the next header is then
+// looked for in samples, and the answer was "not LPCM" for the whole track: nothing of it was read. Such data are
+// taken where they begin with a header of the format and hold, somewhere, four frames in a row with one header of
+// that layout. The reading of frames leaves the damaged frame out and says so (skipDamagedFrames).
+static bool framesBehindDamage(const uint8_t* buffer, const uint8_t* end)
+{
+    if (end - buffer < 4 || !headerOfTheFormat(buffer))
+        return false;
+    for (const uint8_t* q = buffer; end - q >= 4; ++q)
+    {
+        if (q[2] != buffer[2] || (q[3] & 0xc0) != (buffer[3] & 0xc0) || !headerOfTheFormat(q))
+            continue;
+        const uint8_t* p = q;
+        int run = 1;
+        for (; run < 4; ++run)
+        {
+            const uint8_t* const next = p + 4 + AV_RB16(p);
+            if (end - next < 4 || !sameHeader(next, p))
+                break;
+            p = next;
+        }
+        if (run == 4)
+            return true;
+    }
+    return false;
+}
+
 static const uint32_t RIFF_SMALL = FOUR_CC('r', 'i', 'f', 'f');
 static const uint32_t RIFF_LARGE = FOUR_CC('R', 'I', 'F', 'F');
 static const uint32_t RF64_ID = FOUR_CC('R', 'F', '6', '4');
@@ -89,7 +381,10 @@ int LPCMStreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hd
         return 0;
     int skipBytes = 0;
     int skipBeforeBytes = 0;
+    // the header only: the samples are turned into a WAV where the frame is read (readPacket)
+    m_lookOnly = true;
     const int len = decodeFrame(frame, m_bufEnd, skipBytes, skipBeforeBytes);
+    m_lookOnly = false;
     if (len < 1)
         return 0;
 
@@ -350,7 +645,7 @@ int LPCMStreamReader::convertWavToPCM(uint8_t* start, uint8_t* end)
     end = start + cLen;
     // ** A BLU-RAY LPCM TRACK AT 192 KHZ HAS AT MOST 6 CHANNELS. ** Its rate is at most 27.648 Mbit/s, 6 channels of 24
     // bit at 192 kHz. A WAV of 7 or 8 channels at 192 kHz was written into the frame buffer of 17,284 bytes anyway,
-    // 23,040 bytes for 24 bit 7.1: a crash (also in 3.0.1). It is refused, as a WAV that needs silent channels to reach
+    // 23,040 bytes for 24 bit 7.1: a crash. It is refused, as a WAV that needs silent channels to reach
     // such a layout already was.
     if (bdChannels() > 6 && m_freq == 192000)
         THROW(ERR_USAGE, "Track " << m_streamIndex << " has " << bdChannels()
@@ -499,11 +794,10 @@ int LPCMStreamReader::convertWavToPCM(uint8_t* start, uint8_t* end)
         m_tmpFrameBuffer[2] = (channelsIndex << 4 | sampling_index) & 0xff;
         const int bits_per_sample = (m_bitsPerSample - 12) / 4;
         // Bit 5 of this byte was set on the first frame of every output file (m_firstFrame is
-        // re-armed by onSplitEvent). No disc does that: across two separate disc
-        // sources, bit 5 is clear on ALL 10,014 frames of a 24-bit 5.1 track and all
-        // 18,018 frames of a 16-bit 2.0 one. Setting it was the single byte that stopped a
-        // remuxed LPCM track from being bit-identical to its source. m_firstFrame is still
-        // needed in demux mode, where it triggers the WAV header, so only this use is dropped.
+        // re-armed by onSplitEvent). A disc leaves it clear on every frame, and setting it was
+        // the single byte that stopped a remuxed LPCM track from being bit-identical to its
+        // source. m_firstFrame is still needed in demux mode, where it triggers the WAV header,
+        // so only this use is dropped.
         m_tmpFrameBuffer[3] = (bits_per_sample << 6) & 0xff;
     }
     return static_cast<int>(dst - m_tmpFrameBuffer);
@@ -512,6 +806,17 @@ int LPCMStreamReader::convertWavToPCM(uint8_t* start, uint8_t* end)
 int LPCMStreamReader::convertLPCMToWAV(uint8_t* start, uint8_t* end)
 {
     const int mch = m_channels + (m_channels % 2 == 1 ? 1 : 0);
+    // ** A HEADER WITH NO CHANNELS OR NO SAMPLE SIZE GIVES NO SOUND. ** A header can name a number of channels or a
+    // sample size the format does not have. With no channels the length of a channel was divided by 0, and with no
+    // sample size the channels were stepped through 0 bytes at a time, without end. Such a frame is no sound.
+    if (mch == 0 || (m_bitsPerSample != 16 && m_bitsPerSample != 20 && m_bitsPerSample != 24))
+        return 0;
+    // ** ONLY WHOLE SAMPLE FRAMES ARE TURNED INTO A WAV. ** A frame whose size is no whole number of sample frames (a
+    // size from a damaged header) was worked on up to its last byte: the part of a sample frame at its end was turned
+    // round and moved channel by channel past that end, and one byte past the buffer one channel is held in
+    // meanwhile. That part is no sound: it is left out.
+    if (const int frameBytes = mch * (m_bitsPerSample == 16 ? 2 : 3); frameBytes > 0)
+        end = start + (end - start) / frameBytes * frameBytes;
     const int64_t ch1FullSize = (end - start) / mch;
 
     if (m_lastChannelRemapPos != start)
@@ -992,17 +1297,47 @@ int LPCMStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
     skipBeforeBytes = skipBytes = 0;
     if (m_headerType == LPCMHeaderType::htM2TS)
     {
+        // ** A HEADER IS READ ONLY WHERE ITS FOUR BYTES ARE THERE. ** One to three bytes at the end of the data were
+        // read as a header with the bytes behind the data, and the rate, channels and sample size were taken from
+        // them.
+        if (end - buff < 4)
+            return NOT_ENOUGH_BUFFER;
+        // ** THE CHECK OF A TRACK FOR THE LISTING TAKES A FRAME BY THE RULE OF THE MUX. ** It took every 4 bytes where
+        // a frame ended for a header. Behind a frame that a lost packet had made shorter, it read samples as headers,
+        // and the listing gave a rate of 0 kHz and channels and a sample size from those samples, or "Can't detect
+        // stream type", while the mux read the track. The check now takes a frame where the mux would (frameAt), and
+        // behind damage it looks for the next frame by the search of the mux (findFrame); it still asks for as many
+        // frames in a row there as for any other codec. Fewer bytes than a header behind the last frame are no frame
+        // (flushPacket): they are stepped over.
+        if (m_testMode && !frameAt(buff, m_testBeforeKnown ? m_testBefore : nullptr, end))
+            return 0;
         const int audio_data_payload_size = decodeLPCMHeader(buff);
         if (end - buff < audio_data_payload_size + 4)
             return NOT_ENOUGH_BUFFER;
+        if (m_testMode)
+        {
+            memcpy(m_testBefore, buff, 4);  // of a whole frame only
+            m_testBeforeKnown = true;
+        }
+        const int64_t tail = end - (buff + 4 + audio_data_payload_size);
+        const int strayBytes = m_testMode && tail < 4 ? static_cast<int>(tail) : 0;
+        // ** THE LENGTH OF A FRAME COMES FROM ONE HEADER, TAKEN WHEN THE FRAME IS WHOLE. ** The size was kept from the
+        // frame last found whole, the rate, channels and sample size from the header last looked at: where the bytes
+        // behind a lost packet looked like a header at the end of the data, the time of the hole was worked out from
+        // both, and the sound behind it came early. All four are kept together, from a whole frame only. The bytes of
+        // a second: an odd number of channels is stored with one more, 20 and 24 bits in three bytes.
+        const int sampleBytes = m_bitsPerSample < 16 ? 0 : m_bitsPerSample == 16 ? 2 : 3;
+        m_m2tsPayload = audio_data_payload_size;
+        m_m2tsPerSecond = static_cast<int64_t>(m_freq) * ((m_channels + 1) & ~1) * sampleBytes;
         lookForBursts(buff + 4, buff + 4 + audio_data_payload_size, true);
-        if (m_demuxMode)
+        if (m_demuxMode && !m_lookOnly && !m_testMode)
         {
             const int32_t newSize = convertLPCMToWAV(buff + 4, buff + 4 + audio_data_payload_size);
             skipBytes = audio_data_payload_size - newSize;
             skipBeforeBytes = 4;
             return newSize;
         }
+        skipBytes = strayBytes;
         return 4 + audio_data_payload_size;  // 4 byte header + payload
     }
     if (m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64)
@@ -1065,16 +1400,38 @@ int LPCMStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
 uint8_t* LPCMStreamReader::findFrame(uint8_t* buff, uint8_t* end)
 {
     if (m_headerType == LPCMHeaderType::htNone)
+    {
         if (!detectLPCMType(buff, end - buff))
             return nullptr;
+        if (m_testMode && m_headerType == LPCMHeaderType::htM2TS)
+        {
+            memcpy(m_testFirst, buff, 4);  // detection takes the track by this header
+            m_testFirstKnown = true;
+        }
+    }
+    // ** THE CHECK OF A TRACK FINDS THE NEXT FRAME BEHIND DAMAGE WITH THE LAYOUT OF THE TRACK. ** It took the first two
+    // headers in a row, and samples that repeat in a damaged frame gave a chain of frames of another layout: the
+    // listing named that layout. The check of a track (decodeFrame) takes a frame where the data begin, else the next
+    // frame as the mux finds it (frameBehindDamage), for the layout of the first header of the data.
+    if (m_testMode && m_headerType == LPCMHeaderType::htM2TS && !frameAt(buff, nullptr, end))
+        return frameBehindDamage(buff + 1, end, m_testFirstKnown ? m_testFirst : nullptr);
     return buff;
 }
 
+// ** A FRAME OF LPCM FROM A TRANSPORT STREAM LASTS AS LONG AS ITS SAMPLES. ** The frame of a disc's LPCM is 5 ms long,
+// and every frame read from a transport stream was counted as 5 ms. Its header gives the size of its samples, and a
+// file can hold frames of another length: 240 samples a frame at 96 or 192 kHz are 2.5 and 1.25 ms, and such a track
+// was laid over twice and four times its length, without a word. A frame whose size is not that of 5 ms is now counted
+// by the samples it holds; a frame of 5 ms as before.
 double LPCMStreamReader::getFrameDuration()
 {
-    if (m_frameRest == 0)
-        return static_cast<double>(INTERNAL_PTS_FREQ) / piecesPerSecond();  // 5 ms frames at the rates of a disc
-    return 0;
+    if (m_frameRest != 0)
+        return 0;
+    // of the frame last found whole (decodeFrame)
+    if (m_headerType == LPCMHeaderType::htM2TS && m_m2tsPayload > 0 && m_m2tsPerSecond > 0 &&
+        static_cast<int64_t>(m_m2tsPayload) * 200 != m_m2tsPerSecond)
+        return static_cast<double>(INTERNAL_PTS_FREQ) * m_m2tsPayload / static_cast<double>(m_m2tsPerSecond);
+    return static_cast<double>(INTERNAL_PTS_FREQ) / piecesPerSecond();  // 5 ms frames at the rates of a disc
 }
 
 void LPCMStreamReader::fillDiscoveryData(StreamDiscoveryData& data)
@@ -1291,6 +1648,17 @@ int LPCMStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
 
 void LPCMStreamReader::setHeadersType(const LPCMHeaderType value) { m_headerType = value; }
 
+// ** A TRACK DECLARED AS LPCM IS LISTED ON A FEW WHOLE FRAMES BEHIND DAMAGE. ** The check of a track for the listing
+// asked for ten frames in a row behind every break, and a track whose first frames lost a packet every few frames was
+// "Can't detect stream type", while a typed line read it. A track its transport stream declares as LPCM (stream type
+// 0x80) asks for as many as the other codecs so declared (see SimplePacketizerReader::checkStream); every one of them
+// is a frame by the rule of the mux (frameAt).
+bool LPCMStreamReader::declaredByContainer() const
+{
+    return (m_containerType == ContainerType::ctTS || m_containerType == ContainerType::ctM2TS) &&
+           m_containerDataType == TRACKTYPE_PCM;
+}
+
 bool LPCMStreamReader::detectLPCMType(uint8_t* buffer, const int64_t len)
 {
     if (len == 0)
@@ -1334,7 +1702,12 @@ bool LPCMStreamReader::detectLPCMType(uint8_t* buffer, const int64_t len)
 
     // 2. test for M2TS LPCM headers
     curPos = buffer;
-    while (curPos < end)
+    bool discSizes = true;  // every frame has a size that a 5 ms frame of a disc has
+    // ** THE SIZE OF A FRAME IS READ ONLY WHERE BOTH ITS BYTES ARE THERE. ** Where the data ended one byte into a
+    // header, the size was read from that byte and the byte behind the data, and that byte decided whether the track
+    // was LPCM: a file of whole frames and one byte more gave no sound at all. A header cut off by the end of the
+    // data is now as a frame cut off by it: the frames in front of it decide.
+    while (discSizes && end - curPos >= 2)
     {
         const uint16_t frameLen = AV_RB16(curPos);
         switch (frameLen)
@@ -1353,8 +1726,14 @@ bool LPCMStreamReader::detectLPCMType(uint8_t* buffer, const int64_t len)
             curPos += frameLen + 4;
             break;
         default:
-            return false;
+            discSizes = false;
         }
+    }
+    bool firstCut = false;
+    if (!discSizes && !framesByTheirHeaders(buffer, end, firstCut) && !framesBehindDamage(buffer, end))
+    {
+        m_firstFrameCut = firstCut;
+        return false;
     }
     m_headerType = LPCMHeaderType::htM2TS;
     return true;
@@ -1399,8 +1778,214 @@ bool LPCMStreamReader::beforeFileCloseEvent(File& file)
     return true;
 }
 
+// ** A LOST PACKET LEAVES ITS FRAME OUT, NOT THE WHOLE JOB. ** The LPCM of a disc comes in frames of 5 ms, each a PES:
+// a 4 byte header that gives the size of its samples, then the samples. One TS packet lost inside a PES made the frame
+// that much shorter, the size read from its header took the start of the next frame with it, and the next "header"
+// was read from samples: its size, up to 64 KB, ended the whole job with "AV frame too large" and removed the output,
+// a mux or a demux alike. A header is now taken where it can be one (a size that fits a frame, channels, rate and bits
+// a disc has) and, where it is not the header of the frame before, where the header after its frame is the same once
+// more, or where it begins a lone frame of another size (frameAt). A frame whose next header is none, or the bytes up
+// to the next two such headers in a row, are left out and said, and their time passes: a frame for each started frame
+// of what was left out. A stream with no loss has its headers in place, and nothing changes for it.
+int LPCMStreamReader::skipDamagedFrames()
+{
+    const uint8_t* const end = m_bufEnd;
+    // ** THE HEADER BEFORE IS THAT OF A FRAME READ WHOLE. ** It was kept where a header was only looked at, also one
+    // whose frame ran past the data at hand: with the next data that header was compared with itself, and samples
+    // that looked like a header were handed on as a frame. It is kept now where a frame is handed on (readPacket).
+    // ** A FRAME IS NOT TAKEN ON DATA THAT ARE NOT THERE YET. ** Where the header behind a frame was in the data and
+    // the frame behind that header was not, or where fewer bytes than a header followed the frame, the frame was taken
+    // as it was: a frame damaged by a lost packet, whose size ran into samples that looked like a header, was handed
+    // on whole, with a part of the next frame in it and no word. More data is now waited for where the answer hangs on
+    // what follows (frameAt); in the last data of the input there is nothing to wait for, and the frame is taken,
+    // unless a header of the track stands among its samples where a lost packet puts it (holdsHeader): the frame that
+    // a lost packet made shorter was handed on whole there, and what its length ran into, up to the end of the data.
+    // Where the data end exactly at the end of a frame, or up to three bytes behind the frame to read, it is taken at
+    // once unless a header of the track stands among its samples where a lost packet puts it (frameAt): the track's
+    // data may stop there for long.
+    bool notYet = false;
+    const bool taken = frameAt(m_curPos, m_lastHeaderKnown ? m_lastHeader : nullptr, end, &notYet);
+    if (notYet && !m_lastBlock)
+        return NEED_MORE_DATA;
+    const bool damaged = notYet && end - m_curPos >= frameLength(m_curPos) &&
+                         holdsHeader(m_curPos, m_lastHeaderKnown ? m_lastHeader : nullptr);
+    if (taken && !damaged)
+        return 0;
+    // the next frame (frameBehindDamage); where the data end before it is known whether a new layout begins, more data
+    bool undecided = false;
+    uint8_t* const found = frameBehindDamage(m_curPos + 1, end, m_lastHeaderKnown ? m_lastHeader : nullptr, &undecided);
+    if (undecided && !m_lastBlock)
+        return NEED_MORE_DATA;
+    // not within what is buffered: more data is waited for, and of a long stretch all but its end is left out; at the
+    // end of the stream all of it
+    uint8_t* const to = found != nullptr                          ? found
+                        : m_lastBlock                             ? m_bufEnd
+                        : end - m_curPos > 3 * MAX_AV_PACKET_SIZE ? m_bufEnd - 2 * MAX_AV_PACKET_SIZE
+                                                                  : nullptr;
+    if (to == nullptr)
+        return NEED_MORE_DATA;
+    const int64_t bytes = to - m_curPos;
+    // counted in frames of the size last read whole: the header last looked at may be none (decodeFrame)
+    const int64_t frameBytes = m_m2tsPayload > 0 ? 4 + static_cast<int64_t>(m_m2tsPayload) : bytes;
+    const int64_t frames = (bytes + frameBytes - 1) / frameBytes;
+    const double leftOut = static_cast<double>(frames) * getFrameDuration();
+    if (m_damagedSaid++ < 5)
+        LTRACE(
+            LT_WARN, 2,
+            "Warning: " << getCodecInfo().displayName << " stream (track " << m_streamIndex
+                        << "): data of the track is lost before "
+                        << floatToTime((m_curPts * m_stretch + static_cast<double>(m_timeOffset - PTS_CONST_OFFSET)) /
+                                           INTERNAL_PTS_FREQ,
+                                       ',')
+                        << ", so " << std::llround(leftOut * 1000.0 / INTERNAL_PTS_FREQ)
+                        << " ms of its sound there are left out.");
+    m_curPts += leftOut;
+    m_lostBytes += bytes;
+    m_processedBytes += bytes;
+    m_curPos = to;
+    return found == nullptr ? NEED_MORE_DATA : 0;
+}
+
+// The frame of the samples gathered, filled up with silence where `fill`, at their time; 0, or NEED_MORE_DATA where
+// fewer than 5 ms are gathered and `fill` is not asked
+int LPCMStreamReader::reframedPacket(AVPacket& avPacket, const bool fill)
+{
+    const auto want = static_cast<size_t>(m_rfPerSecond / 200);
+    if (want == 0 || m_rfSamples.empty() || (m_rfSamples.size() < want && !fill))
+        return NEED_MORE_DATA;
+    const size_t take = (std::min)(want, m_rfSamples.size());
+    m_rfOut.assign(m_rfHeader, m_rfHeader + 4);
+    m_rfOut[0] = static_cast<uint8_t>(want >> 8);
+    m_rfOut[1] = static_cast<uint8_t>(want & 0xFF);
+    m_rfOut.insert(m_rfOut.end(), m_rfSamples.begin(), m_rfSamples.begin() + static_cast<std::ptrdiff_t>(take));
+    m_rfOut.resize(4 + want, 0);
+    m_rfSamples.erase(m_rfSamples.begin(), m_rfSamples.begin() + static_cast<std::ptrdiff_t>(take));
+    const double frameTicks = static_cast<double>(INTERNAL_PTS_FREQ) / 200.0 * m_stretch;
+    avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
+    avPacket.stream_index = m_streamIndex;
+    avPacket.codecID = getCodecInfo().codecID;
+    avPacket.codec = this;
+    avPacket.data = m_rfOut.data();
+    avPacket.size = static_cast<int>(m_rfOut.size());
+    avPacket.dts = avPacket.pts = llround(m_rfPts);
+    avPacket.duration = static_cast<int64_t>(frameTicks);
+    m_rfPts += frameTicks;
+    return 0;
+}
+
+// A frame of the source, behind the samples gathered: false where it does not go on from them (another time or
+// another layout), and nothing is gathered then
+bool LPCMStreamReader::gatherFrame(const AVPacket& frame)
+{
+    const double per = static_cast<double>(m_rfPerSecond);
+    if (!m_rfSamples.empty())
+    {
+        const double end = m_rfPts + static_cast<double>(m_rfSamples.size()) * INTERNAL_PTS_FREQ * m_stretch / per;
+        if (memcmp(m_rfHeader + 2, frame.data + 2, 2) != 0 ||
+            std::abs(static_cast<double>(frame.pts) - end) > INTERNAL_PTS_FREQ / 400.0 * m_stretch)
+            return false;
+    }
+    else
+        m_rfPts = static_cast<double>(frame.pts);
+    memcpy(m_rfHeader, frame.data, 4);
+    m_rfSamples.insert(m_rfSamples.end(), frame.data + 4, frame.data + frame.size);
+    return true;
+}
+
 int LPCMStreamReader::readPacket(AVPacket& avPacket)
 {
+    if (m_headerType != LPCMHeaderType::htM2TS || !(V3_flags & BLURAY_OUT) || m_demuxMode)
+        return readSourcePacket(avPacket);
+    while (true)
+    {
+        if (m_rfHeld)
+        {
+            // the frame that did not go on from the samples before it begins the next 5 ms frame
+            AVPacket held;
+            held.data = m_rfHeldData.data();
+            held.size = static_cast<int>(m_rfHeldData.size());
+            held.pts = held.dts = m_rfHeldPts;
+            if (m_rfSamples.empty())
+            {
+                m_rfHeld = false;
+                m_rfPerSecond = m_m2tsPerSecond;
+                gatherFrame(held);
+            }
+            else
+                return reframedPacket(avPacket, true);
+        }
+        if (reframedPacket(avPacket, false) == 0)
+            return 0;
+        const int rez = readSourcePacket(avPacket);
+        if (rez != 0 || avPacket.size <= 4 || avPacket.data == nullptr)
+        {
+            // where samples are gathered, the time said is theirs
+            if (rez == NEED_MORE_DATA && !m_rfSamples.empty())
+                avPacket.dts = avPacket.pts = llround(m_rfPts);
+            return rez;
+        }
+        if (!m_reframe)
+        {
+            if (m_m2tsPayload <= 0 || static_cast<int64_t>(m_m2tsPayload) * 200 == m_m2tsPerSecond)
+                return 0;  // a frame of 5 ms: as it is
+            m_reframe = true;
+            if (!m_testMode)
+                LTRACE(LT_INFO, 2,
+                       getCodecInfo().displayName << " stream (track " << m_streamIndex << "): frames of "
+                                                  << m_m2tsPayload
+                                                  << " bytes are laid into frames of 5 ms, as a disc holds LPCM.");
+        }
+        if (m_rfSamples.empty())
+            m_rfPerSecond = m_m2tsPerSecond;
+        if (!gatherFrame(avPacket))
+        {
+            m_rfHeldData.assign(avPacket.data, avPacket.data + avPacket.size);
+            m_rfHeldPts = avPacket.pts;
+            m_rfHeld = true;
+        }
+    }
+}
+
+int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
+{
+    // the holes behind the place read are of no use any more
+    if (m_curPos != nullptr)
+        while (!m_holes.empty() && m_holes.front().first < m_readBytes - (m_bufEnd - m_curPos)) m_holes.pop_front();
+    if (m_heldOverWait > 0)
+    {
+        const int held = m_heldOverWait;
+        m_heldOverWait = 0;
+        const int sampleSize = sourceSampleBytes() * m_channels;
+        const double startNs = (m_curPts - PTS_CONST_OFFSET) * 1e9 / INTERNAL_PTS_FREQ;
+        const double frameNs = getFrameDuration() * 1e9 / INTERNAL_PTS_FREQ;
+        // the byte the held part ends at, and whether the samples of the gap are missing there: the block behind
+        // the hole is the one behind the gap
+        const int64_t heldEnd = m_readBytes - (m_bufEnd - m_curPos) + held;
+        while (!m_holes.empty() && m_holes.front().first < heldEnd) m_holes.pop_front();
+        const bool holeAtEnd = !m_holes.empty() && m_holes.front().first == heldEnd && !m_timeGaps.empty() &&
+                               m_holes.front().second > 0 &&
+                               m_holes.front().second == m_timeGaps.front().first + m_timeGaps.front().second;
+        if (!m_needSync && m_frameRest == 0 && !m_skipRest && !m_afterData && m_headerType != LPCMHeaderType::htM2TS &&
+            sampleSize > 0 && held % sampleSize == 0 && m_curPos != nullptr && m_bufEnd - m_curPos >= held &&
+            !m_timeGaps.empty() && static_cast<double>(m_timeGaps.front().first) > startNs &&
+            static_cast<double>(m_timeGaps.front().first) < startNs + (holeAtEnd ? 1.5 : 1.0) * frameNs)
+        {
+            m_curPos += held;
+            m_processedBytes += held;
+            m_curPts = PTS_CONST_OFFSET + static_cast<double>(m_timeGaps.front().first) * INTERNAL_PTS_FREQ / 1e9;
+            if (!m_heldOverSaid)
+            {
+                m_heldOverSaid = true;
+                LTRACE(LT_INFO, 2,
+                       getCodecInfo().displayName
+                           << " stream (track " << m_streamIndex << "): " << held / sampleSize
+                           << " samples in front of the pause at "
+                           << floatToTime(static_cast<double>(m_timeGaps.front().first) / 1e9, ',')
+                           << " are left out: they make no whole frame, and the track waited for the other streams "
+                              "over the pause.");
+            }
+        }
+    }
     applyTimeGaps();           // as in the base class
     avPacket.flags = m_flags;  // + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
     avPacket.stream_index = m_streamIndex;
@@ -1417,35 +2002,40 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
     int skipBeforeBytes = 0;
     if (m_needSync)
     {
+        m_firstFrameCut = false;
         uint8_t* frame = findFrame(m_curPos, m_bufEnd);
+        // ** A FIRST BLOCK THAT ENDS INSIDE THE FIRST FRAME IS NO ANSWER YET. ** One header of the format and a part
+        // of its frame say neither that the track is LPCM nor that it is not: the block is kept and looked at again
+        // with the data that follow, where it was given up and every block after it began inside a frame.
+        if (frame == nullptr && m_firstFrameCut && !m_lastBlock)
+        {
+            memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
+            m_tmpBufferLen = m_bufEnd - m_curPos;
+            m_curPos = m_bufEnd;
+            return NEED_MORE_DATA;
+        }
         if (frame == nullptr)
         {
             m_processedBytes += m_bufEnd - m_curPos;
-            // The same accounting as the base class. THIS FUNCTION IS A COPY OF IT, so anything
-            // added there has to be added here too or this codec silently reports nothing.
-            //
-            // IN PRACTICE THESE COUNTERS CANNOT FIRE FOR LPCM, and the reason is worth stating
-            // correctly because an earlier version of this comment stated it wrongly twice.
-            // findFrame CAN return nullptr, at line 614, when m_headerType is htNone and
-            // detectLPCMType fails; decodeFrame CAN answer "this is not a frame", returning 0 at
-            // line 586 when m_bitsPerSample is 0. Both happen: asking for A_LPCM on a TrueHD or
-            // DTS track gives a 0 byte file by exactly that route.
-            //
-            // WHAT ACTUALLY KEEPS THESE AT ZERO IS m_everSynced. On every path that fails, no
-            // frame is ever decoded, so m_everSynced is never set and both guards below are false.
-            // And once a real PCM stream HAS synced it cannot desync, because there is no sync
-            // word to lose: corrupting the samples changes what it sounds like, not whether it
-            // parses. Measured, a stream with 3,000 random bytes altered demuxes to exactly the
-            // same byte count as the original and reports nothing, correctly.
-            //
-            // They are written anyway so that this copy does not silently diverge from the
-            // original, and so that a future change which CAN reject PCM data is counted.
-            // ** DO NOT READ A SILENT LPCM RESULT AS EVIDENCE THAT THE REPORT WORKS. **
+            // The same accounting as the base class. THIS FUNCTION IS A COPY OF IT, so anything added there has to be
+            // added here too. findFrame answers nothing where the type of the track is not known yet and the data are
+            // not LPCM; no frame has been read then, m_everSynced is not set, and nothing is counted. Bytes given up
+            // after a frame was read are held as a loss until a frame is read again. The frames of LPCM from a
+            // transport stream that data lost from the track has damaged are left out and counted elsewhere
+            // (skipDamagedFrames).
             if (m_everSynced)
                 m_pendingLost += m_bufEnd - m_curPos;
             return NEED_MORE_DATA;
         }
+        // ** THE FIRST FRAME IS LOOKED AT, NOT TURNED INTO A WAV, BEFORE IT IS CHECKED. ** In a demux and a Matroska
+        // output the samples of the first frame were turned into those of a WAV in place here and where the descriptor
+        // of the track is made (getTSDescriptor), before the check for damage (skipDamagedFrames) had looked at it.
+        // Where a lost packet had made that frame shorter, its size ran over the header of the second frame, which was
+        // turned round with the samples: the second frame, which was whole, was left out with the damaged one. The
+        // frame is now only looked at in both places, and turned into a WAV where it is read.
+        m_lookOnly = true;
         const int decodeRez = decodeFrame(frame, m_bufEnd, skipBytes, skipBeforeBytes);
+        m_lookOnly = false;
         if (decodeRez == NOT_ENOUGH_BUFFER)
         {
             memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
@@ -1514,6 +2104,14 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
         m_curPos = m_bufEnd;
         return NEED_MORE_DATA;
     }
+    if (m_headerType == LPCMHeaderType::htM2TS &&
+        (skipDamagedFrames() == NEED_MORE_DATA || m_bufEnd - m_curPos < getHeaderLen()))
+    {
+        memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
+        m_tmpBufferLen = m_bufEnd - m_curPos;
+        m_curPos = m_bufEnd;
+        return NEED_MORE_DATA;
+    }
     skipBytes = 0;
     skipBeforeBytes = 0;
     const bool restOfFrame = m_frameRest > 0;
@@ -1553,8 +2151,10 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
     if (frameLen > MAX_AV_PACKET_SIZE)
         THROW(ERR_AV_FRAME_TOO_LARGE, "AV frame too large (" << frameLen << " bytes). Increase AV buffer.")
     avPacket.size = frameLen;
-    avPacket.duration = static_cast<int64_t>(getFrameDuration());  // m_ptsIncPerFrame;
-    m_curPts += static_cast<double>(avPacket.duration);
+    // by the whole length of the frame: an odd number of samples at 192 kHz is not a whole number of clock ticks
+    const double frameDuration = getFrameDuration();
+    avPacket.duration = static_cast<int64_t>(frameDuration);  // m_ptsIncPerFrame;
+    m_curPts += frameDuration;
     doMplsCorrection();
     if ((m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64) && !m_demuxMode)
     {
@@ -1565,6 +2165,11 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
     m_frameNum++;
     if (m_frameNum % 1000 == 0)
         LTRACE(LT_DEBUG, 0, "Processed " << m_frameNum << " " << getCodecInfo().displayName << " frames");
+    if (m_headerType == LPCMHeaderType::htM2TS)
+    {
+        memcpy(m_lastHeader, m_curPos, 4);  // the header before the next frame (skipDamagedFrames)
+        m_lastHeaderKnown = true;
+    }
     m_curPos += frameLen + skipBytes + skipBeforeBytes;
     m_processedBytes += frameLen + skipBytes + skipBeforeBytes;
     // ** THE REST OF A 5 MS FRAME GOES IN THE PES OF ITS FIRST PART. ** A file of a join that does not end on a whole
@@ -1630,6 +2235,31 @@ void LPCMStreamReader::findJoinedFileHeader()
 
 int LPCMStreamReader::flushPacket(AVPacket& avPacket)
 {
+    if (!m_reframe)
+        return flushSourcePacket(avPacket);
+    // the samples gathered for a 5 ms frame, with what the source has left, filled up (readPacket)
+    if (m_rfHeld && m_rfSamples.empty())
+    {
+        AVPacket held;
+        held.data = m_rfHeldData.data();
+        held.size = static_cast<int>(m_rfHeldData.size());
+        held.pts = held.dts = m_rfHeldPts;
+        m_rfHeld = false;
+        gatherFrame(held);
+    }
+    AVPacket rest;
+    if (flushSourcePacket(rest) > 4 && rest.data != nullptr &&
+        m_rfSamples.size() < static_cast<size_t>(m_rfPerSecond / 200))
+        gatherFrame(rest);
+    if (reframedPacket(avPacket, true) == 0)
+        return avPacket.size;
+    avPacket.size = 0;
+    avPacket.data = nullptr;
+    return 0;
+}
+
+int LPCMStreamReader::flushSourcePacket(AVPacket& avPacket)
+{
     avPacket.duration = 0;
     avPacket.data = nullptr;
     avPacket.size = 0;
@@ -1688,6 +2318,15 @@ int LPCMStreamReader::flushPacket(AVPacket& avPacket)
             m_processedBytes += partial;
         }
         m_tmpBufferLen -= partial;
+    }
+    // ** FEWER BYTES THAN A HEADER AT THE END ARE NO FRAME. ** One to three bytes behind the last whole frame of LPCM
+    // from a transport stream are no header and no samples. Handed on, a mux writes them as a frame without a header
+    // and a demux as a part of a sample: they are left out.
+    if (m_headerType == LPCMHeaderType::htM2TS && m_tmpBufferLen > 0 && m_tmpBufferLen < getHeaderLen())
+    {
+        m_processedBytes += m_tmpBufferLen;
+        m_tmpBufferLen = 0;
+        return 0;
     }
     // ** THE LAST 5 MS FRAME OF A DISC OR A TS IS FILLED UP. ** A WAV file gives the length of its audio, and its last
     // part of a frame was sent as a frame of its own and filled up with silence (m_frameRest). PCM of a VOB, a Matroska
@@ -1754,5 +2393,10 @@ const CodecInfo& LPCMStreamReader::getCodecInfo() { return lpcmCodecInfo; }
 void LPCMStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bool lastBlock)
 {
     m_lastChannelRemapPos = nullptr;
+    if (m_waitEnded)
+    {
+        m_waitEnded = false;
+        m_heldOverWait = static_cast<int>(m_tmpBufferLen);
+    }
     SimplePacketizerReader::setBuffer(data, dataLen, lastBlock);
 }

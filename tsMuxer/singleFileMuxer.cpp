@@ -311,16 +311,16 @@ void SingleFileMuxer::openDstFile()
     // A demux names each file after its source, so a raw stream demuxed into its own folder (the window proposes the
     // source's folder) was the source itself: opened for writing, it was emptied while it was read, and the demux
     // still said it was complete. Every name is compared with the sources before any file is opened, in the folder the
-    // files end up in when they are written into a temporary folder first.
+    // files end up in when they are written into a temporary folder first. It is refused as a mux onto its source is,
+    // with exit code 1: it ended with 3, the code of an output that cannot be written.
     const string finalDir =
         m_owner->demuxFolder().empty() ? dir : closeDirPath(toNativeSeparators(m_owner->demuxFolder()));
     for (auto& [index, outputs] : m_streamInfo)
         for (StreamInfo* si : outputs)
             if (const std::string src = m_owner->sourceSameAs(finalDir + si->m_fileName); !src.empty())
-                THROW(ERR_CANT_CREATE_FILE, "The demux would write " << finalDir + si->m_fileName
-                                                                     << ", which is the source " << src
-                                                                     << " itself, and destroy it. Choose another "
-                                                                        "output folder.")
+                THROW(ERR_USAGE, "The demux would write " << finalDir + si->m_fileName << ", which is the source "
+                                                          << src
+                                                          << " itself, and destroy it. Choose another output folder.")
     for (auto& [index, outputs] : m_streamInfo)
         for (StreamInfo* si : outputs)
         {
@@ -556,7 +556,7 @@ bool SingleFileMuxer::muxPacketTo(StreamInfo* streamInfo, AVPacket& avPacket)
             // Only whole 64 KiB units go to the file here, as everywhere else on this path: the file
             // is written unbuffered, and Windows refuses a write of any other size (error 87). This
             // flush sent the whole buffer, so a FLAC frame larger than the room left (7.1, 24 bit,
-            // 96 kHz: 72 to 193 KB each) stopped the demux after 2 MiB with a bare "T" (W1-4). The
+            // 96 kHz: 72 to 193 KB each) stopped the demux after 2 MiB with a bare "T". The
             // rest stays in front of the frame, as doFlush keeps it; the new buffer is made large
             // enough for the two together.
             const int toFileLen = streamInfo->m_bufLen & 0x7fff0000;

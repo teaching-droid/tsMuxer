@@ -444,6 +444,35 @@ DiscTitleDialog::DiscTitleDialog(const QString& disc, const DiscTitleList& list,
             {
                 for (int c = 0; c < m_tree->columnCount(); ++c) m_tree->resizeColumnToContents(c);
             });
+    // The row title=main takes (discTitles.cpp, mainChoice): where the first main title misses clips ("missing ..." in
+    // its note), the first version of it right after it whose clips are all there
+    if (first && !list.dvd)
+    {
+        const auto misses = [](const DiscTitleRow& r)
+        { return r.note.startsWith(QLatin1String("missing ")) || r.note.contains(QLatin1String("; missing ")); };
+        const int mainIndex = first->data(0, Qt::UserRole).toInt();
+        if (mainIndex >= 0 && mainIndex < list.titles.size() && list.titles[mainIndex].isMain &&
+            misses(list.titles[mainIndex]))
+        {
+            const QString prefix = QStringLiteral("version of title %1").arg(list.titles[mainIndex].number);
+            for (int k = mainIndex + 1; k < list.titles.size() && !list.titles[k].isMain; ++k)
+            {
+                const QString& note = list.titles[k].note;
+                if (!note.startsWith(prefix) || note.size() == prefix.size() ||
+                    (note[prefix.size()] != QLatin1Char(':') && note[prefix.size()] != QLatin1Char(',')))
+                    break;
+                if (misses(list.titles[k]))
+                    continue;
+                for (int t = 0; t < m_tree->topLevelItemCount(); ++t)
+                    if (m_tree->topLevelItem(t)->data(0, Qt::UserRole).toInt() == k)
+                    {
+                        first = m_tree->topLevelItem(t);
+                        break;
+                    }
+                break;
+            }
+        }
+    }
     if (first)
         m_tree->setCurrentItem(first);
     layout->addWidget(m_tree);

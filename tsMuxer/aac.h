@@ -56,6 +56,13 @@ class AACCodec
     static int explicitSbrRate(const uint8_t* config, int size);
     // The srcaacsbr track parameter for such a config, "<output rate>:<the config in hex>"; empty for any other.
     static std::string sbrParam(const uint8_t* config, int size);
+    // Why an ADTS header cannot describe an AudioSpecificConfig, as the end of a sentence; empty where it can, and for
+    // a config too short to read.
+    static std::string adtsProblem(const uint8_t* config, int size);
+    // what such a track can be muxed by, after adtsProblem's sentence
+    static constexpr const char* ADTS_WAY_OUT =
+        ". Where the listing names the track as AAC, convert=lpcm on its line (or convert=ac3, up to 5.1) converts "
+        "it with your ffmpeg; elsewhere convert it with ffmpeg before the mux";
 
     int m_id;
     int m_layer;
