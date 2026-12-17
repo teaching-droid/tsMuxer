@@ -617,6 +617,17 @@ std::string toUtf8(const wchar_t* wideStr)
     return s;
 }
 
+std::wstring wideName(const std::string& utf8) { return {toWide(utf8).data()}; }
+
+bool sameFileName(const std::wstring& a, const std::wstring& b)
+{
+    // a letter and its capital are one UTF-16 unit each, so names of two lengths are two names
+    if (a.size() != b.size())
+        return false;
+    return a.empty() || CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
+                                             static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
 std::string systemErrorText(const std::error_code& ec)
 {
     if (ec.category() != std::system_category())

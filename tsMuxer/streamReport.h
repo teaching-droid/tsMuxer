@@ -33,7 +33,8 @@ class StreamReport
         Open
     };
 
-    static bool wanted;  // the run is a scan: the readers count
+    static bool wanted;  // the run is a scan: the block is given
+    static bool counts;  // the readers count: in a scan, and in a mux, which judges the frame rate by it
 
     void picture(Picture type, Group group, bool usedAsReference);
     // of the picture given last
@@ -47,6 +48,9 @@ class StreamReport
     void bytes(int64_t dts, int64_t count);
 
     [[nodiscard]] bool empty() const { return m_count[0] + m_count[1] + m_count[2] == 0; }
+    [[nodiscard]] int64_t pictures() const { return m_count[0] + m_count[1] + m_count[2]; }
+    // pictures coded as two fields, or held for a third one
+    [[nodiscard]] bool onFields() const { return m_fieldPictures > 0 || m_heldPictures > 0; }
     // The lines of the block, without its heading. fps: the frame rate of the track, 0 where it is not known.
     // interlaced: what the reader says of the stream, for a reader that gave no coded().
     [[nodiscard]] std::vector<std::string> lines(double fps, bool interlaced) const;

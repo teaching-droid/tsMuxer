@@ -86,16 +86,64 @@ bool MLPCodec::isMinorSync(const uint8_t* buffer, uint8_t* end) const
     int p = 0;
     for (int i = -1; i < m_substreams; i++)
     {
+        if (end - buffer < p + 2)  // a count from a refused major sync can reach past the data
+            return false;
         parity_bits ^= buffer[p++];
         parity_bits ^= buffer[p++];
         // dynamic_range_control data if extra_substream_word flag
         if (i < 0 || buffer[p - 2] & 0x80)
         {
+            if (end - buffer < p + 2)
+                return false;
             parity_bits ^= buffer[p++];
             parity_bits ^= buffer[p++];
         }
     }
     return ((parity_bits >> 4) ^ (parity_bits & 0xF)) == 0xF;
+}
+
+// ** A WALK OVER THE UNITS TAKES THE SUBSTREAMS FROM THE MAJOR SYNCS IT PASSES. ** The parity of a minor sync covers
+// the header of each substream, so it holds only with the count of the major sync in front of it. The walk checks a
+// minor sync with the count of the last major sync it passed, and before the first one with the count the reader
+// holds. The reader of TrueHD with its AC-3 core holds the count of the first major sync of the job, which can be that
+// of an earlier file of a join: such a count is not trusted, and where it does not fit, a count that fits the unit
+// and the one behind it is taken instead. Where none fits, no unit begins there (0).
+int64_t MLPCodec::walkUnit(const uint8_t* const buffer, const uint8_t* const end, const uint8_t known,
+                           const bool trusted)
+{
+    const int len = getFrameSize(buffer);
+    if (len < 8)
+        return 0;
+    if (buffer[4] == 0xF8 && buffer[5] == 0x72 && buffer[6] == 0x6F && (buffer[7] == 0xBA || buffer[7] == 0xBB))
+    {
+        MLPCodec sync;
+        if (sync.decodeFrame(const_cast<uint8_t*>(buffer), const_cast<uint8_t*>(end)))
+            *this = sync;
+        return len;
+    }
+    MLPCodec check;
+    check.m_substreams = m_substreams != 0 ? m_substreams : known;
+    if (check.m_substreams == 0)
+        return -1;
+    if (check.isMinorSync(buffer, const_cast<uint8_t*>(end)))
+        return len;
+    if (trusted)
+        return 0;
+    const uint8_t* const next = buffer + len;
+    for (uint8_t count = 1; count <= 4; ++count)
+    {
+        check.m_substreams = count;
+        if (count == m_substreams || count == known || !check.isMinorSync(buffer, const_cast<uint8_t*>(end)) ||
+            end - next < MLP_FULL_HEADER_LEN)
+            continue;
+        if ((next[0] == 0x0B && next[1] == 0x77) || (next[4] == 0xF8 && next[5] == 0x72 && next[6] == 0x6F) ||
+            check.isMinorSync(next, const_cast<uint8_t*>(end)))
+        {
+            m_substreams = count;
+            return len;
+        }
+    }
+    return 0;
 }
 
 // returns true if TrueHD or MLP frame, false on error

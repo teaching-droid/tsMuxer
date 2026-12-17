@@ -41,8 +41,20 @@ bool readBlock(const File& file, const int64_t offset, uint8_t* buffer, const ui
     return file.seek(offset) == offset && file.read(buffer, size) == static_cast<int>(size);
 }
 
+// Whether three packets in a row begin with their sync byte, at any place past the 16 bytes an encrypted unit keeps
+// readable: the packets of a clear unit that lost bytes do, those before the loss at their place and those after it
+// moved by it
+bool packetsInRow(const std::vector<uint8_t>& unit)
+{
+    constexpr size_t PACKET = 192;
+    for (size_t at = 16; at + 2 * PACKET < unit.size(); ++at)
+        if (unit[at] == 0x47 && unit[at + PACKET] == 0x47 && unit[at + 2 * PACKET] == 0x47)
+            return true;
+    return false;
+}
+
 // .m2ts: aligned units of 6144 bytes; encrypted when the first packet starts with its sync byte, a later one does not,
-// and the copy permission bits of the first header are set
+// no packets in a row do at another place, and the copy permission bits of the first header are set
 Sampled sampleM2ts(const File& file, const int64_t size)
 {
     constexpr uint32_t UNIT = 6144;
@@ -55,7 +67,7 @@ Sampled sampleM2ts(const File& file, const int64_t size)
         ++s.tested;
         bool allSync = true;
         for (uint32_t k = 1; k < 32 && allSync; ++k) allSync = unit[4 + 192 * k] == 0x47;
-        if (!allSync && (unit[0] & 0xC0) != 0)
+        if (!allSync && (unit[0] & 0xC0) != 0 && !packetsInRow(unit))
             ++s.encrypted;
     }
     return s;

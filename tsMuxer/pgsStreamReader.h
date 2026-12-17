@@ -51,8 +51,10 @@ class PGSStreamReader final : public AbstractStreamReader
         delete[] m_renderedData;
         delete m_render;
     }
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    // more of a segment handed out in pieces follows (see AbstractStreamReader)
+    [[nodiscard]] bool morePiecesFollow() const override;
+    int flushPacket(MediaPacket& avPacket) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     // A join of .sup files: where each file starts in the output, in ns, the first file at 0 (see SRTStreamReader)
     void setJoinStarts(std::vector<int64_t> ns) { m_joinStartsNs = std::move(ns); }
@@ -95,7 +97,7 @@ class PGSStreamReader final : public AbstractStreamReader
     bool isPiP = false;
 
    protected:
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
 
    private:
@@ -115,7 +117,7 @@ class PGSStreamReader final : public AbstractStreamReader
     {
         stParsePES,
         stParsePGS,
-        stAVPacketFragmented
+        stMediaPacketFragmented
     };
     enum class CompositionState
     {
@@ -281,7 +283,7 @@ class PGSStreamReader final : public AbstractStreamReader
     std::deque<PgsForcedFilter::Segment> m_forcedOut;  // the segments to hand out
     size_t m_forcedOutPos = 0;                         // how much of the first of them is handed out
     bool m_forcedPacket = false;                       // the packet handed out last is one of them
-    int readSourcePacket(AVPacket& avPacket);
+    int readSourcePacket(MediaPacket& avPacket);
 
     CompositionState composition_state;
 

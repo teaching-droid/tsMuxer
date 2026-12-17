@@ -54,8 +54,13 @@ bool VpxStreamReader::readIvfHeaderOf(const uint8_t* data, const int size, const
 {
     // "DKIF", version (2), header size (2), fourcc, width (2), height (2), time base denominator (4) and numerator (4),
     // frames (4), unused (4). Then each frame: its size (4), its time in the time base (8), the frame.
-    if (size < 32 || memcmp(data, "DKIF", 4) != 0 || memcmp(data + 8, fourcc, 4) != 0)
+    // The fourcc is read whatever its case ("vp90" too)
+    const auto upper = [](const uint8_t c) { return c >= 'a' && c <= 'z' ? static_cast<uint8_t>(c - 'a' + 'A') : c; };
+    if (size < 32 || memcmp(data, "DKIF", 4) != 0)
         return false;
+    for (int i = 0; i < 4; ++i)
+        if (upper(data[8 + i]) != static_cast<uint8_t>(fourcc[i]))
+            return false;
     const auto le = [data](const int at, const int bytes)
     {
         uint64_t v = 0;
@@ -122,6 +127,14 @@ void VpxStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
             if (m_fps == 0.0 && fps > 0)
                 setFPS(correctFps(fps));
         }
+        else if (getSrcContainerType() == ContainerType::ctNone)
+            // ** A FILE OF ITS OWN IS AN IVF FILE. ** VP8 and VP9 come framed only from a container; a file read on
+            // its own was read as framed data when its header was not that of an IVF file of the codec ("DKIX" for
+            // "DKIF"): the bytes that looked like start codes were written out as frames no decoder reads, and the job
+            // ended as done. It now stops with a message.
+            THROW(ERR_SOURCE, "The " << (m_vp9 ? "VP9" : "VP8")
+                                     << " file is not an IVF file of the codec: its header is not one. Only IVF files "
+                                        "and VP8 or VP9 tracks of a Matroska, WebM or MP4 file can be read.")
         else
             m_input = Input::FRAMED;
     }
@@ -131,6 +144,18 @@ void VpxStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
         return;
     }
     m_ivfRead += dataLen;
+    // the first block of a later file of a join (onJoinedFileStart): its file header is skipped as the first file's
+    // was. A file that is not an IVF file of the codec would be read as frames of the file before.
+    if (m_ivfJoin && dataLen > 0)
+    {
+        m_ivfJoin = false;
+        double joinFps = 0;
+        if (!readIvfHeaderOf(block, static_cast<int>(dataLen), m_vp9 ? "VP90" : "VP80", joinFps))
+            THROW(ERR_SOURCE, "File " << m_joinFile << " of the " << (m_vp9 ? "VP9" : "VP8")
+                                      << " join is not an IVF file, and file 1 is. The files of a join have to be in "
+                                         "one form: convert them to IVF files first.")
+        m_ivfHeaderLeft = block[6] | block[7] << 8;
+    }
     if (m_ivfDamagedSize != 0)
     {
         m_ivfLeftOut += dataLen;
@@ -140,7 +165,7 @@ void VpxStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
                        << m_ivfDamagedSize
                        << " bytes, more than any frame can have, so the file is damaged there. The frames before it "
                           "are kept; the rest of the file, "
-                       << m_ivfLeftOut << " bytes, is left out.");
+                       << m_ivfLeftOut - m_ivfLeftOutBefore << " bytes, is left out.");
         MPEGStreamReader::setBuffer(data, 0, lastBlock);
         return;
     }
@@ -191,7 +216,7 @@ void VpxStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
                    << m_ivfDamagedSize
                    << " bytes, more than any frame can have, so the file is damaged there. The frames before it are "
                       "kept; the rest of the file, "
-                   << m_ivfLeftOut << " bytes, is left out.");
+                   << m_ivfLeftOut - m_ivfLeftOutBefore << " bytes, is left out.");
     if (lastBlock && !m_pending.empty())
     {
         LTRACE(LT_WARN, 2, "IVF: the file ends inside a frame, " << m_pending.size() << " bytes left out");
@@ -201,6 +226,33 @@ void VpxStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
     if (!framed.empty())  // an empty vector may have no data pointer, which memcpy must not get even for 0 bytes
         memcpy(m_convBuffer.data() + MAX_AV_PACKET_SIZE, framed.data(), framed.size());
     MPEGStreamReader::setBuffer(m_convBuffer.data(), static_cast<uint32_t>(framed.size()), lastBlock);
+}
+
+// ** A JOIN OF IVF FILES READS EVERY FILE. ** ("a.ivf"+"b.ivf") The file header of the second file was read as a frame
+// of the first, its size as one no frame can have: the rest was left out as damaged, and a demux held the first file
+// alone (a Matroska output stopped half way). Each later file's header is skipped as the first one's, as for AV1 in IVF
+// (av1StreamReader.cpp). A frame the file before ended in is left out with what the end of a file says of it, and a
+// damaged file leaves out its own rest only. A later file that is not an IVF file stops the job.
+void VpxStreamReader::onJoinedFileStart()
+{
+    MPEGStreamReader::onJoinedFileStart();
+    if (m_input != Input::IVF)
+        return;
+    if (m_ivfDamagedSize != 0)
+        LTRACE(LT_WARN, 2,
+               "Warning: IVF: a frame gives its size as "
+                   << m_ivfDamagedSize
+                   << " bytes, more than any frame can have, so the file is damaged there. The frames before it are "
+                      "kept; the rest of the file, "
+                   << m_ivfLeftOut - m_ivfLeftOutBefore << " bytes, is left out.");
+    else if (!m_pending.empty())
+        LTRACE(LT_WARN, 2, "IVF: the file ends inside a frame, " << m_pending.size() << " bytes left out");
+    m_pending.clear();
+    m_ivfDamagedSize = 0;
+    m_ivfLeftOutBefore = m_ivfLeftOut;
+    m_ivfHeaderLeft = 0;
+    m_ivfJoin = true;
+    ++m_joinFile;
 }
 
 int VpxStreamReader::prepareDemuxPacket(uint8_t* data, const int size, const uint8_t** outData)
@@ -251,7 +303,7 @@ int VpxStreamReader::prepareDemuxPacket(uint8_t* data, const int size, const uin
         le(m_height, 2);
         le(rate, 4);
         le(scale, 4);
-        le(0, 4);  // the frame count, not known yet
+        le(0, 4);  // the frame count, not known yet: written at the end (beforeFileCloseEvent)
         le(0, 4);
     }
     le(frame.size(), 4);
@@ -259,6 +311,21 @@ int VpxStreamReader::prepareDemuxPacket(uint8_t* data, const int size, const uin
     m_demuxBuffer.insert(m_demuxBuffer.end(), frame.begin(), frame.end());
     *outData = m_demuxBuffer.data();
     return static_cast<int>(m_demuxBuffer.size());
+}
+
+// ** THE IVF FILE HEADER SAYS ITS FRAMES. ** A demux wrote 0 as the frame count of the IVF file header, which is not
+// known before the end: a reader that takes it as the length of the stream found none. It is written at the end now. An
+// output that cannot be written back to keeps the 0.
+bool VpxStreamReader::beforeFileCloseEvent(File& file)
+{
+    if (!m_ivfHeaderWritten)
+        return true;
+    file.sync();
+    if (file.seek(24, File::SeekMethod::smBegin) != 24)
+        return true;
+    uint8_t count[4];
+    for (int i = 0; i < 4; ++i) count[i] = static_cast<uint8_t>(static_cast<uint64_t>(m_demuxFrames) >> (8 * i));
+    return file.write(count, 4) == 4;
 }
 
 bool VpxStreamReader::parseFrameHeader(const uint8_t* frame, const int size)

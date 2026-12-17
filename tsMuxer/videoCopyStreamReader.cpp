@@ -73,15 +73,15 @@ void VideoCopyStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, boo
         m_input.insert(m_input.end(), data + MAX_AV_PACKET_SIZE, data + MAX_AV_PACKET_SIZE + dataLen);
 }
 
-int VideoCopyStreamReader::readPacket(AVPacket& avPacket)
+int VideoCopyStreamReader::readPacket(MediaPacket& avPacket)
 {
-    avPacket.codec = this;
-    avPacket.codecID = getCodecInfo().codecID;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.flags = 0;
-    avPacket.duration = 0;
+    avPacket.producer = this;
+    avPacket.codecNumber = getCodecInfo().codecID;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.packetFlags = 0;
+    avPacket.shownDuration = 0;
 
     for (;;)
     {
@@ -129,12 +129,12 @@ int VideoCopyStreamReader::readPacket(AVPacket& avPacket)
             m_firstDuration = duration;
         else if (m_frames == 1 && m_fps == 0 && m_firstDuration > 0)
             m_fps = static_cast<double>(INTERNAL_PTS_FREQ) / static_cast<double>(m_firstDuration);
-        avPacket.pts = pts;
-        avPacket.dts = dts;
-        avPacket.duration = duration > 0 ? duration : 0;
-        avPacket.flags = key ? AVPacket::IS_IFRAME : 0;
-        avPacket.data = m_packet.data();
-        avPacket.size = static_cast<int>(m_packet.size());
+        avPacket.presentTime = pts;
+        avPacket.decodeTime = dts;
+        avPacket.shownDuration = duration > 0 ? duration : 0;
+        avPacket.packetFlags = key ? MediaPacket::IS_IFRAME : 0;
+        avPacket.payload = m_packet.data();
+        avPacket.payloadSize = static_cast<int>(m_packet.size());
         m_inputPos += HEAD + dataSize;
         m_processedSize += static_cast<int64_t>(HEAD + dataSize);
         ++m_frames;
@@ -142,13 +142,13 @@ int VideoCopyStreamReader::readPacket(AVPacket& avPacket)
     }
 }
 
-int VideoCopyStreamReader::flushPacket(AVPacket& avPacket)
+int VideoCopyStreamReader::flushPacket(MediaPacket& avPacket)
 {
     const int rez = readPacket(avPacket);
     if (rez == NEED_MORE_DATA)
     {
-        avPacket.data = nullptr;
-        avPacket.size = 0;
+        avPacket.payload = nullptr;
+        avPacket.payloadSize = 0;
         return 0;
     }
     return rez;

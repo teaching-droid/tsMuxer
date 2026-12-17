@@ -90,7 +90,10 @@ H264StreamReader::~H264StreamReader()
 void H264StreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
 {
     if (data.fps > 0.0 && m_fps == 0.0)
+    {
         setFPS(data.fps);
+        m_rateFromProbe = true;
+    }
 }
 
 // Whether an interlaced stream codes its pictures as frames (MBAFF) and no fields: the field_pic_flag of the first
@@ -301,7 +304,7 @@ CheckStreamRez H264StreamReader::checkStream(uint8_t* buffer, int len)
             try
             {
                 uint8_t tmpBuffer[512];
-                int toDecode = static_cast<int>(FFMIN(sizeof(tmpBuffer) - 8, nextNal - nal));
+                int toDecode = static_cast<int>(smallerOf(sizeof(tmpBuffer) - 8, nextNal - nal));
                 int decodedLen = SliceUnit::decodeNAL(nal, nal + toDecode, tmpBuffer, sizeof(tmpBuffer));
                 int nalRez = slice.deserialize(tmpBuffer, tmpBuffer + decodedLen, m_spsMap, m_ppsMap);
                 if (nalRez != 0)
@@ -334,6 +337,16 @@ CheckStreamRez H264StreamReader::checkStream(uint8_t* buffer, int len)
     rez.framesOnly = interlacedFrames && !fields;
 
     return rez;
+}
+
+// ** NO SPS OR PPS. ** A stream whose pictures came without the parameter sets to read them with gave no picture, and
+// was refused as data of another codec, or, as a view of a 3D track, with the share of the source read. Data of
+// another codec has more than half of its bytes in units H.264 cannot have, and is left to that rule.
+std::string H264StreamReader::emptyTrackReason() const
+{
+    if (m_slicesWithoutSets == 0 || (!m_spsMap.empty() && !m_ppsMap.empty()) || getUnusableBytes() > getUnitBytes() / 2)
+        return {};
+    return missingSetsText("H.264", {{"SPS", m_spsMap.empty()}, {"PPS", m_ppsMap.empty()}});
 }
 
 const CodecInfo& H264StreamReader::getCodecInfo()
@@ -384,7 +397,7 @@ static void setInitialCpbRemovalDelay(SEIUnit& sei, const SPSUnit& sps)
     }
 }
 
-int H264StreamReader::readPacket(AVPacket& avPacket)
+int H264StreamReader::readPacket(MediaPacket& avPacket)
 {
     const int rez = MPEGStreamReader::readPacket(avPacket);
     int added = 0;
@@ -399,7 +412,7 @@ int H264StreamReader::readPacket(AVPacket& avPacket)
     return rez;
 }
 
-int H264StreamReader::flushPacket(AVPacket& avPacket)
+int H264StreamReader::flushPacket(MediaPacket& avPacket)
 {
     const int rez = MPEGStreamReader::flushPacket(avPacket);
     int added = addFrameData(avPacket);
@@ -439,22 +452,22 @@ void H264StreamReader::hrdWarning()
 // SEI are left out (skipNal), so it had an HRD and no SEI for it. For such an output (setAddDataInPackets) the units
 // writeAdditionData gives are put in front of the first packet of each frame that is not the stream's own
 // delimiter. Returns the bytes put in front.
-int H264StreamReader::addFrameData(AVPacket& avPacket)
+int H264StreamReader::addFrameData(MediaPacket& avPacket)
 {
-    if (!m_addDataInPackets || !m_needSeiCorrection || m_mvcSubStream || m_mvcPrimaryStream || avPacket.size <= 0 ||
-        (m_addDataDtsKnown && avPacket.dts == m_addDataDts))
+    if (!m_addDataInPackets || !m_needSeiCorrection || m_mvcSubStream || m_mvcPrimaryStream || avPacket.payloadSize <= 0 ||
+        (m_addDataDtsKnown && avPacket.decodeTime == m_addDataDts))
         return 0;
     // The stream's own delimiter stays a packet of its own, first in the frame, and the units go in front of the
-    // packet after it: so only what tsMuxeR writes is put in front of a packet (AVPacket::addedBytes), and the
+    // packet after it: so only what tsMuxeR writes is put in front of a packet (MediaPacket::addedBytes), and the
     // delimiter keeps the framing the source gave it.
-    const int startCode = avPacket.size >= 4 && avPacket.data[0] == 0 && avPacket.data[1] == 0
-                              ? (avPacket.data[2] == 1                            ? 3
-                                 : avPacket.data[2] == 0 && avPacket.data[3] == 1 ? 4
+    const int startCode = avPacket.payloadSize >= 4 && avPacket.payload[0] == 0 && avPacket.payload[1] == 0
+                              ? (avPacket.payload[2] == 1                            ? 3
+                                 : avPacket.payload[2] == 0 && avPacket.payload[3] == 1 ? 4
                                                                                   : 0)
                               : 0;
-    if (startCode > 0 && startCode < avPacket.size)
+    if (startCode > 0 && startCode < avPacket.payloadSize)
     {
-        const auto nalType = static_cast<NALUnit::NALType>(avPacket.data[startCode] & 0x1f);
+        const auto nalType = static_cast<NALUnit::NALType>(avPacket.payload[startCode] & 0x1f);
         if (nalType == NALUnit::NALType::nuDelimiter || nalType == NALUnit::NALType::nuDRD)
         {
             if (!m_frameStartKnown)
@@ -466,23 +479,23 @@ int H264StreamReader::addFrameData(AVPacket& avPacket)
             return 0;
         }
     }
-    m_addDataDts = avPacket.dts;
+    m_addDataDts = avPacket.decodeTime;
     m_addDataDtsKnown = true;
     // the packet is not counted yet (countHrdBytes): the frame starts here, or at its delimiter
     m_hrdBytesBefore = m_frameStartKnown ? m_frameStart : m_hrdBytes;
     m_hrdVclBytesBefore = m_frameStartKnown ? m_frameStartVcl : m_hrdVclBytes;
     m_frameStartKnown = false;
-    std::vector<uint8_t> buffer(static_cast<size_t>(avPacket.size) + 65536);
+    std::vector<uint8_t> buffer(static_cast<size_t>(avPacket.payloadSize) + 65536);
     const int len = writeAdditionData(buffer.data(), buffer.data() + buffer.size(), avPacket, nullptr);
     m_hrdAuAdded = 0;  // here the units are in the packet, and counted with it
     if (len <= 0)
         return 0;
     buffer.resize(len);
-    if (avPacket.size > 0)
-        buffer.insert(buffer.end(), avPacket.data, avPacket.data + avPacket.size);
+    if (avPacket.payloadSize > 0)
+        buffer.insert(buffer.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
     m_framePacket.swap(buffer);
-    avPacket.data = m_framePacket.data();
-    avPacket.size = static_cast<int>(m_framePacket.size());
+    avPacket.payload = m_framePacket.data();
+    avPacket.payloadSize = static_cast<int>(m_framePacket.size());
     return len;
 }
 
@@ -491,16 +504,16 @@ int H264StreamReader::addFrameData(AVPacket& avPacket)
 // first, is not called for it, and the stream's own timing SEI is left out (skipNal). So the second field had none.
 // It is put in front of the first unit of the field that is not its delimiter, removed one tick after the first field
 // (the clock tick is a field) and shown one tick after it. Returns the bytes put in front of the packet.
-int H264StreamReader::addFieldTiming(AVPacket& avPacket)
+int H264StreamReader::addFieldTiming(MediaPacket& avPacket)
 {
     if (!m_needSeiCorrection || m_mvcSubStream || !m_secondField || m_secondFieldTimed || !m_fieldTimingKnown ||
-        !avPacket.data || avPacket.size < 4 || m_lastSliceSPS == UINT_MAX)
+        !avPacket.payload || avPacket.payloadSize < 4 || m_lastSliceSPS == UINT_MAX)
         return 0;
-    const uint8_t* data = avPacket.data;
+    const uint8_t* data = avPacket.payload;
     const int startCode = data[0] == 0 && data[1] == 0 && data[2] == 1                   ? 3
                           : data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 ? 4
                                                                                          : 0;
-    if (startCode == 0 || startCode >= avPacket.size)
+    if (startCode == 0 || startCode >= avPacket.payloadSize)
         return 0;
     const auto nalType = static_cast<NALUnit::NALType>(data[startCode] & 0x1f);
     if (nalType == NALUnit::NALType::nuDelimiter || nalType == NALUnit::NALType::nuDRD)
@@ -517,24 +530,24 @@ int H264StreamReader::addFieldTiming(AVPacket& avPacket)
     uint8_t seiBuffer[256];
     const int seiLen = writeSEIMessage(seiBuffer, seiBuffer + sizeof(seiBuffer), sei, SEI_MSG_PIC_TIMING);
     m_fieldPacket.assign(seiBuffer, seiBuffer + seiLen);
-    m_fieldPacket.insert(m_fieldPacket.end(), avPacket.data, avPacket.data + avPacket.size);
-    avPacket.data = m_fieldPacket.data();
-    avPacket.size = static_cast<int>(m_fieldPacket.size());
+    m_fieldPacket.insert(m_fieldPacket.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
+    avPacket.payload = m_fieldPacket.data();
+    avPacket.payloadSize = static_cast<int>(m_fieldPacket.size());
     return seiLen;
 }
 
 // A packet holds one NAL unit, from its start code, or a further part of a long one, after the units addFieldTiming
 // put in front of it (added bytes). The NAL HRD counts every byte of the stream, the VCL HRD the bytes of the VCL and
 // filler NAL units, without their start codes (H.264 C.1.1, C-6).
-void H264StreamReader::countHrdBytes(const AVPacket& avPacket, const int added)
+void H264StreamReader::countHrdBytes(const MediaPacket& avPacket, const int added)
 {
     m_hrdBytesBefore = m_hrdBytes;
     m_hrdVclBytesBefore = m_hrdVclBytes;
-    if (!m_needSeiCorrection || !avPacket.data || avPacket.size <= 0)
+    if (!m_needSeiCorrection || !avPacket.payload || avPacket.payloadSize <= 0)
         return;
-    const uint8_t* data = avPacket.data + added;
-    const int size = avPacket.size - added;
-    m_hrdBytes += avPacket.size;
+    const uint8_t* data = avPacket.payload + added;
+    const int size = avPacket.payloadSize - added;
+    m_hrdBytes += avPacket.payloadSize;
     if (size <= 0)
         return;
     int startCode = 0;
@@ -790,40 +803,40 @@ static uint8_t* delimiterAfterSets(uint8_t* nal, uint8_t* end)
     return nullptr;
 }
 
-int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                         PriorityDataInfo* priorityData)
 {
     uint8_t* curPos = dstBuffer;
     int movedBytes = 0;  // a packet moved to the front, counted already when the reader handed it over
-    uint8_t* const auStart = avPacket.data;  // in the reader's buffer (holdsSpsAndPps)
+    uint8_t* const auStart = avPacket.payload;  // in the reader's buffer (holdsSpsAndPps)
     const bool inBuffer = auStart != nullptr && auStart >= m_buffer && auStart < m_bufEnd;
     // where the access unit begins: past the parameter sets left out before the delimiter of a new file's first picture
     uint8_t* auFrom = auStart;
-    if (avPacket.size > 4 && avPacket.size < dstEnd - dstBuffer)
+    if (avPacket.payloadSize > 4 && avPacket.payloadSize < dstEnd - dstBuffer)
     {
         // A start code is three bytes or four, and both are legal, so where the NAL header sits has
         // to be worked out rather than assumed. Reading byte 4 unconditionally lands one byte INTO
         // the header of a three byte framed packet, so the type comes out wrong and an access unit
         // delimiter already present is not recognised. The HEVC and VVC readers have always
         // detected it; this one did not.
-        const int offset = avPacket.data[2] == 1 ? 3 : 4;
-        auto nalType = static_cast<NALUnit::NALType>(avPacket.data[offset] & 0x1f);
+        const int offset = avPacket.payload[2] == 1 ? 3 : 4;
+        auto nalType = static_cast<NALUnit::NALType>(avPacket.payload[offset] & 0x1f);
         if (nalType == NALUnit::NALType::nuDelimiter || nalType == NALUnit::NALType::nuDRD)
         {
             // place delimiter at first place
             m_delimiterFound = true;
-            movedBytes = avPacket.size;
-            memcpy(curPos, avPacket.data, avPacket.size);
-            curPos += avPacket.size;
-            avPacket.size = 0;
-            avPacket.data = nullptr;
+            movedBytes = avPacket.payloadSize;
+            memcpy(curPos, avPacket.payload, avPacket.payloadSize);
+            curPos += avPacket.payloadSize;
+            avPacket.payloadSize = 0;
+            avPacket.payload = nullptr;
         }
         else if (m_firstFileFrame && m_newFileLead && inBuffer && !replaceToOwnSPS() && !m_mvcSubStream)
         {
             // The first picture of a split part: the part was begun at this unit, a parameter set before the
             // picture's delimiter (delimiterAfterSets). It is left out and the delimiter is written here; the stream's
             // own delimiter and any further parameter set before it are left out as they are read (skipNal).
-            uint8_t* aud = delimiterAfterSets(avPacket.data + offset, m_bufEnd);
+            uint8_t* aud = delimiterAfterSets(avPacket.payload + offset, m_bufEnd);
             uint8_t* audStart = aud != nullptr ? aud - 3 : nullptr;
             if (audStart != nullptr && m_longCodesAllowed && audStart - 1 >= m_buffer && audStart[-1] == 0)
                 audStart--;
@@ -837,8 +850,8 @@ int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
                 m_skipSourceAud = true;
                 m_leadingSetsLeftOut = true;
                 auFrom = audStart;
-                avPacket.size = 0;
-                avPacket.data = nullptr;
+                avPacket.payloadSize = 0;
+                avPacket.payload = nullptr;
             }
         }
     }
@@ -865,7 +878,7 @@ int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
     }
 
     bool needInsTimingSEI = m_needSeiCorrection && m_lastSliceSPS != UINT_MAX;
-    bool srcSpsPpsFound = avPacket.flags & AVPacket::IS_SPS_PPS_IN_GOP;
+    bool srcSpsPpsFound = avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP;
     // The parameter sets left out before the delimiter of a new file's first picture do not count: only its own after
     // the delimiter do, and without them the reader writes them. Nor does a PPS alone, which is all the flag stands
     // for: a stream that sends its SPS once and a PPS with every picture began a cut or a split part without an SPS.
@@ -878,11 +891,15 @@ int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
     // first picture, so without them nothing in that file decoded: this used to be done only with contSPS. The
     // dependent view of a 3D stream keeps the old rule.
     const bool newFileNeedsSpsPps = m_firstFileFrame && !srcSpsPpsFound && !m_mvcSubStream;
+    // ** SPS AND PPS BEFORE EVERY KEY FRAME. ** With contSPS (on for every disc), a stream that has not sent its SPS a
+    // second time gets them before each I picture, as HEVC gets them before each IRAP picture: a disc player seeks only
+    // to a picture whose PES carries them (TSMuxer, needSPSForSplit). An I picture that was not an IDR got them only
+    // from picture 250 on, so a stream with open groups that sends its SPS once had no seek point in its first ten
+    // seconds. The wait at 250 stays for the console line below, its only reason.
     bool spsDiscontinue =
         newFileNeedsSpsPps ||
-        (m_h264SPSCont &&
-         ((m_spsCounter < 2 && ((m_totalFrameNum > 1 && m_lastSliceIDR) || (m_totalFrameNum > 250 && isIFrame()))) ||
-          (m_firstFileFrame && !srcSpsPpsFound)));
+        (m_h264SPSCont && ((m_spsCounter < 2 && m_totalFrameNum > 1 && (m_lastSliceIDR || isIFrame())) ||
+                           (m_firstFileFrame && !srcSpsPpsFound)));
     // A picture that carries its own SPS and PPS needs no copy of them. The first IDR picture of a stream taken up in
     // the middle of a group (a cut of a disc clip) came after other pictures and got the copy ahead of its own: SPS
     // and PPS twice in one access unit. Where the stream's own are replaced (replaceToOwnSPS), they are left out and
@@ -919,7 +936,7 @@ int H264StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
         int sRez;
         if (needInsSpsPps)
         {
-            avPacket.flags |= AVPacket::IS_SPS_PPS_IN_GOP;
+            avPacket.packetFlags |= MediaPacket::IS_SPS_PPS_IN_GOP;
             SPSUnit* sps = m_spsMap.find(m_lastSliceSPS)->second;
             if (dstEnd - curPos < 4)
                 THROW(ERR_SOURCE, "H264 stream error: Not enough buffer for write headers")
@@ -1068,8 +1085,38 @@ void H264StreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* ne
 {
     const auto sps = static_cast<SPSUnit*>(nalUnit);
     sps->setFps(m_fps);
-    auto tmpBuffer = std::make_unique<uint8_t[]>(oldSpsLen + 16);
-    const long newSpsLen = sps->serializeBuffer(tmpBuffer.get(), tmpBuffer.get() + oldSpsLen + 16, false);
+    writeSpsBack(sps, buff, nextNal, oldSpsLen);
+}
+
+bool H264StreamReader::addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, const int oldSpsLen)
+{
+    // only fps= of the line or the rate of the container is written: a rate the stream gives in a later part is not
+    if (m_rateFromProbe)
+        return false;
+    const auto sps = static_cast<SPSUnit*>(nalUnit);
+    if (!sps->addTimingInfo(m_fps))
+        return false;
+    // The timing makes the SPS longer. Where the read buffer has no room for it, this SPS is left as it is: the stream
+    // is muxed as it was before the rate was written into it
+    if (!writeSpsBack(sps, buff, nextNal, oldSpsLen, true))
+    {
+        if (!m_noRoomSaid)
+            LTRACE(LT_WARN, 2,
+                   "Warning: H.264 stream (track " << m_streamIndex << "): SPS were left without the frame rate "
+                                                   << m_fps << " where the read buffer had no room for the "
+                                                      "longer parameter set. The times of the pictures are not "
+                                                      "changed by it.");
+        m_noRoomSaid = true;
+        return false;
+    }
+    return true;
+}
+
+bool H264StreamReader::writeSpsBack(const SPSUnit* sps, uint8_t* buff, uint8_t* nextNal, const int oldSpsLen,
+                                    const bool leaveIfNoRoom)
+{
+    auto tmpBuffer = std::make_unique<uint8_t[]>(oldSpsLen + 64);
+    const long newSpsLen = sps->serializeBuffer(tmpBuffer.get(), tmpBuffer.get() + oldSpsLen + 64, false);
     if (newSpsLen == -1)
         THROW(ERR_SOURCE, "Track " << m_streamIndex
                                    << ": its H.264 sequence parameter set could not be written again with the frame "
@@ -1079,17 +1126,36 @@ void H264StreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* ne
     if (newSpsLen != oldSpsLen)
     {
         const int sizeDiff = newSpsLen - oldSpsLen;
+        if (m_bufEnd + sizeDiff > m_tmpBuffer + m_tmpBufferSize && leaveIfNoRoom)
+            return false;
         if (m_bufEnd + sizeDiff > m_tmpBuffer + m_tmpBufferSize)
             THROW(ERR_SOURCE, "Track " << m_streamIndex
                                        << ": its H.264 sequence parameter set could not be written again with the "
-                                          "frame rate, as it does not hold what an H.264 stream holds there. "
-                                       << "The usual reason is that the codec on the meta line is not the codec the "
-                                          "file holds. List the file on its own to see what tsMuxeR makes of it.")
+                                          "frame rate: the stream data around it could not be rewritten, as the read "
+                                          "buffer has no room for the longer parameter set.")
         memmove(nextNal + sizeDiff, nextNal, m_bufEnd - nextNal);
         m_bufEnd += sizeDiff;
+        movedInBuffer(nextNal, sizeDiff);
         // m_dataLen += sizeDiff;
     }
     memcpy(buff, tmpBuffer.get(), newSpsLen);
+    if (!spsWrittenAt(buff))
+        m_spsWrittenAt.push_back(buff);
+    return true;
+}
+
+// An SPS is told as one the mux wrote by its place in the read buffer, not by its bytes: a later part of a join can
+// hold an SPS with the very bytes the mux wrote (the same encode given that rate before), and it is a new SPS
+bool H264StreamReader::spsWrittenAt(const uint8_t* at) const
+{
+    return std::find(m_spsWrittenAt.begin(), m_spsWrittenAt.end(), at) != m_spsWrittenAt.end();
+}
+
+void H264StreamReader::movedInBuffer(const uint8_t* from, const std::ptrdiff_t diff)
+{
+    for (auto& at : m_spsWrittenAt)
+        if (at >= from)
+            at += diff;
 }
 
 void H264StreamReader::updateHRDParam(SPSUnit* sps) const
@@ -1101,7 +1167,8 @@ void H264StreamReader::updateHRDParam(SPSUnit* sps) const
     // if (!orig_hrd_parameters_present_flag && !orig_vcl_parameters_present_flag)
     //{
     //}
-    if (!sps->vui_parameters_present_flag)
+    // A VUI without timing gets the timing of the rate too: it was written with a tick of 0, which no decoder takes
+    if (!sps->vui_parameters_present_flag || !sps->timing_info_present_flag)
         sps->setFps(m_fps);
     sps->insertHrdParameters();
 }
@@ -1219,6 +1286,8 @@ void H264StreamReader::additionalStreamCheck(uint8_t* buff, uint8_t* end)
     SEIUnit sei;
     uint8_t* nalEnd = nullptr;
     bool tmpspsfound = false;
+    bool avcSps = false;
+    bool mvcViews = false;  // a subset SPS of the views of 3D video (profile 118 or 128, as in videoCodingOf)
     for (uint8_t* nal = NALUnit::findNextNAL(buff, end); nal != end; nal = NALUnit::findNextNAL(nal, end))
     {
         switch (static_cast<NALUnit::NALType>(*nal & 0x1f))
@@ -1227,6 +1296,9 @@ void H264StreamReader::additionalStreamCheck(uint8_t* buff, uint8_t* end)
             m_mvcSubStream = true;
             [[fallthrough]];
         case NALUnit::NALType::nuSPS:
+            avcSps = avcSps || static_cast<NALUnit::NALType>(*nal & 0x1f) == NALUnit::NALType::nuSPS;
+            mvcViews = mvcViews || (static_cast<NALUnit::NALType>(*nal & 0x1f) == NALUnit::NALType::nuSubSPS &&
+                                    nal + 1 < end && (nal[1] == 118 || nal[1] == 128));
             nalEnd = NALUnit::findNALWithStartCode(nal, m_bufEnd, true);
             tmpsps.decodeBuffer(nal, nalEnd);
             tmpsps.deserialize();
@@ -1280,6 +1352,16 @@ void H264StreamReader::additionalStreamCheck(uint8_t* buff, uint8_t* end)
         }
     }
 
+    // ** BOTH VIEWS OF 3D VIDEO ON AN H.264 LINE. ** A stream with an SPS and a subset SPS of the views (profile 118
+    // or 128) holds the AVC view and an MVC view. Read whole, as a line of H.264 without subTrack= reads it, it is one
+    // track of MVC video, which was written without a word, the line naming H.264. A subset SPS of another profile,
+    // as of SVC, gets no warning.
+    if (mvcViews && avcSps && !m_mvcLine && !m_demuxMode)
+        LTRACE(LT_WARN, 2,
+               "Warning: the H.264 stream holds 3D video, an AVC view and an MVC view. The line has no subTrack=, so "
+               "both views are read as one track and written as MVC video, not H.264. For the AVC view alone add "
+               "subTrack=2 to the line; for 3D video add a V_MPEG4/ISO/MVC line of the same source with subTrack=1 "
+               "as well.");
     if (m_removePulldown || m_insertSEIMethod == SeiMethod::SEI_InsertForce)
         m_needSeiCorrection = true;
     else if (m_insertSEIMethod == SeiMethod::SEI_InsertAuto)
@@ -1845,6 +1927,19 @@ void H264StreamReader::countSps(const uint8_t* nal)
     const int64_t at = m_processedBytes + (nal - m_curPos);
     if (at > m_spsCountedTo)
     {
+        // ** EACH FILE OF A JOIN COUNTS ITS OWN SPS. ** A stream that sends its SPS once gets SPS and PPS before every
+        // key frame (spsDiscontinue, m_spsCounter < 2). The first SPS of a later file of a join was counted as a
+        // second one of the file before, so a later file of a join of such files got them at its first picture only,
+        // and none of its other key frames was a seek point. The count begins again at the first SPS of
+        // each later file, as for a file of its own. A raw concatenation is one file and stays as it was.
+        bool newFile = false;
+        while (!m_spsJoinBytes.empty() && byteOf(nal) >= m_spsJoinBytes.front())
+        {
+            m_spsJoinBytes.pop_front();
+            newFile = true;
+        }
+        if (newFile)
+            m_spsCounter = 0;
         m_spsCounter++;
         m_spsCountedTo = at;
     }
@@ -2012,6 +2107,7 @@ int H264StreamReader::processSEI(uint8_t* buff)
                     THROW(ERR_SOURCE, "Not enough buffer")
                 memmove(nextNal + sizeDiff, nextNal, m_bufEnd - nextNal);
                 m_bufEnd += sizeDiff;
+                movedInBuffer(nextNal, sizeDiff);
             }
             memcpy(buff, tmpBuff.data(), newSize);
         }
@@ -2117,7 +2213,7 @@ int H264StreamReader::deserializeSliceHeader(SliceUnit& slice, const uint8_t* bu
     {
         uint8_t* tmpBuffer = m_decodedSliceHeader.data();
         const int tmpBufferSize = static_cast<int>(m_decodedSliceHeader.size());
-        toDecode = FFMIN(tmpBufferSize - 8, maxHeaderSize);
+        toDecode = smallerOf(tmpBufferSize - 8, maxHeaderSize);
         const int decodedLen = SliceUnit::decodeNAL(buff, buff + toDecode, tmpBuffer, tmpBufferSize);
         nalRez = slice.deserialize(tmpBuffer, tmpBuffer + decodedLen, spsMap ? *spsMap : m_spsMap,
                                    ppsMap ? *ppsMap : m_ppsMap);
@@ -2170,6 +2266,8 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
         if (findPPSForward(buff + 1))
             nalRez = deserializeSliceHeader(slice, buff, sliceEnd, &m_poc1);
     }
+    if (nalRez == NALUnit::SPS_OR_PPS_NOT_READY)
+        ++m_slicesWithoutSets;
 
     // A picture whose header is damaged (a recording that lost part of a packet) is kept as it came. Its first slice
     // still says it begins a picture (first_mb_in_slice 0 is the single bit 1), and its NAL type says whether it is an
@@ -2468,7 +2566,7 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     m_isFirstFrame = false;
     m_totalFrameNum++;
 
-    if (StreamReport::wanted)
+    if (StreamReport::counts)
     {
         // The kind of the picture is that of its slices together (detectPrimaryPicType: I only, I and P, or B too).
         // A group begins at an IDR picture, and at another I picture: one with a recovery point before it where the
@@ -2812,6 +2910,29 @@ int H264StreamReader::sliceTypeToPictType(const uint32_t slice_type) const
 
 bool H264StreamReader::replaceToOwnSPS() const { return m_needSeiCorrection; }
 
+// The rate of an SPS of the stream as it came (not one the mux wrote): the first one is kept, a change from it is
+// warned of once
+void H264StreamReader::noteSpsRate(const double fps)
+{
+    if (fps <= 0)
+        return;
+    if (m_firstSpsFps == 0)
+        m_firstSpsFps = fps;
+    else if (!m_rateChangeSaid && !m_demuxMode && std::abs(fps - m_firstSpsFps) > m_firstSpsFps * 0.005 &&
+             !sameFilmRate(fps, m_firstSpsFps))
+    {
+        m_rateChangeSaid = true;
+        LTRACE(LT_WARN, 2,
+               "Warning: H264 stream (track " << m_streamIndex << ") changes its frame rate from "
+                                              << doubleToStr(m_firstSpsFps, 3) << " to " << doubleToStr(fps, 3)
+                                              << " fps, as a join of files of different rates does, or a "
+                                                 "recorder that writes another rate for some of its pictures. Its "
+                                                 "pictures are all timed at one rate, so where the rate really "
+                                                 "changes, the part after the change plays at a wrong speed and "
+                                                 "out of step with its sound. Join files of one frame rate only.");
+    }
+}
+
 int H264StreamReader::processSPS(uint8_t* buff)
 {
     if (replaceToOwnSPS())
@@ -2835,8 +2956,23 @@ int H264StreamReader::processSPS(uint8_t* buff)
                 return known != kept.end() && known->second.size() == static_cast<size_t>(end - buff) &&
                        std::equal(known->second.begin(), known->second.end(), buff);
             };
-            if (sameAs(m_spsSource) || sameAs(m_spsRewritten))
+            if (sameAs(m_spsSource))
                 return 0;
+            // The bytes the mux wrote into an SPS of this id can also be those of a later part of a join, the same
+            // encode given that rate before (25 fps, then the same at 23.976, fps=23.976). Passed over here, the
+            // change of rate was not warned of with forceSEI or insertSEI. Where it lies is what tells them apart:
+            // the mux's own is read again at the place it wrote it; any other one brings its rate to the check.
+            if (sameAs(m_spsRewritten))
+            {
+                if (!spsWrittenAt(buff))
+                {
+                    SPSUnit known;
+                    known.decodeBuffer(buff, end);
+                    if (known.deserialize() == 0)
+                        noteSpsRate(known.getFPS());
+                }
+                return 0;
+            }
             if (!m_spsChangeSaid)
                 LTRACE(LT_INFO, 2,
                        "H264 stream (track " << m_streamIndex
@@ -2898,25 +3034,13 @@ int H264StreamReader::processSPS(uint8_t* buff)
     // ** A CHANGE OF THE FRAME RATE, IN EVERY OUTPUT. ** A join of files of different rates is one stream to the
     // reader, which times all its pictures at one rate: the part after the change played at the wrong speed, out of
     // step with its sound, and the job said it was successful. Said once; a demux writes no times. A recorder may
-    // write another rate for a group of pictures too, which the line named as a join.
-    if (const double fps = sps->getFPS(); fps > 0)
-    {
-        if (m_firstSpsFps == 0)
-            m_firstSpsFps = fps;
-        else if (!m_rateChangeSaid && !m_demuxMode && std::abs(fps - m_firstSpsFps) > m_firstSpsFps * 0.005 &&
-                 !sameFilmRate(fps, m_firstSpsFps))
-        {
-            m_rateChangeSaid = true;
-            LTRACE(LT_WARN, 2,
-                   "Warning: H264 stream (track " << m_streamIndex << ") changes its frame rate from "
-                                                  << doubleToStr(m_firstSpsFps, 3) << " to " << doubleToStr(fps, 3)
-                                                  << " fps, as a join of files of different rates does, or a "
-                                                     "recorder that writes another rate for some of its pictures. Its "
-                                                     "pictures are all timed at one rate, so where the rate really "
-                                                     "changes, the part after the change plays at a wrong speed and "
-                                                     "out of step with its sound. Join files of one frame rate only.");
-        }
-    }
+    // write another rate for a group of pictures too, which the line named as a join. An SPS the mux wrote with the
+    // rate, read again where it lies (the stream check reads the buffer the mux reads, and a unit is read again when
+    // more data comes), is no change of the stream's rate: its rate as it came was taken already, and fps= of a
+    // stream of 25 fps gave a warning that it changes its rate from 25 to that of fps=. Any other SPS is taken, also
+    // where its own rate is that of fps=, or its bytes are those of one the mux wrote.
+    if (!spsWrittenAt(buff))
+        noteSpsRate(sps->getFPS());
     // A clip of a disc has one picture size. A join of files of other sizes changed it in the middle of the clip, and
     // the job ended "Mux successful" without a word.
     if (m_firstSpsWidth == 0)
@@ -3035,6 +3159,8 @@ void H264StreamReader::onMoveBuffer(const std::ptrdiff_t delta)
         m_priorityNalAddr += delta;
     if (m_OffsetMetadataPtsAddr)
         m_OffsetMetadataPtsAddr += delta;
+    for (auto& at : m_spsWrittenAt)
+        at += delta;
 }
 
 void H264StreamReader::onShiftBuffer(const int offset)
@@ -3048,15 +3174,22 @@ void H264StreamReader::onShiftBuffer(const int offset)
         m_OffsetMetadataPtsAddr -= offset;
     else
         m_OffsetMetadataPtsAddr = nullptr;
+    // the data from offset on goes to the front of the buffer; what lies before it is gone
+    const uint8_t* kept = m_tmpBuffer + offset;
+    m_spsWrittenAt.erase(std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(),
+                                        [kept](const uint8_t* at) { return at < kept; }),
+                         m_spsWrittenAt.end());
+    for (auto& at : m_spsWrittenAt)
+        at -= offset;
 }
 
-bool H264StreamReader::isPriorityData(AVPacket* packet)
+bool H264StreamReader::isPriorityData(MediaPacket* packet)
 {
     // A packet with no data is never the priority NAL. Adding to its null pointer, as the test below does, is
     // undefined behaviour, and a build that checks for it stopped there.
-    if (packet->data == nullptr || m_priorityNalAddr == nullptr)
+    if (packet->payload == nullptr || m_priorityNalAddr == nullptr)
         return false;
-    if (packet->data + 3 == m_priorityNalAddr || packet->data + 4 == m_priorityNalAddr)
+    if (packet->payload + 3 == m_priorityNalAddr || packet->payload + 4 == m_priorityNalAddr)
     {
         m_priorityNalAddr = nullptr;
         m_OffsetMetadataPtsAddr = nullptr;

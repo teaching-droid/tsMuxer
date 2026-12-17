@@ -76,7 +76,7 @@ class LPCMStreamReader final : public SimplePacketizerReader
     double getFrameDuration() override;
     const CodecInfo& getCodecInfo() override;
     const std::string getStreamInfo() override;
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
     void setTestMode(const bool value) override
     {
         m_testMode = value;
@@ -84,12 +84,12 @@ class LPCMStreamReader final : public SimplePacketizerReader
     }
     void resetDecodeState() override { m_testBeforeKnown = false; }
     [[nodiscard]] bool declaredByContainer() const override;
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
-    int readPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
     // the frames as the source holds them (readPacket hands them on as they are, or as 5 ms frames for a disc)
-    int readSourcePacket(AVPacket& avPacket);
-    int flushSourcePacket(AVPacket& avPacket);
+    int readSourcePacket(MediaPacket& avPacket);
+    int flushSourcePacket(MediaPacket& avPacket);
     // LPCM times its blocks by samples (readPacket): the gap, as before
     void addTimeJump(const int64_t atByte, int64_t, const int64_t atNs, const int64_t gapNs) override
     {
@@ -98,7 +98,7 @@ class LPCMStreamReader final : public SimplePacketizerReader
         else if (gapNs == AbstractDemuxer::HOLE_MARK)
             m_holes.emplace_back(atByte, atNs);
     }
-    int flushPacket(AVPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     void onSplitEvent() override { m_firstFrame = true; }
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     void afterWait() override { m_waitEnded = true; }
@@ -142,8 +142,8 @@ class LPCMStreamReader final : public SimplePacketizerReader
     bool m_rfHeld = false;             // m_rfHeldPacket waits to be gathered behind the frame handed on
     std::vector<uint8_t> m_rfHeldData;
     int64_t m_rfHeldPts = 0;
-    int reframedPacket(AVPacket& avPacket, bool fill);
-    bool gatherFrame(const AVPacket& frame);
+    int reframedPacket(MediaPacket& avPacket, bool fill);
+    bool gatherFrame(const MediaPacket& frame);
     int64_t m_m2tsPerSecond = 0;
     LPCMHeaderType m_headerType;
     bool m_useNewStyleAudioPES;

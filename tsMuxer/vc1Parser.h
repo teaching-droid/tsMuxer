@@ -12,93 +12,55 @@
 #include "startcode.h"
 #include "vod_common.h"
 
-enum class VC1Code
+// Start code suffix values (the byte after 00 00 01).
+enum class Vc1Code : uint8_t
 {
     ENDOFSEQ = 0x0A,
-    SLICE,
-    FIELD,
-    FRAME,
-    ENTRYPOINT,
-    SEQHDR,
-
-    USER_SLICE = 0x1B,  // user-defined slice
-    USER_FIELD,
-    USER_FRAME,
-    USER_ENTRYPOINT,
-    USER_SEQHDR,
-    // all other start code suffixes are reserved or forbidden
-    RESERVED
+    SLICE = 0x0B,
+    FIELD = 0x0C,
+    FRAME = 0x0D,
+    ENTRYPOINT = 0x0E,
+    SEQHDR = 0x0F,
+    USER_SLICE = 0x1B,
+    USER_FIELD = 0x1C,
+    USER_FRAME = 0x1D,
+    USER_ENTRYPOINT = 0x1E,
+    USER_SEQHDR = 0x1F,
+    RESERVED = 0x20
 };
 
-enum class Profile
+enum class Vc1Profile : int
 {
-    SIMPLE,
-    MAIN,
-    COMPLEX,  ///< WMV9 Complex profile (not part of SMPTE 421M VC-1, only in WMV9/WMV3)
-    ADVANCED
+    SIMPLE = 0,
+    MAIN = 1,
+    COMPLEX = 2,
+    ADVANCED = 3
 };
 
-constexpr uint8_t ff_vc1_fps_nr[7] = {24, 25, 30, 50, 60, 48, 72};
-constexpr uint16_t ff_vc1_fps_dr[2] = {1000, 1001};
-
-const AVRational ff_vc1_pixel_aspect[16] = {
-    AVRational(0, 1),   AVRational(1, 1),    AVRational(12, 11), AVRational(10, 11),
-    AVRational(16, 11), AVRational(40, 33),  AVRational(24, 11), AVRational(20, 11),
-    AVRational(32, 11), AVRational(80, 33),  AVRational(18, 11), AVRational(15, 11),
-    AVRational(64, 33), AVRational(160, 99), AVRational(0, 1),   AVRational(0, 1)};
-
-enum class VC1PictType
+enum class Vc1PicType : int
 {
-    I_TYPE,
-    P_TYPE,
-    B_TYPE,
-    BI_TYPE
+    I_TYPE = 0,
+    P_TYPE = 1,
+    B_TYPE = 2,
+    BI_TYPE = 3
 };
 
-extern const char* pict_type_str[4];
-
-class VC1Unit
+class Vc1Unit
 {
    public:
-    VC1Unit() : m_nalBuffer(nullptr), m_nalBufferLen(0) {}
-    ~VC1Unit() { delete[] m_nalBuffer; }
+    Vc1Unit() : m_nalBuffer(nullptr), m_nalBufferLen(0) {}
+    ~Vc1Unit() { delete[] m_nalBuffer; }
 
-    static bool isMarker(const uint8_t* ptr) { return ptr[0] == 0 && ptr[1] == 0 && ptr[2] == 1; }
+    // Address of the first 00 of the next 00 00 01 in [begin, end), or end when there is none.
+    static uint8_t* findNextStartCode(uint8_t* begin, uint8_t* end);
 
-    static uint8_t* findNextMarker(uint8_t* buffer, uint8_t* end)
+    // Replaces the held bytes by a copy of data with the emulation prevention bytes left out; gives their count.
+    int64_t unescapeBuffer(uint8_t* data, int64_t count);
+
+    int64_t escapeBuffer(uint8_t* dst) const
     {
-        uint8_t* const marker = findStartCodeMarker(buffer, end);
-        return marker != nullptr ? marker - 2 : end;
-    }
-
-    int64_t vc1_unescape_buffer(uint8_t* src, const int64_t size)
-    {
-        delete[] m_nalBuffer;
-        m_nalBuffer = new uint8_t[static_cast<size_t>(size)];
-        if (size < 4)
-        {
-            std::copy_n(src, size, m_nalBuffer);
-            m_nalBufferLen = static_cast<size_t>(size);
-            return size;
-        }
-        int64_t dsize = 0;
-        for (int64_t i = 0; i < size; i++, src++)
-        {
-            if (src[0] == 3 && i >= 2 && !src[-1] && !src[-2] && i < size - 1 && src[1] < 4)
-            {
-                m_nalBuffer[dsize++] = src[1];
-                src++;
-                i++;
-            }
-            else
-                m_nalBuffer[dsize++] = *src;
-        }
-        m_nalBufferLen = static_cast<size_t>(dsize);
-        return dsize;
-    }
-
-    int64_t vc1_escape_buffer(uint8_t* dst) const
-    {
+        if (m_nalBufferLen == 0)
+            return 0;
         const uint8_t* srcStart = m_nalBuffer;
         const uint8_t* initDstBuffer = dst;
         const uint8_t* srcBuffer = m_nalBuffer;
@@ -137,79 +99,57 @@ class VC1Unit
     size_t m_nalBufferLen;
 };
 
-class VC1SequenceHeader : public VC1Unit
+class Vc1SequenceHeader : public Vc1Unit
 {
    public:
-    VC1SequenceHeader()
-        : profile(Profile::SIMPLE),
-          rangered(0),
-          max_b_frames(0),
-          finterpflag(false),
-          level(0),
-          coded_width(0),
-          coded_height(0),
-          display_width(0),
-          display_height(0),
-          pulldown(0),
-          interlace(false),
-          tfcntrflag(false),
-          psf(0),
-          time_base_num(0),
-          time_base_den(0),
-          hrd_param_flag(false),
-          hrd_num_leaky_buckets(0),
-          sample_aspect_ratio(1, 1),
-          m_fpsFieldBitVal(0)
-    {
-    }
-    Profile profile;
-    int rangered;
-    uint8_t max_b_frames;
-    int finterpflag;  ///< INTERPFRM present
-    uint8_t level;
-    uint16_t coded_width;
-    uint16_t coded_height;
-    uint16_t display_width;
-    uint16_t display_height;
-    int pulldown;     ///< TFF/RFF present
-    bool interlace;   ///< Progressive/interlaced (RPTFTM syntax element)
-    bool tfcntrflag;  ///< TFCNTR present
-    int psf;          ///< Progressive Segmented Frame
-    int time_base_num;
-    int time_base_den;
-    int hrd_param_flag;
-    uint8_t hrd_num_leaky_buckets;
+    // Reads the held bytes as a sequence header: 0, NALUnit::UNSUPPORTED_PARAM or NOT_ENOUGH_BUFFER.
+    int readSequence();
+    // Reads the held bytes as an entry point header: 0 or NOT_ENOUGH_BUFFER.
+    int readEntryPoint();
 
-    /* for decoding entry point */
-    int decode_entry_point();
-    /* ------------------------*/
-
-    AVRational sample_aspect_ratio;  // w, h
-    int decode_sequence_header();
-    int decode_sequence_header_adv();
     [[nodiscard]] std::string getStreamDescr() const;
     [[nodiscard]] double getFPS() const;
     void setFPS(double value);
 
+    Vc1Profile profile = Vc1Profile::SIMPLE;
+    uint8_t level = 0;
+    uint16_t codedWidth = 0;
+    uint16_t codedHeight = 0;
+    bool interlace = false;
+    int psf = 0;
+    int pulldown = 0;
+    int tfcntrflag = 0;
+    int rangered = 0;
+    int finterpflag = 0;
+    uint8_t maxBFrames = 0;
+    AVRational sampleAspect{1, 1};
+
    private:
-    int m_fpsFieldBitVal;
+    void readAdvanced();
+
+    int rateNum = 0;  // frame rate as rateDen / rateNum; 0 when none was found
+    int rateDen = 0;
+    int rateBitPos = 0;  // bit place of FRAMERATENR in the held bytes; 0 when none
+    int hrdParamFlag = 0;
+    int hrdBuckets = 0;
 };
 
-class VC1Frame : public VC1Unit
+class Vc1FrameHeader : public Vc1Unit
 {
    public:
-    VC1Frame() : fcm(0), pict_type(VC1PictType::I_TYPE), rptfrm(0), tff(0), rff(0), rptfrmBitPos(0) {}
-    int fcm;
-    VC1PictType pict_type;
-    uint8_t rptfrm;
-    int tff;
-    int rff;
-    int rptfrmBitPos;
-    int decode_frame_direct(const VC1SequenceHeader& sequenceHdr, uint8_t* buffer, const uint8_t* end);
+    // Reads a frame header from the bytes after the start code as they are (not unescaped): 0 or NOT_ENOUGH_BUFFER.
+    int readFrame(const Vc1SequenceHeader& seq, uint8_t* begin, const uint8_t* end);
+
+    Vc1PicType picType = Vc1PicType::I_TYPE;
+    int fcm = 0;
+    uint8_t rptfrm = 0;
+    int tff = 0;
+    int rff = 0;
+    int pulldownBitPos = 0;  // bit place of RPTFRM or TFF, counted from begin
 
    private:
-    int vc1_parse_frame_header(const VC1SequenceHeader& sequenceHdr);
-    int vc1_parse_frame_header_adv(const VC1SequenceHeader& sequenceHdr);
+    void readSimpleMain(const Vc1SequenceHeader& seq);
+    void readAdvanced(const Vc1SequenceHeader& seq);
 };
 
 #endif

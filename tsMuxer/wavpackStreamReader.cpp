@@ -126,19 +126,19 @@ int WavpackStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes
 // one block, and its data) back into the blocks of a .wv file: "wvpk", the size of the rest, the version of the
 // CodecPrivate, the block_index counted from 0 (40 bits, its top 8 in block_index_u8), the total of samples unknown
 // (0xFFFFFFFF), block_samples, flags, crc, the data.
-int WavpackStreamReader::readPacket(AVPacket& avPacket)
+int WavpackStreamReader::readPacket(MediaPacket& avPacket)
 {
     const int rez = SimplePacketizerReader::readPacket(avPacket);
-    if (m_demuxMode && rez == 0 && avPacket.data != nullptr && avPacket.size > 0)
+    if (m_demuxMode && rez == 0 && avPacket.payload != nullptr && avPacket.payloadSize > 0)
         toWvBlocks(avPacket);
     return rez;
 }
 
 // the last frame, handed on when the stream ends: as every other one
-int WavpackStreamReader::flushPacket(AVPacket& avPacket)
+int WavpackStreamReader::flushPacket(MediaPacket& avPacket)
 {
     const int rez = SimplePacketizerReader::flushPacket(avPacket);
-    if (m_demuxMode && avPacket.data != nullptr && avPacket.size > 0)
+    if (m_demuxMode && avPacket.payload != nullptr && avPacket.payloadSize > 0)
         toWvBlocks(avPacket);
     return rez;
 }
@@ -148,14 +148,14 @@ int WavpackStreamReader::flushPacket(AVPacket& avPacket)
 // CodecPrivate, the block_index counted from 0 (40 bits, its top 8 in block_index_u8), the total of samples unknown
 // (0xFFFFFFFF), block_samples, flags, crc, the data. A frame whose blocks do not fill it exactly is damaged: it is left
 // out, as a .wv file of it would not be read.
-void WavpackStreamReader::toWvBlocks(AVPacket& avPacket)
+void WavpackStreamReader::toWvBlocks(MediaPacket& avPacket)
 {
-    const uint8_t* p = avPacket.data;
-    const uint8_t* end = p + avPacket.size;
+    const uint8_t* p = avPacket.payload;
+    const uint8_t* end = p + avPacket.payloadSize;
     m_wvBlocks.clear();
     if (end - p < 12)
     {
-        avPacket.size = 0;
+        avPacket.payloadSize = 0;
         return;
     }
     const uint32_t samples = le32(p);
@@ -196,12 +196,12 @@ void WavpackStreamReader::toWvBlocks(AVPacket& avPacket)
     if (p != end)
     {
         m_wvBlocks.clear();
-        avPacket.size = 0;
+        avPacket.payloadSize = 0;
         return;
     }
     m_demuxIndex += samples;
-    avPacket.data = m_wvBlocks.data();
-    avPacket.size = static_cast<int>(m_wvBlocks.size());
+    avPacket.payload = m_wvBlocks.data();
+    avPacket.payloadSize = static_cast<int>(m_wvBlocks.size());
 }
 
 double WavpackStreamReader::getFrameDuration()

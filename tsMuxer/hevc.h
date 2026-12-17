@@ -117,6 +117,8 @@ struct HevcSpsUnit : HevcUnitWithProfile
     int deserialize();
     [[nodiscard]] double getFPS() const;
     [[nodiscard]] bool setFPS(double fps);
+    // Timing for fps written into an SPS that has none: into its VUI, or a VUI that holds the timing only
+    [[nodiscard]] bool addTimingInfo(double fps);
     [[nodiscard]] std::string getDescription() const;
 
     uint8_t vps_id;
@@ -150,6 +152,7 @@ struct HevcSpsUnit : HevcUnitWithProfile
     unsigned bit_depth_luma_minus8;
     unsigned bit_depth_chroma_minus8;
     unsigned log2_max_pic_order_cnt_lsb;
+    int max_num_reorder_pics = -1;  // sps_max_num_reorder_pics of the highest sub-layer
     bool nal_hrd_parameters_present_flag;
     bool vcl_hrd_parameters_present_flag;
     bool sub_pic_hrd_params_present_flag;
@@ -171,6 +174,9 @@ struct HevcSpsUnit : HevcUnitWithProfile
     // its own, because it cannot be found again afterwards: everything in front of it is variable
     // length. -1 means this SPS carries no timing info and there is nothing to rewrite.
     int num_units_in_tick_bit_pos;
+    // Where vui_parameters_present_flag and vui_timing_info_present_flag stand, -1 where the parse did not reach them
+    int vui_flag_bit_pos = -1;
+    int timing_flag_bit_pos = -1;
     unsigned PicSizeInCtbsY_bits;
 
    private:

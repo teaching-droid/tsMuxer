@@ -13,7 +13,7 @@ struct CodecInfo;
 class AC3Codec
 {
    public:
-    static constexpr int AC3_HEADER_SIZE = 7;
+    static constexpr int AC3_HEADER_LEN = 7;
     // The length of the AC-3 or E-AC-3 frame whose sync word is at p, from its header alone; 0 when p does not hold
     // one or the header is not all there.
     static int frameSizeAt(const uint8_t* p, const uint8_t* end);
@@ -26,15 +26,16 @@ class AC3Codec
         stateDecodeTrueHD
     };
 
-    enum class AC3ParseError
+    // What a header read or a header peek found
+    enum class HeaderCheck
     {
-        NO_ERROR = 0,
-        SYNC = -1,
-        BSID = -2,
-        SAMPLE_RATE = -3,
-        FRAME_SIZE = -4,
-        CRC2 = -5,
-        NOT_ENOUGH_BUFFER = -10
+        ok,
+        needMore,  // the data ends before the header or the frame does
+        notFrame,
+        badId,
+        badRate,
+        badSize,
+        badSum
     };
 
     AC3Codec()
@@ -83,7 +84,7 @@ class AC3Codec
 
     virtual ~AC3Codec() = default;
 
-    virtual int getHeaderLen() { return AC3_HEADER_SIZE; }
+    virtual int getHeaderLen() { return AC3_HEADER_LEN; }
     [[nodiscard]] bool isEAC3() const { return m_bsid > 10; }
     // An AC-3 core with an E-AC-3 part beside it, the Blu-ray DD+ arrangement, as seen so far
     [[nodiscard]] bool carriesEac3() const { return m_bit_rateExt != 0 || m_nextFrameIsExt || m_bsid > 10; }
@@ -194,8 +195,8 @@ class AC3Codec
     int timecodeBlockAfter(const uint8_t* next, const uint8_t* end);
     bool trueHDMajorSyncAhead(const uint8_t* p, const uint8_t* end);
 
-    static bool crc32(const uint8_t* buf, int length);
-    AC3ParseError parseHeader(uint8_t* buf, const uint8_t* end);
+    static bool crcMatches(const uint8_t* buf, int length);
+    HeaderCheck readHeader(uint8_t* buf, const uint8_t* end);
 
     // ** A FRAME THAT FAILS ONLY ITS CHECK SUM KEEPS ITS PLACE. ** A frame whose crc2 is wrong was left out as a bad
     // frame. The reader times each frame by counting the frames before it, in a raw .ac3 as in the track of a TS or a
@@ -225,8 +226,8 @@ class AC3Codec
     bool m_frameDamaged = false;  // the frame decodeFrame returned last failed its check sum and was kept
     int64_t m_damagedKept = 0;    // such frames, counted by the reader (AC3StreamReader::noteDamagedFrame)
 
-    AC3ParseError testParseHeader(uint8_t* buf, uint8_t* end) const;
-    bool testDecodeTestFrame(uint8_t* buf, uint8_t* end) const;
+    HeaderCheck peekHeader(uint8_t* buf, uint8_t* end) const;
+    bool peekHeaderOk(uint8_t* buf, uint8_t* end) const;
 
     bool m_testMode;
     int64_t m_frameDuration;

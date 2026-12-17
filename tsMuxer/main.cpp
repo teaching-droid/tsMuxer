@@ -3,6 +3,7 @@
 #include <fs/directory.h>
 #include <fs/discImage.h>
 #include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 #include <fs/textfile.h>
 
@@ -53,6 +54,7 @@
 #include "muxerManager.h"
 #include "pgsStreamReader.h"
 #include "sampleCutter.h"
+#include "scanChecks.h"
 #include "simplePacketizerReader.h"
 #include "singleFileMuxer.h"
 #include "streamReport.h"
@@ -1307,10 +1309,11 @@ void detectStreamReader(const char* fileName, MPLSParser* mplsParser, bool isSub
                 if (streams[i].trackID != 0)
                     track.number("id", streams[i].trackID);
                 const std::string& codecName = streams[i].codecInfo.programName;
-                track.text("kind", codecName.rfind("V_", 0) == 0   ? "video"
-                                   : codecName.rfind("A_", 0) == 0 ? "audio"
-                                   : codecName.rfind("S_", 0) == 0 ? "subtitle"
-                                                                   : "other");
+                track.text("kind", codecName.rfind("V_", 0) == 0           ? "video"
+                                   : codecName.rfind("A_", 0) == 0         ? "audio"
+                                   : codecName == igsCodecInfo.programName ? "graphics"
+                                   : codecName.rfind("S_", 0) == 0         ? "subtitle"
+                                                                           : "other");
                 track.text("type", streams[i].codecInfo.displayName);
                 track.text("codec", codecName);
                 track.text("info", descr);
@@ -1841,7 +1844,8 @@ Supported input containers:
 - MPLS (Blu-ray media play list file)
 - Blu-ray and DVD disc folders and disc images
 Elementary streams (such as .264, .hevc, .ac3, .dts, IVF, WAV and W64) and
-subtitle files (.srt, .vtt, .ass, .ssa, .sup, .idx with .sub) are read too.
+subtitle files (.srt, .vtt, .ass, .ssa, .sup, .idx with .sub) are read too,
+and IG files (.mnu).
 
 Names of codecs in the meta file:
 - V_MPEGI/ISO/VVC   H.266/VVC
@@ -1870,6 +1874,8 @@ Names of codecs in the meta file:
 - A_LPCM            raw pcm data or PCM WAV file: 8 to 32 bit, or 32 or 64 bit
                     float; a disc and a TS get 16 or 24 bit
 - S_HDMV/PGS        Presentation graphic stream (BD subtitle format)
+- S_HDMV/IGS        Interactive Graphics stream (IG), from an .mnu file, to a
+                    Blu-ray, TS or M2TS output or demuxed to .mnu only
 - S_TEXT/UTF8        SRT subtitle format. Encoding MUST be UTF-8/UTF-16/UTF-32
 - S_ARIBSUB          ARIB captions of an ISDB recording. Matroska output only.
 
@@ -2318,7 +2324,11 @@ All parameters in this group start with two dashes:
                       sizes, the disc an image of them fits, a report of
                       each H.264, HEVC, MPEG-2 and VC-1 video track (its
                       pictures, groups of pictures, B pictures, cadence and
-                      bitrate), and the warnings of the run once more. The
+                      bitrate), checks of the tracks (whether the frame rate
+                      is constant, gaps, key frames, HDR, lengths, subtitles,
+                      chapters, the bitrate of all tracks against that of the
+                      disc), and the warnings of the run once more. With
+                      --json before it the numbers are a JSON document. The
                       output is named as for the mux, and is not touched.
                       The exit code is 7 when the run printed warnings.
 --batch               Separate mode: tsMuxeR --batch <job list> [--batch-stop-on-error]
@@ -4821,31 +4831,173 @@ static void reportSplitWithoutParameterSets(const MuxerManager& muxerManager)
 // its clips were not compared, so an M2TS output named as one of them, or a disc written into the folder of the
 // disc it reads, wrote over a clip while it was being read. A disc output writes into its BDMV and CERTIFICATE
 // folders, so a source inside those is refused as well.
-static bool pathIsInside(const std::filesystem::path& child, const std::filesystem::path& parent)
+// Whether two names are one file is asked of the drive: a drive has its own rule for capital letters, and a file can be
+// named by a link, by its short name or by a network path.
+
+// The numbers the system gives a file or a folder. Two names with other numbers are not one file; the same numbers are
+// asked about once more (KnownFile), as some drives do not keep them apart.
+struct FileNumbers
 {
-    std::error_code ec;
-    const std::filesystem::path c = std::filesystem::weakly_canonical(child, ec);
-    if (ec)
-        return false;
-    const std::filesystem::path p = std::filesystem::weakly_canonical(parent, ec);
-    if (ec)
-        return false;
-    auto ci = c.begin();
-    for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci)
+    bool known = false;
+    uint64_t drive = 0;
+    uint64_t file = 0;
+
+    explicit FileNumbers(const std::filesystem::path& p)
     {
-        if (pi->empty())
-            continue;
-        if (ci == c.end())
-            return false;
 #ifdef _WIN32
-        if (strToLowerCase(pi->string()) != strToLowerCase(ci->string()))
-            return false;
+        const HANDLE h =
+            CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return;
+        BY_HANDLE_FILE_INFORMATION info{};
+        known = GetFileInformationByHandle(h, &info) != 0;
+        drive = info.dwVolumeSerialNumber;
+        file = static_cast<uint64_t>(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
+        CloseHandle(h);
 #else
-        if (*pi != *ci)
-            return false;
+        struct stat info = {};
+        known = stat(p.c_str(), &info) == 0;
+        drive = static_cast<uint64_t>(info.st_dev);
+        file = static_cast<uint64_t>(info.st_ino);
 #endif
     }
-    return true;
+    [[nodiscard]] bool differ(const FileNumbers& other) const
+    {
+        return known && other.known && (drive != other.drive || file != other.file);
+    }
+};
+
+// A path put together from an output and a name, in the form Windows takes a long one in (windowsPath)
+static std::filesystem::path longPath(std::filesystem::path p)
+{
+#ifdef _WIN32
+    static constexpr size_t LONGEST_PLAIN = 247;
+    if (p.native().size() > LONGEST_PLAIN)
+        return fsPath(toUtf8(p.c_str()));
+#endif
+    return p;
+}
+
+// A folder or file that is there, with its numbers read once, to be compared with many others
+struct KnownFile
+{
+    std::filesystem::path path;
+    FileNumbers numbers;
+
+    explicit KnownFile(std::filesystem::path p) : path(longPath(std::move(p))), numbers(path) {}
+    [[nodiscard]] bool is(const KnownFile& other) const
+    {
+        std::error_code ec;
+        return !numbers.differ(other.numbers) && std::filesystem::equivalent(path, other.path, ec) && !ec;
+    }
+};
+
+// Whether child is the folder parent or anything in it. A parent that is not there holds nothing.
+static bool pathIsInside(const std::filesystem::path& child, const KnownFile& parent)
+{
+    std::error_code ec;
+    std::filesystem::path at = std::filesystem::absolute(child, ec);
+    if (!ec)
+        at = std::filesystem::weakly_canonical(at, ec);
+    if (ec)
+        return false;
+    for (;; at = at.parent_path())
+    {
+        if (KnownFile(at).is(parent))
+            return true;
+        if (!at.has_relative_path())
+            return false;
+    }
+}
+
+// ** THE PARTS OF A SPLIT OUTPUT IN A FOLDER. ** They are named name.split.<number>.ext after the output name.ext. A
+// name that differs from that in its letters only is a part where the drive finds the file by the name the output
+// gives it, and the folder has no file of that very name: one drive takes two such names for one file, another keeps
+// them apart, and which letters go together differs from drive to drive. ours: the name the output gives the part.
+struct SplitPart
+{
+    std::filesystem::path file;
+    std::filesystem::path::string_type ours;
+};
+static std::vector<SplitPart> splitPartsIn(const std::filesystem::path& dir, const std::filesystem::path& stem,
+                                           const std::filesystem::path& ext, std::error_code& ec)
+{
+    using Name = std::filesystem::path::string_type;
+    using Char = Name::value_type;
+    static constexpr char MIDDLE[] = ".split.";
+    static constexpr size_t MIDDLE_SIZE = sizeof(MIDDLE) - 1;
+    const auto isMiddle = [](const Name& name, const size_t at)
+    {
+        for (size_t i = 0; i < MIDDLE_SIZE; ++i)
+            if (const Char c = name[at + i]; c != static_cast<Char>(MIDDLE[i]) &&
+                                             (MIDDLE[i] == '.' || c != static_cast<Char>(MIDDLE[i] - 'a' + 'A')))
+                return false;
+        return true;
+    };
+    // Names of plain ASCII letters only can be one name to a drive only where they are the same but for capitals; the
+    // drive is not asked about any other. Which other letters go together only the drive knows.
+    const auto mayBeOneName = [](const Name& a, const Name& b)
+    {
+        const auto plain = [](const Char c) { return static_cast<uint32_t>(c) < 128; };
+        if (!std::all_of(a.begin(), a.end(), plain) || !std::all_of(b.begin(), b.end(), plain))
+            return true;
+        const auto low = [](const Char c)
+        { return c >= static_cast<Char>('A') && c <= static_cast<Char>('Z') ? static_cast<Char>(c - 'A' + 'a') : c; };
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                          [&](const Char x, const Char y) { return low(x) == low(y); });
+    };
+    Name prefix = stem.native();
+    for (const char* c = MIDDLE; *c != 0; ++c) prefix += static_cast<Char>(*c);
+    std::vector<SplitPart> parts;
+    std::vector<Name> spelled;
+    std::set<Name> names;
+    std::filesystem::directory_iterator it(dir, ec);
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    {
+        const Name name = it->path().filename().native();
+        size_t at = name.size() < MIDDLE_SIZE ? 0 : name.size() - MIDDLE_SIZE;
+        while (at > 0 && !isMiddle(name, at)) --at;
+        if (at == 0)
+            continue;
+        // a number as it is written for a part: from 1, without a 0 in front, no larger than an int
+        size_t end = at + MIDDLE_SIZE;
+        int64_t value = 0;
+        while (end < name.size() && name[end] >= static_cast<Char>('0') && name[end] <= static_cast<Char>('9') &&
+               value <= INT32_MAX)
+            value = value * 10 + static_cast<int64_t>(name[end++] - static_cast<Char>('0'));
+        if (value == 0 || value > INT32_MAX || name[at + MIDDLE_SIZE] == static_cast<Char>('0'))
+            continue;
+        const Name ours = prefix + name.substr(at + MIDDLE_SIZE, end - at - MIDDLE_SIZE) + ext.native();
+        if (!mayBeOneName(name, ours))
+            continue;
+        names.insert(name);
+        // the name without its number: whether the drive takes it for that of the output is the same for each number
+        parts.push_back({longPath(it->path()), ours});
+        spelled.push_back(name.substr(0, at + MIDDLE_SIZE) + static_cast<Char>('/') + name.substr(end));
+    }
+    std::vector<SplitPart> own;
+    std::map<Name, bool> oneName;
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        const SplitPart& part = parts[i];
+        bool is = part.file.filename().native() == part.ours;
+        if (!is && names.count(part.ours) == 0)
+        {
+            if (const auto asked = oneName.find(spelled[i]); asked != oneName.end())
+                is = asked->second;
+            else
+            {
+                const KnownFile there(part.file);
+                is = there.is(KnownFile(dir / part.ours));
+                if (there.numbers.known)
+                    oneName[spelled[i]] = is;
+            }
+        }
+        if (is)
+            own.push_back(part);
+    }
+    return own;
 }
 
 // ** AN EXISTING OUTPUT IS KEPT UNTIL THE NEW ONE IS COMPLETE. ** Some refusals can only come during the mux: a
@@ -5215,6 +5367,9 @@ class KeepOldOutput
         for (const auto& e : std::filesystem::directory_iterator(dir, ec))
             if (startsWithName(pathStr(e.path().filename()), stem + ".split."))
                 (throughLink.empty() ? exists : partsThere) = true;
+        // (and a part the drive finds by a name of this output in other letters than the system compares alike)
+        if (split && !splitPartsIn(dir, out.stem(), out.extension(), ec).empty())
+            (throughLink.empty() ? exists : partsThere) = true;
         if (!exists)
         {
             // Neither the file nor a split part of it is there: whatever of them a failed job writes goes again. An
@@ -5226,14 +5381,14 @@ class KeepOldOutput
             m_freshSplit = split;
             m_freshName = dst;
             m_freshDir = dir;
-            m_freshSplitPrefix = stem + ".split.";
+            m_freshStem = out.stem();
             m_freshExt = ext;
             m_freshIsImage = strToLowerCase(ext) == ".iso";
             m_createdDirs = missingFolders(dir);
             return dst;
         }
         m_oldPrefix = stem + ".";
-        refuseHeldOutput(out, stem, ext, given);
+        refuseHeldOutput(out, stem, ext, given, split);
         m_givenName = given;
         m_armed = true;
         warnRoom(dir, estimate);
@@ -5341,7 +5496,8 @@ class KeepOldOutput
         if (std::string why; saveSrtLinkRefused(name, why))
             throw OutputError(saveSrtLinkRefusedLine("The save-srt file", shown(name), why));
     }
-    void lockSaveSrt(const std::string& name)
+    // False where the lock file is one this job already holds: to the drive the name is that of another save-srt file.
+    bool lockSaveSrt(const std::string& name)
     {
         // one look at the link: whether it is written through, and where the file is written
         bool refused = false;
@@ -5351,8 +5507,14 @@ class KeepOldOutput
             throw OutputError(saveSrtLinkRefusedLine("The save-srt file", shown(name), why));
         const std::filesystem::path p = fsPath(place);
         const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+        const std::filesystem::path lock = OutputLock::besideName(dir, p.filename().u8string());
+        for (const std::filesystem::path& other : m_srtLockNames)
+            if (std::error_code ec; std::filesystem::equivalent(lock, other, ec) && !ec)
+                return false;
+        m_srtLockNames.push_back(lock);
         m_srtLocks.push_back(std::make_unique<OutputLock>());
-        m_srtLocks.back()->take(OutputLock::besideName(dir, p.filename().u8string()), shown(name));
+        m_srtLocks.back()->take(lock, shown(name));
+        return true;
     }
 
     // The job ends with an error over a source that is cut off, and that error says the output holds what the file
@@ -5573,16 +5735,18 @@ class KeepOldOutput
     // after the whole copy, a mux after the whole mux. The output and its split parts are opened alone first, as the
     // replacing needs them; one that another program holds refuses the job at once.
     void refuseHeldOutput([[maybe_unused]] const std::filesystem::path& out, [[maybe_unused]] const std::string& stem,
-                          [[maybe_unused]] const std::string& ext, [[maybe_unused]] const std::string& given) const
+                          [[maybe_unused]] const std::string& ext, [[maybe_unused]] const std::string& given,
+                          [[maybe_unused]] const bool split) const
     {
 #ifdef _WIN32
         std::vector<std::filesystem::path> files;
         std::error_code ec;
         if (std::filesystem::is_regular_file(out, ec))
             files.push_back(out);
-        for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
-            if (isPartOf(pathStr(e.path().filename()), stem + ".split.", ext) && e.is_regular_file(ec))
-                files.push_back(e.path());
+        if (split)
+            for (const SplitPart& part : splitPartsIn(m_dir, u8path(stem), u8path(ext), ec))
+                if (std::error_code type; std::filesystem::is_regular_file(part.file, type))
+                    files.push_back(part.file);
         for (const auto& p : files)
         {
             const HANDLE h = CreateFileW(p.c_str(), DELETE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -5809,11 +5973,12 @@ class KeepOldOutput
     static std::string pathStr(const std::filesystem::path& p)
     {
 #ifdef _WIN32
-        const std::u8string u = std::filesystem::path(p).make_preferred().u8string();
+        // (toUtf8: a file beside the output can have a name that is no valid UTF-16, and the job goes on)
+        return toUtf8(std::filesystem::path(p).make_preferred().c_str());
 #else
         const std::u8string u = p.u8string();
-#endif
         return {u.begin(), u.end()};
+#endif
     }
     // a name as given, in a message beside the names this class makes (see pathStr)
     static std::string shown(std::string name)
@@ -5826,7 +5991,8 @@ class KeepOldOutput
     static bool startsWithName(const std::string& name, const std::string& prefix)
     {
 #ifdef _WIN32
-        return strStartWith(strToLowerCase(name), strToLowerCase(prefix));
+        const std::wstring p = wideName(prefix);
+        return sameFileName(wideName(name).substr(0, p.size()), p);
 #else
         return strStartWith(name, prefix);
 #endif
@@ -5875,24 +6041,35 @@ class KeepOldOutput
     // <prefix><number><ext>: prefix is name.split., ext the output's extension with its dot
     static bool isPartOf(const std::string& name, const std::string& prefix, const std::string& ext)
     {
+#ifdef _WIN32
+        // in UTF-16: a capital and its small letter can have another number of bytes in UTF-8
+        const std::wstring n = wideName(name);
+        const std::wstring p = wideName(prefix);
+        const std::wstring x = wideName(ext);
+        if (n.size() <= p.size() + x.size() || !sameFileName(n.substr(0, p.size()), p) ||
+            !sameFileName(n.substr(n.size() - x.size()), x))
+            return false;
+        const std::wstring digits = n.substr(p.size(), n.size() - p.size() - x.size());
+        return std::all_of(digits.begin(), digits.end(), [](const wchar_t c) { return c >= L'0' && c <= L'9'; });
+#else
         if (!startsWithName(name, prefix) || name.size() <= prefix.size() + ext.size() ||
             !startsWithName(name.substr(name.size() - ext.size()), ext))
             return false;
         const std::string number = name.substr(prefix.size(), name.size() - prefix.size() - ext.size());
         return std::all_of(number.begin(), number.end(), [](const char c) { return c >= '0' && c <= '9'; });
+#endif
     }
     void removeStaleParts(const std::vector<std::string>& written) const
     {
         std::vector<std::filesystem::path> stale;
         std::error_code ec;
-        for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
+        const std::string stem = m_oldPrefix.substr(0, m_oldPrefix.size() - 1);
+        for (const SplitPart& part : splitPartsIn(m_dir, u8path(stem), u8path(m_ext), ec))
         {
-            const std::string name = pathStr(e.path().filename());
-            if (!e.is_regular_file(ec) || !isSplitPart(name))
-                continue;
-            if (std::none_of(written.begin(), written.end(),
-                             [&](const std::string& w) { return w.size() == name.size() && startsWithName(name, w); }))
-                stale.push_back(e.path());
+            const bool ours = std::any_of(written.begin(), written.end(),
+                                          [&](const std::string& w) { return u8path(w).native() == part.ours; });
+            if (std::error_code type; !ours && std::filesystem::is_regular_file(part.file, type))
+                stale.push_back(part.file);
         }
         std::sort(stale.begin(), stale.end());
         for (const auto& p : stale)
@@ -5974,10 +6151,10 @@ class KeepOldOutput
                 !written.empty() && !std::filesystem::is_symlink(written, ec) &&
                 std::filesystem::is_regular_file(written, ec))
                 files.push_back(written);
-            if (!m_freshPartsWereThere)
-                for (const auto& e : std::filesystem::directory_iterator(m_freshDir, ec))
-                    if (isPartOf(pathStr(e.path().filename()), m_freshSplitPrefix, m_freshExt) && e.is_regular_file(ec))
-                        files.push_back(e.path());
+            if (m_freshSplit && !m_freshPartsWereThere)
+                for (const SplitPart& part : splitPartsIn(m_freshDir, m_freshStem, u8path(m_freshExt), ec))
+                    if (std::error_code type; std::filesystem::is_regular_file(part.file, type))
+                        files.push_back(part.file);
             for (const auto& p : files) removedData = removeFile(p, &keptAny) || removedData;
         }
         else if (!m_fresh.empty())
@@ -6061,6 +6238,7 @@ class KeepOldOutput
 
     OutputLock m_lock;  // first: ended last
     std::vector<std::unique_ptr<OutputLock>> m_srtLocks;
+    std::vector<std::filesystem::path> m_srtLockNames;
     bool m_armed = false;
     bool m_committed = false;
     bool m_swapBegun = false;  // the swap has begun: what the job wrote is not removed any more
@@ -6077,8 +6255,8 @@ class KeepOldOutput
     bool m_freshPartsWereThere = false;     // names like split parts lay beside such a link: not this job's
     bool m_freshSplit = false;              // a split: nothing is written through a link
     std::filesystem::path m_freshDir;
-    std::string m_freshSplitPrefix;
-    std::string m_freshExt;  // with its dot
+    std::filesystem::path m_freshStem;  // of the output: its parts are name.split.<number>.ext
+    std::string m_freshExt;             // with its dot
     bool m_freshIsImage = false;
     std::string m_freshName;  // the output as the job names it, for the line that says it was removed
     std::vector<std::filesystem::path>
@@ -6285,63 +6463,111 @@ static bool innerOnlyIsoAsked(const MuxerManager& muxerManager, const DiskType d
     return true;
 }
 
-static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::string& dstFile)
+// `discMeta` is the title and the pictures the new disc gets.
+static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::string& dstFile,
+                                 const DiscMeta& discMeta = {})
 {
     std::error_code ec;
-    const std::filesystem::path out(std::u8string(dstFile.begin(), dstFile.end()));
+    const std::filesystem::path out = fsPath(dstFile);
+    const std::vector<std::string> sources = muxerManager.filesRead();
+    const auto fileText = [](const std::filesystem::path& p)
+    {
+#ifdef _WIN32
+        return toUtf8(p.c_str());
+#else
+        const std::u8string u = p.u8string();
+        return std::string(u.begin(), u.end());
+#endif
+    };
     // A split writes name.split.n.ext beside the name it was given, so a source named so is written over as well. A
     // job without a split writes no such name, and was refused all the same.
     if (muxerManager.splitAsked())
     {
-        const std::u8string stemU = out.stem().u8string();
-        const std::u8string extU = out.extension().u8string();
-        const std::string prefix = strToLowerCase(std::string(stemU.begin(), stemU.end()) + ".split.");
-        const std::string ext = strToLowerCase(std::string(extU.begin(), extU.end()));
         const std::filesystem::path outDir = out.has_parent_path() ? out.parent_path() : std::filesystem::path(".");
-        for (const auto& si : muxerManager.getStreamInfo())
-            for (const std::string& name : si.m_sourceFiles)
+        std::vector<SplitPart> parts = splitPartsIn(outDir, out.stem(), out.extension(), ec);
+        if (ec)  // a folder that may be written to but not listed: the names of the parts are asked about one by one
+            for (int k = 1; k < 1000; ++k)
             {
-                const std::filesystem::path src = fsPath(name);  // a source named in a code page (fsPath)
-                const std::u8string fn = src.filename().u8string();
-                const std::u8string se = src.extension().u8string();
-                const std::filesystem::path srcDir =
-                    src.has_parent_path() ? src.parent_path() : std::filesystem::path(".");
-                if (strStartWith(strToLowerCase(std::string(fn.begin(), fn.end())), prefix) &&
-                    strToLowerCase(std::string(se.begin(), se.end())) == ext &&
-                    std::filesystem::equivalent(srcDir, outDir, ec) && !ec)
-                    throw UsageError("The source " + name + " has the name of a part of the split output " + dstFile +
-                                     ", and writing that part would destroy it. Choose another output "
-                                     "name.");
+                std::filesystem::path name = out.stem();
+                name += ".split." + std::to_string(k);
+                name += out.extension();
+                if (std::error_code there; std::filesystem::exists(outDir / name, there))
+                    parts.push_back({outDir / name, name.native()});
             }
+        std::vector<KnownFile> known;
+        for (const SplitPart& part : parts) known.emplace_back(part.file);
+        for (size_t s = 0; s < sources.size() && !known.empty(); ++s)
+        {
+            const KnownFile src(fsPath(sources[s]));
+            std::string image;
+            const KnownFile disc(discImage::split(sources[s], &image, nullptr) ? fsPath(image) : src.path);
+            for (const KnownFile& part : known)
+                if (src.is(part) || disc.is(part))
+                    throw UsageError("The source " + sources[s] +
+                                     (src.path.filename() == part.path.filename()
+                                          ? std::string(" has the name of")
+                                          : " is " + fileText(part.path.filename()) + ",") +
+                                     " a part of the split output " + dstFile +
+                                     ", and writing that part would destroy it. Choose another output name.");
+        }
     }
     if (!std::filesystem::exists(out, ec))
         return;
-    const bool outIsFolder = std::filesystem::is_directory(out, ec) && !ec;
-    for (const auto& si : muxerManager.getStreamInfo())
+    const KnownFile target(out);
+    std::vector<KnownFile> discFolders;
+    if (std::filesystem::is_directory(out, ec) && !ec)
     {
-        std::vector<std::string> names;
-        for (const std::string& part : splitQuotedStr(si.m_fullStreamName.c_str(), '+'))
-            names.push_back(unquoteStr(trimStr(part)));
-        names.insert(names.end(), si.m_sourceFiles.begin(), si.m_sourceFiles.end());
-        for (const std::string& name : names)
-        {
-            const std::filesystem::path src = fsPath(name);  // a source named in a code page (fsPath)
-            if (std::filesystem::equivalent(src, out, ec) && !ec)
-                throw UsageError("The output " + dstFile + " is one of the source files (" + name +
-                                 "), and writing it would destroy that source. Choose another output name.");
-            if (std::string image;
-                discImage::split(name, &image, nullptr) && std::filesystem::equivalent(fsPath(image), out, ec) && !ec)
-                throw UsageError("The output " + dstFile + " is the disc image the source " + name +
-                                 " is read from, and writing it would destroy that source. Choose another output "
-                                 "name.");
-            if (outIsFolder)
-                for (const char* sub : {"BDMV", "CERTIFICATE"})
-                    if (pathIsInside(src, out / sub))
-                        throw UsageError("The output folder " + dstFile + " holds the source " + name + " in its " +
-                                         sub +
-                                         " folder, and writing the disc there would destroy that source. Choose "
-                                         "another output folder.");
-        }
+        // (by the name the folder has: Windows takes one given with a blank at its end for the same folder, but not
+        // the folders in it)
+        std::filesystem::path disc = std::filesystem::canonical(out, ec);
+        if (ec)
+            disc = out;
+        for (const char* sub : {"BDMV", "CERTIFICATE"})
+            if (KnownFile folder(disc / sub); folder.numbers.known)
+                discFolders.push_back(std::move(folder));
+    }
+    std::vector<KnownFile> library;
+    if (!discFolders.empty())
+        for (const std::string& name : discMetaFiles(discMeta)) library.emplace_back(fsPath(name));
+    const auto isLibrary = [&](const std::filesystem::path& p)
+    {
+        const KnownFile file(p);
+        return std::any_of(library.begin(), library.end(), [&](const KnownFile& one) { return one.is(file); });
+    };
+    std::map<std::filesystem::path, const char*> folders;  // of the sources: the folder of the disc each is in, or none
+    const auto discFolderOf = [&](const std::filesystem::path& p) -> const char*
+    {
+        for (const KnownFile& folder : discFolders)
+            if (pathIsInside(p, folder))
+                return folder.path.filename() == "BDMV" ? "BDMV" : "CERTIFICATE";
+        return nullptr;
+    };
+    for (const std::string& name : sources)
+    {
+        const std::filesystem::path src = fsPath(name);  // a source named in a code page (fsPath)
+        if (KnownFile(src).is(target))
+            throw UsageError("The output " + dstFile + " is one of the source files (" + name +
+                             "), and writing it would destroy that source. Choose another output name.");
+        if (std::string image; discImage::split(name, &image, nullptr) && KnownFile(fsPath(image)).is(target))
+            throw UsageError("The output " + dstFile + " is the disc image the source " + name +
+                             " is read from, and writing it would destroy that source. Choose another output "
+                             "name.");
+        if (discFolders.empty())
+            continue;
+        // the levels of a folder are opened once for all the sources in it; a link leads elsewhere than its folder
+        const std::filesystem::path dir = src.has_parent_path() ? src.parent_path() : std::filesystem::path(".");
+        auto known = folders.find(dir);
+        if (known == folders.end())
+            known = folders.emplace(dir, discFolderOf(dir)).first;
+        const char* sub = known->second;
+        if (std::error_code link; sub == nullptr && std::filesystem::is_symlink(src, link))
+            sub = discFolderOf(src);
+        // The title and the pictures of the disc that is replaced can be those of the new one: the new disc is written
+        // whole, with them in it, before it takes the place of the old one.
+        if (sub != nullptr && !isLibrary(src))
+            throw UsageError("The output folder " + dstFile + " holds the source " + name + " in its " + sub +
+                             " folder, and writing the disc there would destroy that source. Choose "
+                             "another output folder.");
     }
 }
 
@@ -6351,6 +6577,8 @@ static void refuseSourceAsOutput(const MuxerManager& muxerManager, const std::st
 // that source while it is read. The names are compared as the system does, also for files that do not exist yet.
 static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::string& dstFile, KeepOldOutput& keepOld)
 {
+    // Where both files are there, or one of them, the drive says whether the names are one file. Of two names that are
+    // not there yet it cannot be asked: they are one file where they are the same name to the system, in one folder.
     const auto sameName = [](const std::string& a, const std::string& b)
     {
         std::error_code ec;
@@ -6360,11 +6588,29 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
         const std::filesystem::path pb = std::filesystem::absolute(fsPath(b), ec);
         if (ec)
             return false;
-        if (std::filesystem::equivalent(pa, pb, ec) && !ec)
+        std::error_code ea, eb;
+        const bool thereA = std::filesystem::exists(pa, ea);
+        const bool thereB = std::filesystem::exists(pb, eb);
+        if (!ea && !eb && (thereA || thereB))
+            return thereA && thereB && KnownFile(pa).is(KnownFile(pb));
+#ifdef _WIN32
+        const auto alike = [](const std::filesystem::path& x, const std::filesystem::path& y)
+        { return sameFileName(x.native(), y.native()); };
+#else
+        const auto alike = [](const std::filesystem::path& x, const std::filesystem::path& y) { return x == y; };
+#endif
+        if (!alike(pa.filename(), pb.filename()))
+            return false;
+        if (std::filesystem::equivalent(pa.parent_path(), pb.parent_path(), ec) && !ec)
             return true;
-        return pathIsInside(pa, pb) && pathIsInside(pb, pa);
+        const std::filesystem::path ca = std::filesystem::weakly_canonical(pa, ec);
+        if (ec)
+            return false;
+        const std::filesystem::path cb = std::filesystem::weakly_canonical(pb, ec);
+        return !ec && alike(ca, cb);
     };
     std::vector<std::string> saved;
+    const std::vector<std::string> sources = muxerManager.filesRead();
     for (const auto& si : muxerManager.getStreamInfo())
     {
         const auto it = si.m_addParams.find("save-srt");
@@ -6381,23 +6627,21 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
             THROW(ERR_USAGE, "save-srt names the output "
                                  << dstFile
                                  << ", and the subtitles would be written over it. Give the .srt another name.")
-        for (const auto& src : muxerManager.getStreamInfo())
-        {
-            std::vector<std::string> names;
-            for (const std::string& part : splitQuotedStr(src.m_fullStreamName.c_str(), '+'))
-                names.push_back(unquoteStr(trimStr(part)));
-            names.insert(names.end(), src.m_sourceFiles.begin(), src.m_sourceFiles.end());
-            for (const std::string& srcName : names)
-                if (sameName(name, srcName))
-                    THROW(ERR_USAGE, "save-srt names the source "
-                                         << srcName
-                                         << ", and writing the subtitles would destroy it. Give the .srt another name.")
-        }
+        for (const std::string& srcName : sources)
+            if (sameName(name, srcName))
+                THROW(ERR_USAGE, "save-srt names the source "
+                                     << srcName
+                                     << ", and writing the subtitles would destroy it. Give the .srt another name.")
         saved.push_back(name);
     }
+    // what is read from here on may be what the job wrote
+    readFiles::stop();
     // each file save-srt writes is held as the output is (KeepOldOutput::lockSaveSrt); --scan writes none
     if (!dryRun::enabled())
-        for (const std::string& name : saved) keepOld.lockSaveSrt(name);
+        for (const std::string& name : saved)
+            if (!keepOld.lockSaveSrt(name))
+                THROW(ERR_USAGE, "Two tracks write their subtitles with save-srt to the same file "
+                                     << name << ". Give each track a file of its own.")
     else
         for (const std::string& name : saved) KeepOldOutput::refuseSaveSrtLink(name);
 }
@@ -6406,7 +6650,7 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
 // pictures of that disc, which a player such as the PS3 shows; they were left behind, and the disc showed as a blank
 // one named BDMV. --meta-dir names a folder of one's own instead, and --meta-dir=none writes none, as earlier versions
 // did. Read before the mux, so that a folder that cannot be used stops the job before the hours of the mux.
-static DiscMeta discMetaForMux(const MuxerManager& muxerManager)
+static DiscMeta chooseDiscMeta(const MuxerManager& muxerManager)
 {
     const std::string& dir = muxerManager.getMetaDir();
     if (strToLowerCase(dir) == "none")
@@ -6432,6 +6676,14 @@ static DiscMeta discMetaForMux(const MuxerManager& muxerManager)
     return {};
 }
 
+static DiscMeta discMetaForMux(const MuxerManager& muxerManager)
+{
+    DiscMeta meta = chooseDiscMeta(muxerManager);
+    // The files of it are read when the disc is written; they are sources from here on
+    for (const std::string& name : discMetaFiles(meta)) readFiles::note(name);
+    return meta;
+}
+
 static void warnMetaDirIgnored(const MuxerManager& muxerManager)
 {
     if (muxerManager.getNoNavigation())
@@ -6444,6 +6696,20 @@ static void warnMetaDirIgnored(const MuxerManager& muxerManager)
                "It was ignored.");
 }
 
+// A video track that wrote no picture and whose reader says why (a stream without parameter sets): that reason is
+// given (checkEmptyTracks), not the share of the source read, which said that the mux had stopped early
+static bool trackWithoutPicturesSaysWhy(const MuxerManager& muxerManager)
+{
+    for (const StreamInfo& si : muxerManager.getStreamInfo())
+    {
+        const auto* video = dynamic_cast<const MPEGStreamReader*>(si.m_streamReader);
+        if (video != nullptr && strStartWith(si.m_codec, "V_") && video->getWrittenFrames() == 0 &&
+            !video->emptyTrackReason().empty())
+            return true;
+    }
+    return false;
+}
+
 static void checkSourceConsumed(MuxerManager& muxerManager)
 {
     const int64_t total = muxerManager.totalSize();
@@ -6453,7 +6719,7 @@ static void checkSourceConsumed(MuxerManager& muxerManager)
     if (done >= total)
         return;
     const double pct = static_cast<double>(done) / static_cast<double>(total) * 100.0;
-    if (pct >= 99.0)
+    if (pct >= 99.0 || trackWithoutPicturesSaysWhy(muxerManager))
         return;
     // Nothing of the sources at all, as from a .sup of one END segment: "0.0 percent read" said that the job had
     // stopped early, where the sources hold nothing to mux.
@@ -6607,6 +6873,28 @@ static const char* lossHint(const SimplePacketizerReader& audio)
     return WRONG_CODEC_HINT;
 }
 
+// ", its tags, padding and damaged last frame left aside," for the parts a rule left aside, or nothing
+static std::string leftAside(const bool tags, const bool padding, const bool lastFrame)
+{
+    std::vector<const char*> parts;
+    if (tags)
+        parts.push_back("tags");
+    if (padding)
+        parts.push_back("padding");
+    if (lastFrame)
+        parts.push_back("damaged last frame");
+    if (parts.empty())
+        return "";
+    std::string text = ", its ";
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        if (i > 0)
+            text += i + 1 == parts.size() ? " and " : ", ";
+        text += parts[i];
+    }
+    return text + " left aside,";
+}
+
 static void checkEmptyTracks(const MuxerManager& muxerManager)
 {
     const bool cut = muxerManager.getCutStart() > 0 || muxerManager.getCutEnd() > 0;
@@ -6628,16 +6916,19 @@ static void checkEmptyTracks(const MuxerManager& muxerManager)
         const int64_t total = audio->getReadSize();
         const int64_t tags = (std::min)(audio->getTagBytes(), total);
         const int64_t lostPad = (std::min)(audio->getLostPadBytes(), total - tags);
-        const int64_t lost = audio->getLostSize() - lostPad;
-        const int64_t notTags = total - tags - lostPad;
+        // ** A DAMAGED LAST FRAME IS THE CODEC, NOT ANOTHER ONE. ** Once the bytes of a damaged last frame were
+        // counted as lost, a file of one good AC-3 frame, one junk byte and a damaged last frame (769 of its 1537
+        // bytes lost) was refused as the wrong codec, where the frames rule below passes it and 4.0.0 muxed it. That
+        // frame is whole by a header of the codec, so it is left aside on both sides as the padding is
+        // (getLostFrameBytes).
+        const int64_t lostFrame = (std::min)(audio->getLostFrameBytes(), total - tags - lostPad);
+        const int64_t lost = audio->getLostSize() - lostPad - lostFrame;
+        const int64_t notTags = total - tags - lostPad - lostFrame;
         if (notTags > 0 && lost > notTags / 2)
-            THROW(ERR_SOURCE, trackSourceName(si) << ": " << lost << " bytes of the " << notTags
-                                                  << " read for this track as " << si.m_codec
-                                                  << (tags > 0 && lostPad > 0 ? ", its tags and padding left aside,"
-                                                      : tags > 0              ? ", its tags left aside,"
-                                                      : lostPad > 0           ? ", its padding left aside,"
-                                                                              : "")
-                                                  << " could not be used, more than half of it. " << lossHint(*audio))
+            THROW(ERR_SOURCE, trackSourceName(si)
+                                  << ": " << lost << " bytes of the " << notTags << " read for this track as "
+                                  << si.m_codec << leftAside(tags > 0, lostPad > 0, lostFrame > 0)
+                                  << " could not be used, more than half of it. " << lossHint(*audio))
         // ** WHAT THE LOSS LEAVES OUT. ** It does not count what comes before the first frame and after the last, on
         // purpose (a stream may begin in the middle of a frame and end with a tag), so a WAV file named A_MP3 that
         // gave two frames at its start lost nothing of its 8 MB and passed with 1.7 KB of output. The frames have to
@@ -6685,6 +6976,18 @@ static void checkEmptyTracks(const MuxerManager& muxerManager)
                                                                              : video->getCodecInfo().displayName)
                                   << " does not allow or that cannot be what they say, more than half of it. "
                                   << WRONG_CODEC_HINT)
+    }
+    // ** PICTURES READ, NONE WRITTEN. ** The pictures of an HEVC or VVC stream before its first parameter sets are
+    // counted and left out (passPictureLeftOut), so a stream without any had frames by the count above, and its empty
+    // output was called a success.
+    for (const StreamInfo& si : muxerManager.getStreamInfo())
+    {
+        if (cut)
+            break;
+        const auto* video = dynamic_cast<const MPEGStreamReader*>(si.m_streamReader);
+        if (video != nullptr && strStartWith(si.m_codec, "V_") && video->getDeliveredFrames() > 0 &&
+            video->getWrittenFrames() == 0)
+            THROW(ERR_SOURCE, "The " << emptyTrackText(si) << " The output is incomplete.")
     }
     // ** AN OUTPUT OF NOTHING IS NOT A SUCCESS. ** A subtitle track may have nothing to show beside other tracks, but a
     // job none of whose tracks read anything, as an empty .sup muxed alone, said "Mux successful complete" and left an
@@ -6741,7 +7044,7 @@ static void writeReportTracks(const MuxerManager& muxerManager)
     {
         std::ostringstream line;
         line << "Track " << ++number << ": " << si.m_codec << ", "
-             << (si.m_fullStreamName.empty() ? "\"" + si.m_streamName + "\"" : si.m_fullStreamName);
+             << nameAlias::shown(si.m_fullStreamName.empty() ? "\"" + si.m_streamName + "\"" : si.m_fullStreamName);
         for (const auto& [key, value] : si.m_addParams) line << ", " << key << (value.empty() ? "" : "=" + value);
         diagReport::text(line.str());
         AbstractStreamReader* const reader = si.m_streamReader;
@@ -6985,6 +7288,10 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
     // information file of that clip, a few kilobytes without picture or sound, go into the zip beside the sample.
     std::vector<std::string> titleLines;
     std::vector<std::string> titleFiles;
+    // ** A TITLE WHOSE CLIP CANNOT BE READ GIVES ITS DISC FILES. ** A playlist that could not be read, or whose clip
+    // was not there, gave no zip. The zip holds the playlist and the clip information file then, without a sample,
+    // and this warning says so.
+    std::string discFilesOnly;
     // ** ONE RUN OF A ZIP AT A TIME. ** The zip is written under a temporary name that carries the number of the
     // process, and two runs at the same time that wrote one zip in two containers (each process 1 there) wrote the
     // same temporary file. The zip has the lock of an output beside it now (OutputLock), where it is written, taken
@@ -7022,17 +7329,23 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         else if (const std::string lower = strToLowerCase(request.source);
                  strEndWith(lower, ".mpls") || strEndWith(lower, ".mpl"))
             playlist = request.source;
-        if (!playlist.empty())
+        MPLSParser mpls;
+        // the name of a file of the disc without its folders, whichever separator the path has
+        const auto nameOnly = [](const std::string& path)
         {
-            MPLSParser mpls;
-            // the name of a file of the disc without its folders, whichever separator the path has
-            const auto nameOnly = [](const std::string& path)
-            {
-                const size_t slash = path.find_last_of("/\\");
-                return slash == std::string::npos ? path : path.substr(slash + 1);
-            };
-            if (!mpls.parse(playlist.c_str()) || mpls.m_playItems.empty())
+            const size_t slash = path.find_last_of("/\\");
+            return slash == std::string::npos ? path : path.substr(slash + 1);
+        };
+        if (!playlist.empty() && (!mpls.parse(playlist.c_str()) || mpls.m_playItems.empty()))
+        {
+            if (!fileExists(playlist))
                 throw std::runtime_error("the playlist " + playlist + " cannot be read or plays no clip");
+            discFilesOnly = "The playlist " + nameOnly(playlist) +
+                            " cannot be read or plays no clip. The zip holds the playlist only, without a sample.";
+            titleFiles.push_back(playlist);
+        }
+        else if (!playlist.empty())
+        {
             const bool avchd = strEndWith(strToLowerCase(playlist), ".mpl");
             const std::string bdmv = extractFilePath(extractFilePath(playlist)) + getDirSeparator();  // .../BDMV/
             size_t item = request.take == sample::Take::End ? mpls.m_playItems.size() - 1 : 0;
@@ -7055,8 +7368,7 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
             const std::string clip = mpls.m_playItems[item].fileName;
             const std::string clipFile =
                 METADemuxer::clipNameAsOnDisc(bdmv + "STREAM" + getDirSeparator() + clip + ".", avchd ? "mts" : "m2ts");
-            if (!fileExists(clipFile))
-                throw std::runtime_error("the clip " + clip + " of the playlist is not there (" + clipFile + ")");
+            const bool clipThere = fileExists(clipFile);
             titleLines.push_back(
                 "Source: " +
                 std::string(sampleTitle.empty() ? "the playlist " : "title " + sampleTitle + ", playlist ") +
@@ -7073,6 +7385,15 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
                                                                    avchd ? "cpi" : "clpi");
             if (fileExists(clpi))
                 titleFiles.push_back(clpi);
+            if (!clipThere)
+            {
+                titleLines.pop_back();
+                discFilesOnly = "The clip " + clip + " of the playlist is not there (" + nameOnly(clipFile) +
+                                (fileExists(clpi) ? "). The zip holds the playlist and the clip information file only, "
+                                                    "without a sample."
+                                                  : "), nor its clip information file. The zip holds the playlist "
+                                                    "only, without a sample.");
+            }
             for (const std::string& line : titleLines) LTRACE(LT_INFO, 2, line);
             request.source = clipFile;
         }
@@ -7089,7 +7410,15 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         LTRACE(LT_ERROR, 2, "No sample was made: " << e.m_errStr);
         exitCode = ExitCode::of(e.m_errCode);
     }
-    if (exitCode == 0)
+    if (exitCode == 0 && !discFilesOnly.empty())
+    {
+        LTRACE(LT_WARN, 2, "Warning: " << discFilesOnly);
+        diagReport::section("Sample");
+        diagReport::text(discFilesOnly);
+        for (const std::string& line : titleLines) diagReport::text(line);
+        result.extraFiles = titleFiles;
+    }
+    else if (exitCode == 0)
         try
         {
             writeReportListing(request.source, "Listing of " + request.source);
@@ -7108,6 +7437,7 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
             sampleFile += ext;
             diagReport::addFileName(sampleFile, "sample");
             result = sample::cut(request, sampleFile);
+            for (const std::string& line : result.warnings) LTRACE(LT_WARN, 2, "Warning: " << line);
             diagReport::section("Sample");
             diagReport::text("Read as " + result.kind + ".");
             for (const std::string& line : result.lines) diagReport::text(line);
@@ -7136,6 +7466,9 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
                                       ? (slash == std::string::npos ? request.source : request.source.substr(slash + 1))
                                       : "source1" + ext;
         std::vector<std::pair<std::string, std::string>> entries = {{inZip, sampleFile}, {"report.txt", reportFile}};
+        if (!discFilesOnly.empty())
+            entries.erase(entries.begin());
+        for (const auto& [added, file] : result.madeFiles) entries.emplace_back(inZip + added, file);
         if (!addReport.empty())
             entries.emplace_back("report of the job.txt", addReport);
         for (const std::string& extra : result.extraFiles)
@@ -7148,9 +7481,9 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
         // ** "WRITTEN" WHEN IT IS. ** The line came before the zip was written: a zip that could not be written was
         // said to be written, and then refused. The report goes into the zip and is closed first, so it gets the line
         // as before; the screen gets it when the zip is complete.
-        const std::string written = "The sample is written to " + zipName +
-                                    ". Attach that file to the problem report: it holds " + inZip +
-                                    " and this run's report.";
+        const std::string written =
+            "The sample is written to " + zipName + ". Attach that file to the problem report: it holds " +
+            (discFilesOnly.empty() ? inZip : std::string("the files of the disc")) + " and this run's report.";
         diagReport::traceShownLater(LT_INFO, written);
         diagReport::close(exitCode);
         try
@@ -7167,6 +7500,7 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
     else
         diagReport::close(exitCode);
     deleteFile(sampleFile);
+    for (const auto& made : result.madeFiles) deleteFile(made.second);
     if (ownReport)
         deleteFile(reportFile);
     return exitCode;
@@ -7478,6 +7812,14 @@ static void printScanSummary()
     LTRACE(LT_INFO, 2,
            "Scan: " << files.size() << (files.size() == 1 ? " file, " : " files, ") << total << " bytes (" << gb(total)
                     << ") in all.");
+    if (jsonListing::active)
+    {
+        jsonListing::Value& scan = jsonListing::doc().object("scan");
+        scan.text("output", g_scanOutput).number("bytes", total);
+        jsonListing::Value& list = scan.list("files");
+        for (const auto& [name, size] : files) list.addObject().text("name", name).number("bytes", size);
+        scan.number("warnings", static_cast<int64_t>(traceWarnings::count()));
+    }
     const std::string ext = strToLowerCase(extractFileExt(g_scanOutput));
     // The disc an image fits, and the layer changes of that disc the image reaches. For a disc folder the image is
     // reckoned (imageOfDiscFolder): a disc is burnt from an image, and the folder alone said nothing about the disc.
@@ -7515,7 +7857,9 @@ static void printScanSummary()
         }
     }
     // what each video stream is made of (streamReport.h)
-    const std::vector<std::string> report = StreamReport::all();
+    std::vector<std::string> report = StreamReport::all();
+    const std::vector<std::string> checks = ScanChecks::all();
+    report.insert(report.end(), checks.begin(), checks.end());
     for (const std::string& text : report)
     {
         if (!text.empty() && text[0] != ' ')
@@ -7830,6 +8174,7 @@ static int runTsMuxer(int argc, char** argv)
         g_scan = true;
         traceWarnings::keep = true;
         StreamReport::wanted = true;
+        StreamReport::counts = true;
         for (int k = i; k + 1 < argc; ++k) argv[k] = argv[k + 1];
         --argc;
     }
@@ -8577,7 +8922,7 @@ static int runTsMuxer(int argc, char** argv)
                                         "cannot be used: \"") +
                                  dstFile + "\"");
 
-            refuseSourceAsOutput(muxerManager, outputGiven);
+            refuseSourceAsOutput(muxerManager, outputGiven, discMeta);
             refuseSaveSrtClash(muxerManager, outputGiven, keepOld);
             const string outputRoot = dstFile;  // the image or the disc folder, before dstFile names its first clip
             string innerImage;                  // --inner-only: the name step 2 writes the image to (KeepOldOutput)

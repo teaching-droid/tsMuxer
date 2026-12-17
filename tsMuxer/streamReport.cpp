@@ -9,6 +9,7 @@
 #include "vod_common.h"
 
 bool StreamReport::wanted = false;
+bool StreamReport::counts = false;
 
 namespace
 {

@@ -753,7 +753,7 @@ double FLACStreamReader::getFrameDuration()
 // Demux: write FLAC file header before the first frame
 // ---------------------------------------------------------------------------
 
-int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                         PriorityDataInfo* priorityData)
 {
     if (!m_demuxMode || !m_firstFrame)
@@ -762,7 +762,7 @@ int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
     m_firstFrame = false;
     FrameFields first;
     const bool firstRead =
-        avPacket.data != nullptr && parseFrameHeader(avPacket.data, avPacket.data + avPacket.size, &first) > 0;
+        avPacket.payload != nullptr && parseFrameHeader(avPacket.payload, avPacket.payload + avPacket.payloadSize, &first) > 0;
     m_variableOut = firstRead && first.variableBlocks;
 
     // If we have stored CodecPrivate data (from MKV), write it as the file header.

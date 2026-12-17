@@ -582,11 +582,11 @@ void BurstUnpacker::keepGaps(std::vector<std::pair<int64_t, int64_t>>& gaps)
     gaps.resize(left);
 }
 
-void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t at, const Clock& clock, const int track,
+void BurstUnpacker::afterRead(const int rez, MediaPacket& avPacket, const int64_t at, const Clock& clock, const int track,
                               const bool quiet, const int64_t gapsTakenNs)
 {
-    const double seconds = static_cast<double>(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
-    const bool frame = rez == 0 && avPacket.size > 0;
+    const double seconds = static_cast<double>(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
+    const bool frame = rez == 0 && avPacket.payloadSize > 0;
     m_forwardNs += gapsTakenNs;
     const int64_t moved = takeMovedNs(at, seconds, track, quiet);
     // what moved the clock on at this read: the moves, and the gaps of the container, by byte and by time
@@ -596,7 +596,7 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
     // The bursts the reader has passed: those behind which the next one begins where the frame read begins, or
     // where the reader stands without one. A burst of which it handed on no frame puts its clock behind the samples
     // (see the head of this function in the header).
-    const int64_t from = frame ? at - avPacket.size : at;
+    const int64_t from = frame ? at - avPacket.payloadSize : at;
     size_t passed = 0;
     const auto pass = [&](const int64_t upTo)
     {
@@ -632,7 +632,7 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
         int64_t gapNs = 0;
         if (burstBytes >= 0)
         {
-            const double start = static_cast<double>(avPacket.pts - clock.offset) / clock.stretch;
+            const double start = static_cast<double>(avPacket.presentTime - clock.offset) / clock.stretch;
             const double middle =
                 m_rate > 0 ? (8.0 + static_cast<double>(burstBytes)) * 0.5e9 / static_cast<double>(m_rate) : 0.0;
             gapNs = takeDueGaps(m_timeGaps, (start - PTS_CONST_OFFSET) * 1e9 / INTERNAL_PTS_FREQ -
@@ -642,8 +642,8 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
         {
             const double gap = static_cast<double>(gapNs) * INTERNAL_PTS_FREQ / 1e9;
             clock.curPts += gap;
-            avPacket.pts += static_cast<int64_t>(gap * clock.stretch);
-            avPacket.dts += static_cast<int64_t>(gap * clock.stretch);
+            avPacket.presentTime += static_cast<int64_t>(gap * clock.stretch);
+            avPacket.decodeTime += static_cast<int64_t>(gap * clock.stretch);
             forward += gapNs;
         }
         const int64_t off = (std::min)(m_aheadNs, forward + m_forwardNs);
@@ -653,8 +653,8 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
         {
             const double back = static_cast<double>(off) * INTERNAL_PTS_FREQ / 1e9;
             clock.curPts -= back;
-            avPacket.pts -= static_cast<int64_t>(back * clock.stretch);
-            avPacket.dts -= static_cast<int64_t>(back * clock.stretch);
+            avPacket.presentTime -= static_cast<int64_t>(back * clock.stretch);
+            avPacket.decodeTime -= static_cast<int64_t>(back * clock.stretch);
             m_aheadNs -= off;
             forward -= off;
         }
@@ -663,14 +663,14 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
         {
             const double on = static_cast<double>(-m_aheadNs) * INTERNAL_PTS_FREQ / 1e9;
             clock.curPts += on;
-            avPacket.pts += static_cast<int64_t>(on * clock.stretch);
-            avPacket.dts += static_cast<int64_t>(on * clock.stretch);
+            avPacket.presentTime += static_cast<int64_t>(on * clock.stretch);
+            avPacket.decodeTime += static_cast<int64_t>(on * clock.stretch);
             forward -= m_aheadNs;
             m_aheadNs = 0;
         }
         if (zeros > 0 && !quiet && m_zeroEndsSaid <= CUTS_SAID)
         {
-            const double frameSeconds = static_cast<double>(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
+            const double frameSeconds = static_cast<double>(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
             if (++m_zeroEndsSaid > CUTS_SAID)
                 LTRACE(LT_WARN, 2, "Warning: more DTS frames of track " << track << " end so: they are not listed.");
             else
@@ -697,8 +697,8 @@ void BurstUnpacker::afterRead(const int rez, AVPacket& avPacket, const int64_t a
         const double gap = static_cast<double>(gapNs - (std::min)(gapNs, m_lastPeriodNs)) * INTERNAL_PTS_FREQ / 1e9;
         owed = (std::max)((std::max)(0.0, owed - ahead), owed + gap - ahead);
         const auto add = static_cast<int64_t>(owed * clock.stretch);
-        avPacket.dts += add;
-        avPacket.pts += add;
+        avPacket.decodeTime += add;
+        avPacket.presentTime += add;
     }
 }
 

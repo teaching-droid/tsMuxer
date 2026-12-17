@@ -1052,12 +1052,22 @@ bool reportHolds(const std::string& name)
     const auto same = [](const std::filesystem::path& a, const std::filesystem::path& b)
     {
 #ifdef _WIN32
-        return strToLowerCase(utf8(a)) == strToLowerCase(utf8(b));
+        return sameFileName(a.native(), b.native());
 #else
         return a == b;
 #endif
     };
-    return std::mismatch(report.begin(), report.end(), other.begin(), other.end(), same).first == report.end();
+    const auto [mine, rest] = std::mismatch(report.begin(), report.end(), other.begin(), other.end(), same);
+    if (mine != report.end())
+        return false;
+    // the drive is asked where both are there: it can keep apart two names the system compares alike
+    std::filesystem::path whole;
+    for (auto part = other.begin(); part != rest; ++part) whole /= *part;
+    std::error_code there;
+    if (std::filesystem::exists(report, there) != std::filesystem::exists(whole, there) && !there)
+        return false;
+    const bool one = std::filesystem::equivalent(report, whole, ec);
+    return ec || one;
 }
 
 // ** A REPORT NEVER TAKES THE PLACE OF A FILE OF THE JOB. ** Opening the report empties its file. It was opened first

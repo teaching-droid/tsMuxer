@@ -421,7 +421,7 @@ bool SRTStreamReader::hasVisibleText(const std::string& text)
     return false;
 }
 
-int SRTStreamReader::flushPacket(AVPacket& avPacket)
+int SRTStreamReader::flushPacket(MediaPacket& avPacket)
 {
     reportSkippedLines();
     if (!m_keepText)
@@ -444,8 +444,8 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
             continue;
         if (first)
         {
-            avPacket.pts = avPacket.dts = inMs * INTERNAL_PTS_PER_MS;
-            avPacket.duration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
+            avPacket.presentTime = avPacket.decodeTime = inMs * INTERNAL_PTS_PER_MS;
+            avPacket.shownDuration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
             first = false;
         }
         if (m_demuxMode)
@@ -458,9 +458,9 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
     }
     if (!first)
     {
-        avPacket.data = m_textPacket.data();
-        avPacket.size = static_cast<int>(m_textPacket.size());
-        avPacket.flags = AVPacket::IS_IFRAME;
+        avPacket.payload = m_textPacket.data();
+        avPacket.payloadSize = static_cast<int>(m_textPacket.size());
+        avPacket.packetFlags = MediaPacket::IS_IFRAME;
     }
     // Nothing is left over here today: in Matroska output each subtitle has already gone out as its own
     // packet by the time the data ends. Should one ever remain, it is said, never lost in silence.
@@ -477,19 +477,23 @@ int SRTStreamReader::flushPacket(AVPacket& avPacket)
         LTRACE(LT_WARN, 2,
                "Warning: track " << m_streamIndex << ": " << m_invalidUtf8Cues
                                  << " subtitles in all held bytes that are not valid UTF-8.");
-    m_lengthlessCues = m_invalidUtf8Cues = 0;
+    if (m_pastClockCues > 1)
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << m_streamIndex << ": " << m_pastClockCues
+                                 << " subtitles in all end later than the internal clock goes and were left out.");
+    m_lengthlessCues = m_invalidUtf8Cues = m_pastClockCues = 0;
     return 0;
 }
 
-void SRTStreamReader::startTextPacket(AVPacket& avPacket)
+void SRTStreamReader::startTextPacket(MediaPacket& avPacket)
 {
-    avPacket.codec = this;
-    avPacket.codecID = CODEC_S_SRT;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.flags = 0;
-    avPacket.duration = 0;
+    avPacket.producer = this;
+    avPacket.codecNumber = CODEC_S_SRT;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.packetFlags = 0;
+    avPacket.shownDuration = 0;
     m_textPacket.clear();
 }
 
@@ -581,9 +585,22 @@ void SRTStreamReader::appendSrtRecord(const std::string& text, const int64_t inM
     newLine();
 }
 
+// A stream is read a packet at a time, so the record left out is the last one made, which m_textPacket still holds
+void SRTStreamReader::recordLeftOut(const MediaPacket& packet)
+{
+    if (!m_keepText || !m_demuxMode || m_srtRecords == 0 || packet.payload != m_textPacket.data() ||
+        packet.payloadSize != static_cast<int>(m_textPacket.size()))
+        return;
+    const std::string number = std::to_string(m_srtRecords) + "\r\n";
+    const size_t from = m_srtRecords == 1 ? 3 : 0;  // the byte order mark of the first record
+    if (m_textPacket.size() >= from + number.size() &&
+        std::equal(number.begin(), number.end(), m_textPacket.begin() + static_cast<std::ptrdiff_t>(from)))
+        --m_srtRecords;
+}
+
 // One subtitle as text: its UTF-8 text with the lines joined by a line feed and every tag as written,
 // at its start, with its length as the duration. In a demux, the same subtitle as an SRT record.
-int SRTStreamReader::readTextPacket(AVPacket& avPacket)
+int SRTStreamReader::readTextPacket(MediaPacket& avPacket)
 {
     startTextPacket(avPacket);
     for (;;)
@@ -608,17 +625,17 @@ int SRTStreamReader::readTextPacket(AVPacket& avPacket)
             appendSrtRecord(cue.text, inMs, outMs);
         else
             m_textPacket.assign(cue.text.begin(), cue.text.end());
-        avPacket.data = m_textPacket.data();
-        avPacket.size = static_cast<int>(m_textPacket.size());
-        avPacket.pts = avPacket.dts = inMs * INTERNAL_PTS_PER_MS;
+        avPacket.payload = m_textPacket.data();
+        avPacket.payloadSize = static_cast<int>(m_textPacket.size());
+        avPacket.presentTime = avPacket.decodeTime = inMs * INTERNAL_PTS_PER_MS;
         // A subtitle without an end is shown until the next one: no duration
-        avPacket.duration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
-        avPacket.flags = AVPacket::IS_IFRAME;
+        avPacket.shownDuration = outMs < 0 ? 0 : (outMs - inMs) * INTERNAL_PTS_PER_MS;
+        avPacket.packetFlags = MediaPacket::IS_IFRAME;
         return 0;
     }
 }
 
-int SRTStreamReader::readPacket(AVPacket& avPacket)
+int SRTStreamReader::readPacket(MediaPacket& avPacket)
 {
     if (m_keepText)
         return readTextPacket(avPacket);
@@ -678,6 +695,11 @@ uint8_t* SRTStreamReader::renderNextMessage(uint32_t& renderedLen)
                     LTRACE(LT_WARN, 2,
                            "Warning: track " << m_streamIndex << ": " << m_invalidUtf8Cues
                                              << " subtitles in all held bytes that are not valid UTF-8.");
+                if (m_pastClockCues > 1)
+                    LTRACE(LT_WARN, 2,
+                           "Warning: track " << m_streamIndex << ": " << m_pastClockCues
+                                             << " subtitles in all end later than the internal clock goes and were "
+                                                "left out.");
                 m_unseenReported = true;
             }
             return nullptr;
@@ -972,6 +994,21 @@ void SRTStreamReader::addCue(const std::string& cueText, const double inTime, co
 {
     const std::string text = m_webVtt ? webVttToSrtText(cueText) : cueText;
     ++m_cuesRead;
+    // A time later than the internal clock goes (LATEST_SUBTITLE_MS, about 483 000 hours) runs over it: it would come
+    // out as another time
+    if (constexpr double latestS = static_cast<double>(LATEST_SUBTITLE_MS) / 1000.0;
+        inTime > latestS || outTime > latestS)
+    {
+        if (!m_pastClockReported)
+            LTRACE(LT_WARN, 2,
+                   "Warning: a subtitle of track " << m_streamIndex << " ends more than "
+                                                   << LATEST_SUBTITLE_MS / 3600000
+                                                   << " hours after the start, later than the internal clock goes. It "
+                                                      "is left out.");
+        m_pastClockReported = true;
+        ++m_pastClockCues;
+        return;
+    }
     // save-srt is asked for by its file name: the file itself is made with the first subtitle written
     if (!m_saveSrtName.empty() && !m_keepText)
         saveSrtCue(text, inTime, outTime, m_untilNext);
@@ -1273,6 +1310,20 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
     return nullptr;
 }
 
+// The time by which a display set of PGS data (as doConvert writes it) is decoded: the latest time of its segments,
+// each its decoding time, or its presentation time where it has none of its own. data[from, to) is the set, and dts
+// its first decoding time as m_displaySets gives it.
+static int64_t setDecodedBy(uint8_t* data, const uint32_t from, const uint32_t to, const int64_t dts)
+{
+    int32_t after = 0;  // how long after dts, on the 32 bits of the data's time stamps
+    for (uint32_t pos = from; pos + 13 <= to; pos += 13 + AV_RB16(data + pos + 11))
+    {
+        const uint32_t t = AV_RB32(data + pos + 6) != 0 ? AV_RB32(data + pos + 6) : AV_RB32(data + pos + 2);
+        after = (std::max)(after, static_cast<int32_t>(t - static_cast<uint32_t>(dts)));
+    }
+    return dts + after;
+}
+
 // ** THE CLEAR OF A SUBTITLE IS DECODED NO LATER THAN THE NEXT ONE. ** A subtitle is decoded for as long as the whole
 // screen takes to clear, and more, before it is shown: 65 ms on a picture of 1920x1080. Where the one before ended
 // less than that before it, the clear of the one before, decoded just before that end, came after it in decoding
@@ -1283,13 +1334,13 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
 // file, the next cue; from a container, the next block of the track (addNextCueStart).
 uint8_t* SRTStreamReader::passOn(uint8_t* data, uint32_t& len, const Piece* piece)
 {
+    const auto& sets = m_srtRender->m_displaySets;
     std::vector<uint8_t> tail;
     if (piece && piece->hide && piece->nextIn >= 0 &&
         m_srtRender->alignToGrid(piece->nextIn) > m_srtRender->alignToGrid(piece->outTime))
     {
         const int64_t earliestNext =
             llround(m_srtRender->alignToGrid(piece->nextIn) * 90000.0) - m_srtRender->longestDecodeLead();
-        const auto& sets = m_srtRender->m_displaySets;
         for (size_t i = 1; i < sets.size(); ++i)
             if (sets[i].second > earliestNext && sets[i].first < len)
             {
@@ -1297,6 +1348,30 @@ uint8_t* SRTStreamReader::passOn(uint8_t* data, uint32_t& len, const Piece* piec
                 len = sets[i].first;
                 break;
             }
+    }
+    // ** THE LAST SUBTITLE OF A FILE OF A JOIN IS DECODED IN TIME FOR THE NEXT FILE. ** The first subtitle of the next
+    // file is not known while this one is drawn, but where that file plays is (addJoint), and none of its subtitles
+    // starts before it. The display sets of a subtitle that could be decoded after the earliest time the next file's
+    // first one can be, its clear and the last steps of a fade, are decoded at that time at the latest, and not before
+    // the display set ahead of them is decoded: at a joint of MP4 files the clear of the file's last subtitle came
+    // after the next file's first subtitle in decoding order, the decoding times going back by up to 65 ms. Nothing is
+    // held, so nothing is handed on late where no subtitle follows.
+    else if (piece && piece->hide && piece->nextIn < 0 && !m_joints.empty())
+    {
+        if (const auto joint = m_joints.lower_bound(llround(piece->outTime * 1000.0)); joint != m_joints.end())
+        {
+            const int64_t earliestNext =
+                llround(m_srtRender->alignToGrid(static_cast<double>(*joint) / 1000.0) * 90000.0) -
+                m_srtRender->longestDecodeLead();
+            for (size_t i = 1; i < sets.size(); ++i)
+                if (sets[i].second > earliestNext && sets[i].first < len)
+                {
+                    const int64_t ahead = setDecodedBy(data, sets[i - 1].first, sets[i].first, sets[i - 1].second);
+                    text_subtitles::TextToPGSConverter::capDecodingTimes(data + sets[i].first, len - sets[i].first,
+                                                                         (std::max)(earliestNext, ahead));
+                    break;
+                }
+        }
     }
     if (!m_heldTail.empty())
     {

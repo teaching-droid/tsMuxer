@@ -4,10 +4,12 @@
 #define ABSTRACT_DEMUXER_H_
 
 #include <assert.h>
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <types/types.h>
 
@@ -40,7 +42,7 @@ class MemoryBlock
         m_size += num;
         if (m_data.size() < m_size)
         {
-            m_data.resize(FFMIN(m_size * 2, m_size + 1024LL * 1024));
+            m_data.resize(smallerOf(m_size * 2, m_size + 1024LL * 1024));
         }
     }
 
@@ -161,6 +163,25 @@ class AbstractDemuxer
     [[nodiscard]] virtual int64_t getTrackClipStart(int32_t pid) { return 0; }
     [[nodiscard]] virtual std::vector<AVChapter> getChapters() { return {}; }
     [[nodiscard]] virtual double getTrackFps(uint32_t trackId) { return 0.0; }
+    // The lengths of the pictures of a video track as the source states them, for the check of whether its rate is
+    // constant (MetaDemuxer): runs of steps, (count, length), each run list in the order of the pictures. frame: the
+    // length of one picture at the rate getTrackFps gives; tolerance: what one step may be off by (the source's
+    // tick); edgesFree: the first and the last picture of the track are not counted. grid: times of pictures
+    // spread over the whole track, in ns, each of which must lie a whole number of frames from the first.
+    struct TrackSteps
+    {
+        int64_t frame = 0;
+        int64_t tolerance = 0;
+        bool edgesFree = false;
+        std::vector<std::vector<std::pair<int64_t, int64_t>>> parts;
+        std::vector<int64_t> grid;
+        bool tooLargeToCheck = false;  // false returned: no index found, and too large to read through
+    };
+    // false where the source gives no such lengths
+    virtual bool getTrackSteps(uint32_t trackId, TrackSteps& steps) { return false; }
+    // The rate fps= on the meta line gives a video track, which its reader times the pictures at (MatroskaDemuxer
+    // takes it into the step of the source's picture times)
+    virtual void setLineFps(uint32_t trackId, double fps) {}
     // The rate the times of a video track's packets give, for a stream that names no rate of its own: asked only then,
     // in place of the default of 25. A transport stream answers from its PES times; the other demuxers say 0.
     // fieldCoded: the stream may code its pictures as fields, whose times may be those of its fields. Then only a
@@ -279,6 +300,25 @@ class AbstractDemuxer
     // track nobody muxes
     virtual void keepBlockAdditions(int pid) {}
 
+    // The times the source gives the pictures of a video track, kept for the check of the rate (scanChecks.h): in ns,
+    // in the order of the file, with NEW_FILE between those of two files of a join; tick: how long one unit of them is,
+    // in ns
+    struct SourceTimes
+    {
+        static constexpr int64_t NEW_FILE = INT64_MIN;
+        std::vector<int64_t> times;
+        int64_t tick = 1;
+        size_t file = 0;  // the file of the join the last one is from
+    };
+    virtual void keepSourceTimes(const int pid) { m_sourceTimes[pid]; }
+    // the demuxer has said itself that the pictures of this track have different lengths
+    [[nodiscard]] bool saidLengths(const int pid) const { return m_saidLengths.count(pid) != 0; }
+    [[nodiscard]] const SourceTimes* getSourceTimes(const int pid) const
+    {
+        const auto kept = m_sourceTimes.find(pid);
+        return kept != m_sourceTimes.end() ? &kept->second : nullptr;
+    }
+
     [[nodiscard]] SubTrackFilter* getPidFilter(const int pid)
     {
         const PIDFilters::const_iterator itr = m_pidFilters.find(pid);
@@ -293,6 +333,21 @@ class AbstractDemuxer
     virtual bool getVideoSpanNano(int64_t& startNano, int64_t& endNano) { return false; }
 
    protected:
+    void noteSourceTime(const int pid, const int64_t ns, const int64_t tick, const size_t file)
+    {
+        const auto kept = m_sourceTimes.find(pid);
+        if (kept == m_sourceTimes.end())
+            return;
+        SourceTimes& source = kept->second;
+        if (file != source.file && !source.times.empty())
+            source.times.push_back(SourceTimes::NEW_FILE);
+        source.file = file;
+        source.tick = (std::max)(source.tick, tick);
+        source.times.push_back(ns);
+    }
+
+    std::map<int, SourceTimes> m_sourceTimes;  // of the tracks asked for
+    std::set<int> m_saidLengths;               // saidLengths
     int64_t m_timeOffset;
     uint32_t m_fileBlockSize;
     // Maps PID -> SubTrackFilter. Currently supports one filter per PID; extending to

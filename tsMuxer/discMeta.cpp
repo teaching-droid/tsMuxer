@@ -459,6 +459,13 @@ std::string describeDiscMeta(const DiscMeta& meta)
            " from " + meta.folder;
 }
 
+std::vector<std::string> discMetaFiles(const DiscMeta& meta)
+{
+    std::vector<std::string> files;
+    for (const std::string& name : meta.files) files.push_back(joinPath(meta.folder, name));
+    return files;
+}
+
 std::vector<uint8_t> readDiscMetaFile(const DiscMeta& meta, const std::string& name)
 {
     return readWhole(joinPath(meta.folder, name));

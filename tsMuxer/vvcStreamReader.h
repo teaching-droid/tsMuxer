@@ -20,6 +20,7 @@ class VVCStreamReader final : public MPEGStreamReader
     CheckStreamRez checkStream(uint8_t* buffer, int len);
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     [[nodiscard]] bool needSPSForSplit() const override { return false; }
+    [[nodiscard]] std::string emptyTrackReason() const override;
 
    protected:
     const CodecInfo& getCodecInfo() override { return vvcCodecInfo; }
@@ -34,7 +35,7 @@ class VVCStreamReader final : public MPEGStreamReader
 
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
     int getFrameDepth() override { return m_frameDepth; }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     void onSplitEvent() override { m_firstFileFrame = true; }
     bool skipNal(uint8_t* nal) override;

@@ -37,7 +37,10 @@ struct Result
     std::string kind;                     // what the source was read as: "MPEG-TS", "Matroska", ...
     std::string extension;                // of the sample, from the source's name: ".ts"
     std::vector<std::string> lines;       // how and where it was cut, for the report
+    std::vector<std::string> warnings;    // shown on screen as warnings, and in the report among the lines
     std::vector<std::string> extraFiles;  // files beside the source that belong to it: the IFO file of a VOB
+    // files made beside the sample, each with what is added to the name of the sample in the zip: (".moov", file)
+    std::vector<std::pair<std::string, std::string>> madeFiles;
 };
 
 // Writes the sample of r.source to target. Throws std::runtime_error with the reason when it cannot be made so.

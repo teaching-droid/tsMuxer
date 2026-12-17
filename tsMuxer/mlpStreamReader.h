@@ -16,17 +16,20 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
     uint8_t getChannels() override { return m_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
+    void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
 
    protected:
     int getHeaderLen() override;
     int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
+    [[nodiscard]] int64_t unitLength(const uint8_t* p, const uint8_t* end) const override;
+    void unitWalkStart() const override { m_walkSync = MLPCodec(); }
     uint8_t* findFrame(uint8_t* buff, uint8_t* end) override;
     double getFrameDuration() override { return static_cast<double>(MLPCodec::getFrameDuration()); }
     const CodecInfo& getCodecInfo() override { return mlpCodecInfo; }
     const std::string getStreamInfo() override;
 
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     void addTimeGap(int64_t atNs, int64_t gapNs) override { m_thdGaps.emplace_back(atNs, gapNs); }
     void addTimeJump(int64_t, int64_t, const int64_t atNs, const int64_t gapNs) override
     {
@@ -36,6 +39,8 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
 
    protected:
     int64_t m_totalTHDSamples;
+    int m_countRate = 0;  // the rate m_totalTHDSamples is counted at (countAtRate)
+    void countAtRate();
     bool m_coreSaid = false;  // the AC-3 core left out was named once
     // The access units before the first major sync, which cannot be decoded and are left out, counted while no
     // access unit has been handed on yet; -1 when they could not be counted
@@ -46,6 +51,9 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
     std::vector<std::pair<int64_t, int64_t>> m_thdGaps;
 
    private:
+    int decodeUnit(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes);
+    // The last major sync the walk over the units passed (unitLength)
+    mutable MLPCodec m_walkSync;
 };
 
 #endif

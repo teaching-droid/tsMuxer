@@ -70,11 +70,11 @@ static int mpeg1PacketHeader(const uint8_t* buff, const uint8_t* end, int64_t& p
     if (const int h = has(fieldLen); h < 1)
         return h;
     if (fieldLen > 1)
-        pts = get_pts(buff + pos);
+        pts = readTimeField(buff + pos);
     // the decoding time of a picture that is reordered: a B picture's PTS is lower than the one before it, which a
     // test of the decoding times took for a new part of the file at every group of pictures
     if (dts)
-        *dts = fieldLen == 10 ? get_pts(buff + pos + 5) : pts;
+        *dts = fieldLen == 10 ? readTimeField(buff + pos + 5) : pts;
     return pos + fieldLen;
 }
 
@@ -571,7 +571,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
 
     if (m_lastPesLen > 0)
     {
-        const int copyLen = FFMIN(readedBytes, m_lastPesLen);
+        const int copyLen = smallerOf(readedBytes, m_lastPesLen);
         if (m_startCutPid >= 0)
         {
             scanStart(m_startCutPid, curBuf, copyLen);
@@ -685,7 +685,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
             {
                 const uint8_t* payloadData = curBuf + headerLen + afterPesHeader;
                 const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterPesHeader;
-                const int copyLen = FFMIN(pesPayloadLen, (int)(end - payloadData));
+                const int copyLen = smallerOf(pesPayloadLen, (int)(end - payloadData));
                 if (copyLen < 0)
                     THROW(ERR_SOURCE, "Invalid copyLen")
                 addSubPicture(startcode, payloadData, copyLen,
@@ -708,6 +708,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                 if (hasPts)
                 {
                     const int64_t curPts = mpeg1HeaderLen > 0 ? mpeg1Pts : pesPacket->getPts();
+                    if (isVideoPID(startcode))
+                        noteSourceTime(startcode, curPts * 100000 / 9, 100000 / 9, static_cast<size_t>(m_parts));
                     if (m_firstPTS == -1 || curPts < m_firstPTS)
                         m_firstPTS = curPts;
                     if (isVideoPID(startcode) && (m_firstVideoPTS == -1 || curPts < m_firstVideoPTS))
@@ -727,7 +729,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
 
                 const uint8_t* payloadData = curBuf + headerLen + afterPesHeader;
                 const int pesPayloadLen = pesPacket->getPacketLength() - headerLen - afterPesHeader;
-                const int copyLen = FFMIN(pesPayloadLen, (int)(end - payloadData));
+                const int copyLen = smallerOf(pesPayloadLen, (int)(end - payloadData));
                 if (copyLen < 0)
                 {
                     THROW(ERR_SOURCE, "Invalid copyLen")
@@ -778,7 +780,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
         }
         else
         {
-            const int64_t rest = FFMIN(end - curBuf, 4);
+            const int64_t rest = smallerOf(end - curBuf, 4);
             curBuf += rest;
             discardSize += rest;
         }
@@ -1131,7 +1133,7 @@ void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room,
 
 int64_t getLastPCR(const File& file, const int bufferSize, const int64_t fileSize)
 {
-    const int64_t readAt = FFMAX(0, fileSize - bufferSize);
+    const int64_t readAt = largerOf(0, fileSize - bufferSize);
     file.seek(readAt, File::SeekMethod::smBegin);
     const auto tmpBuffer = new uint8_t[bufferSize];
     const int len = file.read(tmpBuffer, bufferSize);

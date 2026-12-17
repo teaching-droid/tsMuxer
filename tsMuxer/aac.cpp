@@ -5,13 +5,12 @@
 #include "bitStream.h"
 #include "vod_common.h"
 
-static constexpr int aac_sample_rates[16] = {
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-};
+// Sample rate by sample rate index; the indexes 13 to 15 have no rate.
+static constexpr int aacRateTable[16] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                                         16000, 12000, 11025, 8000,  7350,  0,     0,     0};
 
-// Channels per channel configuration. 8 to 15 were read past the end of an 8-entry table; 11 to 14 are 6.1, 7.1,
-// 22.2 and 7.1 (ISO/IEC 14496-3 table 1.19), the others are reserved.
-static constexpr uint8_t aac_channels[16] = {0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8, 0};
+// Channel count by channel configuration.
+static constexpr uint8_t aacChannelTable[16] = {0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8, 0};
 
 // Reads a program config element from its first field on. Its byte alignment counts from the start of the reader's
 // buffer, which is where the frame or the AudioSpecificConfig begins. False when it names no channel.
@@ -211,59 +210,62 @@ uint8_t* AACCodec::findAacFrame(uint8_t* buffer, const uint8_t* end, const uint8
     return firstUnconfirmed;
 }
 
-int AACCodec::getFrameSize(const uint8_t* buffer) { return (buffer[3] & 0x03) << 11 | buffer[4] << 3 | buffer[5] >> 5; }
+// The 13-bit frame length of an ADTS header: the low 2 bits of byte 3, byte 4 and the top 3 bits of byte 5.
+int AACCodec::getFrameSize(const uint8_t* buffer)
+{
+    return (buffer[3] & 0x03) << 11 | buffer[4] << 3 | buffer[5] >> 5;
+}
 
+// Reads an ADTS header at buffer. Each field is stored as soon as it is read; a field that does not fit before end, a
+// sample rate index without a rate, or channel configuration 0 without a channel layout gives false, and the fields
+// read up to there stay changed.
 bool AACCodec::decodeFrame(uint8_t* buffer, const uint8_t* end)
 {
-    BitStreamReader bits{};
     try
     {
-        bits.setBuffer(buffer, end);
-        if (bits.getBits(12) != 0xfff)  // sync bytes
+        BitStreamReader reader{};
+        reader.setBuffer(buffer, end);  // throws on an empty buffer
+        if (reader.getBits(12) != 0xfff)
             return false;
-
-        m_id = bits.getBit();               /* 0: MPEG-4, 1: MPEG-2*/
-        m_layer = bits.getBits<uint8_t>(2); /* layer */
-        const bool protectionAbsent = bits.getBit();
-        // -- 16 bit
-        m_profile = bits.getBits<uint8_t>(2);            /* profile_objecttype */
-        m_sample_rates_index = bits.getBits<uint8_t>(4); /* sample_frequency_index */
-        if (!aac_sample_rates[m_sample_rates_index])
+        m_id = reader.getBits<int>(1);
+        m_layer = reader.getBits<int>(2);
+        const bool noCrc = reader.getBit();
+        m_profile = reader.getBits<uint8_t>(2);
+        m_sample_rates_index = reader.getBits<uint8_t>(4);
+        if (aacRateTable[m_sample_rates_index] == 0)
             return false;
-        bits.skipBit();                              /* private_bit */
-        m_channels_index = bits.getBits<uint8_t>(3); /* channel_configuration */
-        bits.skipBit();                              /* original/copy */
-        bits.skipBit();                              /* home */
+        reader.skipBit();  // private bit
+        m_channels_index = reader.getBits<uint8_t>(3);
+        reader.skipBits(4);  // original/copy, home, copyright id bit, copyright id start
+        const int frameLength = reader.getBits<int>(13);
+        reader.skipBits(11);  // buffer fullness
+        m_rdb = reader.getBits<uint8_t>(2);
+        m_crc = !noCrc;
 
-        /* adts_variable_header */
-        bits.skipBit();                                    /* copyright_identification_bit */
-        bits.skipBit();                                    /* copyright_identification_start */
-        const auto frameSize = bits.getBits<uint16_t>(13); /* aac_frame_length */
-        bits.skipBits(11);                                 /* adts_buffer_fullness */
-        m_rdb = bits.getBits<uint8_t>(2);                  /* number_of_raw_data_blocks_in_frame */
-        m_crc = !protectionAbsent;
-
-        // Channel configuration 0: the layout is in a program config element at the start of the frame, as for 6.0,
-        // 6.1 or 7.1 with front wide speakers; a stream may give it in its first frame only. Such a stream was not
-        // recognised at all.
         if (m_channels_index == 0)
         {
-            if (!protectionAbsent)
-                bits.skipBits(16u * (m_rdb + 1u));  // raw_data_block_position of the later blocks, crc_check
-            AacProgramConfig pce;
-            if (bits.getBits(3) == 5 && readProgramConfig(bits, pce))  // ID_PCE
-                setPce(pce);
-            else if (m_pce.channels == 0)
+            // The layout comes from a program config element at the start of the first block, after the block
+            // CRCs; without one, the layout of an earlier frame is kept.
+            if (!noCrc)
+                reader.skipBits(16 * (m_rdb + 1u));
+            if (reader.getBits(3) == 5)
+            {
+                AacProgramConfig pce;
+                if (readProgramConfig(reader, pce))
+                    setPce(pce);
+            }
+            if (m_pce.channels == 0)
                 return false;
+            m_channels = static_cast<uint8_t>(m_pce.channels);
         }
         else
-            setPce({});
-        m_channels = m_channels_index ? aac_channels[m_channels_index] : static_cast<uint8_t>(m_pce.channels);
-        m_sample_rate = aac_sample_rates[m_sample_rates_index];
+        {
+            setPce(AacProgramConfig{});
+            m_channels = aacChannelTable[m_channels_index];
+        }
+        m_sample_rate = aacRateTable[m_sample_rates_index];
         m_samples = (m_rdb + 1) * 1024;
-        // In 64 bits: a long frame at 44.1 kHz and above went past the int range (8191 bytes at 96 kHz is
-        // 6.3 billion before the division). The result itself always fits.
-        m_bit_rate = static_cast<int>(static_cast<int64_t>(frameSize) * 8 * m_sample_rate / m_samples);
+        m_bit_rate = static_cast<int>(static_cast<int64_t>(frameLength) * 8 * m_sample_rate / m_samples);
         return true;
     }
     catch (BitStreamException&)
@@ -272,45 +274,41 @@ bool AACCodec::decodeFrame(uint8_t* buffer, const uint8_t* end)
     }
 }
 
+// Writes the 7 bytes of an ADTS header without CRC for a frame of frameSize bytes, header included. The sample rate
+// index and the channel configuration written are stored back. A program config element that goes with the frame is
+// written by the caller after the header.
 void AACCodec::buildADTSHeader(uint8_t* buffer, const unsigned frameSize)
 {
-    BitStreamWriter writer{};
-    writer.setBuffer(buffer, buffer + AAC_HEADER_LEN);
-    writer.putBits(12, 0xfff);
-    writer.putBit(m_id);
-    writer.putBits(2, m_layer);
-    writer.putBit(1);  // protection_absent
-    writer.putBits(2, m_profile);
-    m_sample_rates_index = 0;
-    for (uint8_t i = 0; i < 16; i++)
-        if (aac_sample_rates[i] == m_sample_rate)
+    uint8_t rateIndex = 0;  // a rate that is not in the table is written as index 0
+    for (uint8_t i = 0; i < 16; ++i)
+        if (aacRateTable[i] == m_sample_rate)
         {
-            m_sample_rates_index = i;
+            rateIndex = i;
             break;
         }
-    writer.putBits(4, m_sample_rates_index);
-    writer.putBit(0); /* private_bit */
-    // 0 with a program config element, which the frames carry
-    m_channels_index = 0;
-    for (uint8_t i = 0; i < 8 && m_inBandPce.empty(); i++)
-        if (aac_channels[i] == m_channels)
-        {
-            m_channels_index = i;
-            break;
-        }
-    writer.putBits(3, m_channels_index);
+    uint8_t channelConfig = 0;  // 0 also where no configuration has the channel count
+    if (m_inBandPce.empty())
+        for (uint8_t i = 0; i < 8; ++i)
+            if (aacChannelTable[i] == m_channels)
+            {
+                channelConfig = i;
+                break;
+            }
+    m_sample_rates_index = rateIndex;
+    m_channels_index = channelConfig;
 
-    writer.putBit(0); /* original/copy */
-    writer.putBit(0); /* home */
-
-    /* adts_variable_header */
-    writer.putBit(0); /* copyright_identification_bit */
-    writer.putBit(0); /* copyright_identification_start */
-
-    writer.putBits(13, frameSize);  // /* aac_frame_length */
-    writer.putBits(11, 2047);       // /* adts_buffer_fullness */
-    writer.putBits(2, m_rdb);       /* number_of_raw_data_blocks_in_frame */
-    writer.flushBits();
+    const unsigned length = frameSize & 0x1fff;
+    constexpr unsigned fullness = 0x7ff;
+    buffer[0] = 0xff;
+    // sync, ID, layer, protection absent 1
+    buffer[1] = static_cast<uint8_t>(0xf0 | (m_id & 1) << 3 | (m_layer & 3) << 1 | 1);
+    // profile, sample rate index, private bit 0, top bit of the channel configuration
+    buffer[2] = static_cast<uint8_t>((m_profile & 3) << 6 | rateIndex << 2 | channelConfig >> 2);
+    // low bits of the channel configuration, four copyright bits 0, top bits of the frame length
+    buffer[3] = static_cast<uint8_t>((channelConfig & 3) << 6 | length >> 11);
+    buffer[4] = static_cast<uint8_t>(length >> 3);
+    buffer[5] = static_cast<uint8_t>((length & 7) << 5 | fullness >> 6);
+    buffer[6] = static_cast<uint8_t>((fullness & 0x3f) << 2 | (m_rdb & 3));
 }
 
 int AACCodec::explicitSbrRate(const uint8_t* config, const int size)
@@ -324,7 +322,7 @@ int AACCodec::explicitSbrRate(const uint8_t* config, const int size)
         auto* buffer = const_cast<uint8_t*>(config);
         reader.setBuffer(buffer, buffer + size);
         const auto rateAt = [&](const uint8_t index) {
-            return index == 0x0f ? reader.getBits<int>(24) : index < 13 ? aac_sample_rates[index] : 0;
+            return index == 0x0f ? reader.getBits<int>(24) : index < 13 ? aacRateTable[index] : 0;
         };
         auto objectType = reader.getBits<uint8_t>(5);
         if (objectType == 31)
@@ -400,7 +398,7 @@ std::string AACCodec::adtsProblem(const uint8_t* config, const int size)
                 return false;
             const int rate = reader.getBits<int>(24);
             for (int i = 0; i < 13; ++i)
-                if (aac_sample_rates[i] == rate)
+                if (aacRateTable[i] == rate)
                     return true;
             return false;
         };
@@ -442,9 +440,9 @@ void AACCodec::readConfig(uint8_t* buff, const int size)
     // (4) the profile 255.
     m_profile = object_type >= 1 && object_type <= 4 ? object_type - 1 : (object_type & 0x3) - 1;
     m_sample_rates_index = reader.getBits<uint8_t>(4);
-    m_sample_rate = m_sample_rates_index == 0x0f ? reader.getBits<int>(24) : aac_sample_rates[m_sample_rates_index];
+    m_sample_rate = m_sample_rates_index == 0x0f ? reader.getBits<int>(24) : aacRateTable[m_sample_rates_index];
     m_channels_index = reader.getBits<uint8_t>(4);
-    m_channels = aac_channels[m_channels_index];
+    m_channels = aacChannelTable[m_channels_index];
     // HE-AAC (5, SBR) and HE-AAC v2 (29, PS) signalled explicitly: the frames are the core codec named after the
     // output sample rate, usually LC, and an ADTS header describes the core. 5 & 3 is 1 and 29 & 3 is 1, so these were
     // given profile 0, AAC Main, which no decoder of HE-AAC expects.

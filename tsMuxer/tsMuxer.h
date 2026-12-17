@@ -121,12 +121,12 @@ class TSMuxer final : public AbstractMuxer
     void setPtsOffset(int64_t value);
 
    protected:
-    bool muxPacket(AVPacket& avPacket) override;
-    void reportFrame(const AVPacket& avPacket, int pid, int64_t clock, bool newPES);
+    bool muxPacket(MediaPacket& avPacket) override;
+    void reportFrame(const MediaPacket& avPacket, int pid, int64_t clock, bool newPES);
     void flushReportFrame();
     void internalReset();
     void setMuxFormat(const std::string& format);
-    [[nodiscard]] bool isSplitPoint(const AVPacket& avPacket) const;
+    [[nodiscard]] bool isSplitPoint(const MediaPacket& avPacket) const;
     [[nodiscard]] bool blockFull() const;
 
    private:
@@ -144,8 +144,8 @@ class TSMuxer final : public AbstractMuxer
     void buildPAT();
     void buildPMT();
     static void buildSIT();
-    void addData(uint8_t pesStreamID, int pid, AVPacket& avPacket);
-    void buildPesHeader(uint8_t pesStreamID, AVPacket& avPacket, int pid);
+    void addData(uint8_t pesStreamID, int pid, MediaPacket& avPacket);
+    void buildPesHeader(uint8_t pesStreamID, MediaPacket& avPacket, int pid);
     void writePESPacket();
     void processM2TSPCR(int64_t pcrVal, int64_t pcrGAP);
     [[nodiscard]] inline int calcM2tsFrameCnt() const;
@@ -235,7 +235,7 @@ class TSMuxer final : public AbstractMuxer
     int64_t m_splitDuration;
     // Splitting at chapter boundaries. The times arrive in seconds from the start of the film and
     // are kept as internal clock ticks measured from the first packet, because that is what an
-    // AVPacket's pts is counted in and a transport stream does not start at zero.
+    // MediaPacket's pts is counted in and a transport stream does not start at zero.
     bool m_splitByChapters;
     std::vector<int64_t> m_chapterPts;
     size_t m_nextChapter;
@@ -329,7 +329,7 @@ class TSMuxer final : public AbstractMuxer
         int64_t m_dts;
         int m_tsCnt;
         // downcast of the stream's codec reader, cached at intAddStream so muxPacket
-        // does not pay a dynamic_cast per AVPacket; nullptr for non-video streams
+        // does not pay a dynamic_cast per MediaPacket; nullptr for non-video streams
         MPEGStreamReader* m_mpegReader;
         // a primary video stream, the kind that gets PID 0x1011: neither secondary nor a
         // Dolby Vision enhancement layer. These are the streams a title is measured by.
@@ -361,6 +361,7 @@ class TSMuxer final : public AbstractMuxer
     uint16_t m_audioTrackCnt;
     uint16_t m_secondaryAudioTrackCnt;
     uint16_t m_pgsTrackCnt;
+    uint16_t m_igsTrackCnt = 0;
     int64_t m_lastPCR;
     std::map<int, StreamInfo> m_streamInfo;
     // the PES of the frames file (--report-frames) not yet written: its line without the byte count, and the count

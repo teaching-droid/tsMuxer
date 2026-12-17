@@ -28,6 +28,9 @@ class AV1StreamReader final : public MPEGStreamReader
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     // From an IVF file, the bytes read from it, as for VP8 and VP9 (vpxStreamReader.cpp)
     int64_t getProcessedSize() override;
+    // A later file of a join: an IVF file begins with its own file header, and a unit the file before ended in is
+    // left out
+    void onJoinedFileStart() override;
     int prepareDemuxPacket(uint8_t* data, int size, const uint8_t** outData) override;
 
     // The last sequence header OBU of the stream as a file stores it: with its size field, without emulation
@@ -48,7 +51,7 @@ class AV1StreamReader final : public MPEGStreamReader
     bool isIFrame() override { return m_lastIFrame; }
 
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     void onSplitEvent() override
     {
@@ -62,6 +65,9 @@ class AV1StreamReader final : public MPEGStreamReader
     void setHdrWcgIdc();  // m_hdrWcgIdc from m_seqHdr
     uint8_t* writeNalPrefix(uint8_t* curPos) const;
     uint8_t* writeBuffer(MemoryBlock& srcData, uint8_t* dstBuffer, const uint8_t* dstEnd) const;
+    // The bytes of a packet of a demux to convert (prepareDemuxPacket): its own, those of the whole OBU it begins where
+    // that OBU goes on behind it in the reader's buffer, or 0 for a later piece of such an OBU, written with the first
+    int demuxObuLength(uint8_t* data, int size);
 
     /*
      * An AV1 elementary stream on disk is written in the low overhead bitstream format of the
@@ -99,11 +105,20 @@ class AV1StreamReader final : public MPEGStreamReader
     int64_t m_lowLeftOut = 0;
     bool m_seekChain = false;   // convertPending: the chain broke and was not found again; it is looked for first
     bool m_ivfDamaged = false;  // a frame size no frame can have was met: the rest is left out
+    bool m_ivfJoin = false;     // the next block begins a later IVF file of a join, with its file header
+    bool m_joinForm = false;    // the next block begins a later file of a join: its form is checked
+    int m_joinFile = 1;         // the file of a join being read, from 1
+    bool m_ivfTdSeen = false;   // an IVF frame began with a temporal delimiter (takeIvfFrames)
+    // Of an IVF frame or Annex B temporal unit not read whole yet, the first in the data: its OBUs read so far, in the
+    // low overhead form
+    [[nodiscard]] std::vector<uint8_t> heldUnitHead() const;
     std::vector<uint8_t> m_convBuffer;   // front pad plus the converted OBUs handed to the base
     std::vector<uint8_t> m_demuxBuffer;  // the same OBUs turned back into the on disk form
     bool m_demuxSeqHdrPending;           // a sequence header owed to the head of a demuxed part
     std::vector<uint8_t> m_demuxHeld;    // OBUs seen before the first temporal delimiter of a part
     bool m_demuxSawTd;                   // the part has begun, so nothing is held back any more
+    // the bytes the later pieces of an OBU written whole with its first piece still bring (demuxObuLength)
+    int m_demuxObuLeft = 0;
 
     Av1SequenceHeader m_seqHdr;
     bool m_seqHdrFound;

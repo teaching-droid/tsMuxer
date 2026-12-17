@@ -3,6 +3,7 @@
 #include "oggFile.h"
 
 #include <fs/discImage.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -396,6 +397,7 @@ bool prepareOggFile(const std::string& fileName)
     std::ifstream file(path, std::ios::binary);
     if (ec || !file)
         return false;  // said by whatever opens it, as for any file that cannot be opened
+    readFiles::note(name);
     if (fileSize > MAX_OGG_BYTES)
         THROW(ERR_SOURCE, "The Ogg file " << name << " is " << fileSize / (1024 * 1024)
                                           << " MiB. tsMuxeR reads an Ogg file into memory, up to "

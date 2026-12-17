@@ -53,7 +53,7 @@ class FLACStreamReader final : public SimplePacketizerReader
         m_testPrevValid = false;
         m_testLastFrame = nullptr;
     }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
 
    public:

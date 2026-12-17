@@ -328,6 +328,7 @@ bool File::open(const char* fName, const unsigned int oflag, unsigned int system
 {
     m_name = fName;
     m_pos = 0;
+    m_noted = false;
     if (m_view)
         closeInImage();
     closeDry();
@@ -399,6 +400,11 @@ int File::read(void* buffer, const uint32_t count) const
         return -1;
     if (m_dry)
         return readDry(buffer, count);
+    if (!m_noted)
+    {
+        m_noted = true;
+        readFiles::note(m_name);
+    }
     if (m_view)
         return readInImage(buffer, count);
 

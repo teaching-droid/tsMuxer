@@ -130,6 +130,12 @@ struct Av1FrameHeader
 // TS start-code format.
 std::vector<std::vector<uint8_t>> av1_extract_priv_data(const uint8_t* buff, int size);
 
+// The configuration OBUs of av1_extract_priv_data to put in front of the first block or sample of a track, from its
+// OBUs in the low overhead form (the last may run to the end without a size field): all of them, but a sequence
+// header only where that block or sample carries none of its own. In the start code form, as they are kept.
+std::vector<uint8_t> av1_config_obus_for(const std::vector<std::vector<uint8_t>>& configObus, const uint8_t* sample,
+                                         const uint8_t* end);
+
 // Add AV1 TS emulation prevention bytes: escape 0x000000/0x000001/0x000002
 // sequences by inserting 0x03 bytes. Uses the same algorithm as H.264 Annex-B.
 // Returns encoded size, or -1 on error.

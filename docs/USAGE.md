@@ -136,7 +136,7 @@ A_AC3, "dvd.iso", title=main, track=128
 
 ### The listing as a JSON document
 
-`--json` before the source gives a listing as one JSON document on the standard output, for a program that reads it: `tsMuxeR --json film.mkv`, `tsMuxeR --json film.iso`, `tsMuxeR --json --show-title=main film.iso`. It lists what the same call lists without it: the tracks of a file or a playlist, the titles of a disc, the tracks of one title, or the discs of a folder. The options of a listing may stand before the source: `--all-playlists`, `--min-title-length=`, `--show-title=`, `--lang-codes=` and `--playlist-clips=`. `--json` does not go with a mux or with any other option.
+`--json` before the source gives a listing as one JSON document on the standard output, for a program that reads it: `tsMuxeR --json film.mkv`, `tsMuxeR --json film.iso`, `tsMuxeR --json --show-title=main film.iso`. It lists what the same call lists without it: the tracks of a file or a playlist, the titles of a disc, the tracks of one title, or the discs of a folder. The options of a listing may stand before the source: `--all-playlists`, `--min-title-length=`, `--show-title=`, `--lang-codes=` and `--playlist-clips=`. `--json` does not go with a mux or with any other option, but for a scan: `tsMuxeR --json --scan film.meta film.iso` gives the numbers of the scan (see [The size of the output](#the-size-of-the-output-before-it-is-written)).
 
 Nothing but the document is written, to the standard output or to the error output: no version line, no notes, no warnings. What the text listing would have said beside its facts is in `messages`. A listing that fails gives a document as well, with `error` in it, and the exit code is the one the text listing ends with. Only a listing that is stopped on request (exit code 4) writes nothing.
 
@@ -177,7 +177,7 @@ Nothing but the document is written, to the standard output or to the error outp
 
 | Member | Listing | What it holds |
 |---|---|---|
-| `tracks` | tracks | The tracks that can be muxed, in the order of the text listing. `id` is the number a meta line takes with `track=` (left out for a file that is one stream); `kind` is `video`, `audio` or `subtitle`; `type` and `codec` are the "Stream type" and "Stream ID" of the text listing, and `codec` is the first word of a meta line; `info` is the "Stream info" line |
+| `tracks` | tracks | The tracks that can be muxed, in the order of the text listing. `id` is the number a meta line takes with `track=` (left out for a file that is one stream); `kind` is `video`, `audio`, `subtitle` or `graphics` (an IG stream); `type` and `codec` are the "Stream type" and "Stream ID" of the text listing, and `codec` is the first word of a meta line; `info` is the "Stream info" line |
 | | | Also, where they apply: `language` (three letters), `languageTag` (the tag of the file, such as `fr-CA`), `name`, `flags` (a list of `forced`, `hearing-impaired`, `visual-impaired`, `text-descriptions`, `original`, `commentary`, and `enabled=no` for a track the source marks as not to be played), `bytes` (the size of the track where the file counts it), `delayMs`, `subTrack` (1 or 2, a layer or view of a combined track), `secondary` and `unselected` (true or left out), `dependentView` (a track of the second view of a 3D playlist), `playlistOrder` and `clipOrder` (the place of the track among its kind in the playlist and in its clip), `file` (the clip of a text subtitle that a playlist plays from a clip of its own) |
 | `notOffered` | tracks | The tracks that cannot be muxed: `reason` (the sentence of the text listing), and where known `id`, `streamType` (the number the container gives), `matroskaCodec`, `language` |
 | `durationSeconds`, `videoStartSeconds`, `videoEndSeconds`, `writingApplication`, `discTitle` | tracks | As the lines of the same names in the text listing. Of a playlist, `durationSeconds` is what it plays in all, the sum of its clips |
@@ -299,6 +299,42 @@ Stream report, track 1 (H.264, 1920x1080, 23.976 fps):
 
 A group of pictures begins at an I picture a decoder can start at. It is closed where it begins with an IDR picture (H.264, HEVC) or its group header says so (MPEG-2), and open where it begins with another I picture. An H.264 stream that marks such pictures (recovery points) has its groups counted by the marks; in one without marks every I picture begins a group. The group the stream ends in is cut short by the end, and does not count as the shortest. The seconds of a group and the average bitrate are reckoned from the time the pictures are shown for, so they hold for a stream with pulldown as well. The bitrate is that of the video stream alone; its highest value is the largest of the whole seconds of the track, counted from its start by decoding time. A line a reader cannot fill is left out: the reference frames and the slices of MPEG-2 and VC-1, and the reference frames and the pulldown of HEVC. A mux does not print the report.
 
+Then come the checks of the tracks, of the chapters and of the bitrate. They are no warnings, and the exit code does not count them:
+
+```
+Checks, track 1 (video):
+  Frame rate:          constant, 23.976 fps
+  Gaps in the times:   none
+  Key frames:          7,191, the longest gap 1.001 s, at 00:12:44.500
+  Dynamic range:       standard (SDR)
+  Length:              02:00:00.000
+
+Checks, track 2 (audio):
+  Length:              02:00:00.032, starts with the video, ends 0.032 s after the video
+
+Checks, track 3 (subtitles):
+  Subtitles:           812, the first at 00:00:41.208, the last at 01:58:20.100
+  Under one picture:   1, the first at 00:20:10.000
+
+Checks, chapters:
+  Chapters:            24, 2 not on a key frame, the first at 00:05:00.000 (0.480 s after one)
+
+Checks, bitrate of all tracks:
+  Average:             21.6 Mbit/s
+  Highest over 1 s:    36.2 Mbit/s, at 01:12:44.100
+  Blu-ray disc:        48.0 Mbit/s at most, not exceeded
+```
+
+- **Frame rate** says whether the source times its pictures evenly, over the whole file. It is judged by the times in a Matroska, MP4, MOV or transport stream file; a raw stream has none, and the line says so. Times rounded to a millisecond, pictures coded as fields and a picture left out leave it constant. `constant on average` stands where each picture is shown near its place, less than half a picture off it, but not in it, as in film shown with pulldown; the line gives the most a picture is off. `not constant, from 24.0 to 30.0 fps` is a variable rate: the output has one rate, so the picture and the sound can run apart, and the line says by how much the picture of the output ends early or late. A mux to a file or a disc gives a warning for a variable rate as well, where a picture of the output is some pictures off its time, and for a constant one the output does not have, where its picture then ends some pictures early or late; the second one not with `fps=` or `stretch=` in the job.
+- **Gaps in the times** counts the places where a picture is missing.
+- **Key frames** gives the longest time from one key frame to the next. A player can only start at a key frame.
+- **Dynamic range** names HDR10, HDR10+, HLG and Dolby Vision with its profile.
+- **Length** gives the start and the end of a track against those of the video.
+- The subtitles that begin before or after the video, that are shown for less than one picture, or that begin while the one before is still shown are counted, each kind on a line of its own.
+- The bitrate is that of all tracks together, with the headers of the transport stream. For a Blu-ray disc it is held against the rate of the disc. A UHD disc has a line for each size, or for the size given with `--disc-size`.
+
+With `--json` before it, a scan gives one JSON document, as a listing does. Its `scan` object has `output`, `bytes`, `files` (`name`, `bytes`), `warnings` (how many), and the numbers of the checks: `tracks`, `chapters` and `bitrate`. The text of the scan is in `messages`. Of a track: `track`, `kind`, `start` and `length`; of a video track also `frameRate` (`result`, `fps` and `mostOff`, or `lowestFps` and `highestFps`, `outputFps`), `gaps`, `keyFrames` and `dynamicRange`; of subtitles `count`, `first`, `last`, `beforeVideo`, `afterVideo`, `underOnePicture`, `overlapping` and `lastCleared`. Times are seconds, bitrates are bits a second. The exit code 7 is no error, and has no `error` member.
+
 The summary ends with the warnings of the run: `Scan: no warnings.`, or the number of warning lines and the lines once more, up to 40 of them. A scan that printed warnings ends with exit code 7, so a script can tell it from a clean one; a mux that prints the same warnings ends with 0. In a `--batch` list a scan that ends with 7 is a job done.
 
 ### Exit codes
@@ -356,7 +392,7 @@ VOB, MPG | a pack with a sequence header | the IFO file of the title set of a VO
 Ogg | a page | the header pages
 WavPack (.wv) | the initial block of a frame | nothing more is needed; whole frames are taken
 WAV, RF64, BW64 | a sample of sound | the header, its sizes set to the sample
-MP4, MOV | the start only, when the index comes first | the index; the frames past the end of the sample are not there
+MP4, MOV | the start only | the index, put in front of the frames when it comes after them, the places of the frames in it moved to match; the frames past the end of the sample are not there
 A video or sound stream on its own | a sequence header or a frame | nothing more is needed
 
 `--from-start` takes the start (the default), `--from-end` the end, and `--at=<time>` the part around a time of the source, as h:mm:ss or seconds. `--at` finds the time by the clock of the source: the PCR of a transport stream, the timestamps of the clusters of a Matroska file, the SCR of a program stream, the granule positions of Ogg, the block_index of WavPack, and the rate of a WAV file or of AC-3, DTS and MPEG audio. It is refused for an MP4 file, whose index would have to be made anew, and for a video stream on its own, which holds no times. `--size=<MB>` sets the size of the sample, 1 to 24 MB, 20 when not given; the reports take their room from it so that the zip stays under 25 MB.
@@ -364,6 +400,12 @@ A video or sound stream on its own | a sequence header or a frame | nothing more
 The names are replaced as in the report: the sample is `source1.mkv` in the zip, the source `<source1>.mkv` in the report. `--report-keep-names` keeps them, and the title and names in a Matroska file too.
 
 A source that fits in the sample is taken whole, whatever part is asked for, and a time past the end takes the end. A file inside a disc image can be named as the source, as `film.iso/BDMV/STREAM/00001.m2ts`.
+
+An encrypted file gives no sample, nor does a transport stream with tracks whose packets are mostly marked scrambled; a few packets marked scrambled give a warning. This holds for a file that fits in the sample as well.
+
+A file whose form cannot be read from its start is not refused when its start is asked for. A transport stream or program stream whose first bytes are damaged is cut from where its packets begin, when they begin within its first 8 MB; its end and a time can be taken then as well. Any other such file (an MP4 file without its index, a file of a kind not known, an Ogg, WAV, WavPack or IVF file whose structure is not read) gives its first megabytes as they are, and its end or a time is refused. An MP4 file whose index fills the sample gives a sample of the index without frames. A warning says so in each case.
+
+A Matroska file whose headers cannot be read gives its first megabytes as they are only with `--report-keep-names`, as its names cannot be blanked then; without it the sample is refused with a line that says so. A sample whose Matroska headers hold no track list gives a warning. An MP4 index that cannot be put in front of the frames is taken as it is: the zip holds the start of the file and, as a second file, its index. A Blu-ray title whose clip is not there, or whose playlist cannot be read, gives a zip without a sample: it holds the playlist and, when the playlist can be read and the disc has it, the clip information file.
 
 In the window, "Make a sample..." on the Input tab makes one of the file or Blu-ray title chosen there, and the progress window offers it when a job ends with an error. A Blu-ray title is given as its playlist. A DVD title is not taken: choose one of its .VOB files in the sample window instead.
 
@@ -408,7 +450,7 @@ Supported input containers:
 * MPLS (Blu-ray media play list file)
 * Blu-ray and DVD disc folders and disc images
 
-Elementary streams (such as .264, .hevc, .ac3, .dts, IVF, WAV and W64) and subtitle files (.srt, .vtt, .ass, .ssa, .sup, .idx with .sub) are read too.
+Elementary streams (such as .264, .hevc, .ac3, .dts, IVF, WAV and W64) and subtitle files (.srt, .vtt, .ass, .ssa, .sup, .idx with .sub) are read too, and IG files (.mnu).
 
 Names of codecs in the meta file:
 
@@ -436,8 +478,24 @@ A_VORBIS          | Vorbis (read from MKV, WebM, MP4 and Ogg; MKV output, or dem
 A_ALAC            | Apple Lossless (read from MKV and MP4; MKV output only)
 A_WAVPACK4        | WavPack (read from MKV and from .wv files; MKV output, or demuxed to .wv). Hybrid WavPack: the correction part (from the MKV, or the .wvc file beside the .wv) is kept in a Matroska output; a demux writes the lossy part only.
 S_HDMV/PGS        | Presentation graphic stream (BD subtitle format) 
+S_HDMV/IGS        | Interactive Graphics stream (IG), read from an .mnu file (see below). Blu-ray, TS and M2TS output, or demuxed to an .mnu file. Not for Matroska or AVCHD output, and not together with 3D video.
 S_TEXT/UTF8       | SRT subtitle format.  Encoding MUST be  UTF-8/UTF-16/UTF-32. A WebVTT file (.vtt) is read on such a line too: its cues with their tags as WebVTT; their settings, such as line: and align:, are not used. 
 S_ARIBSUB         | ARIB captions of an ISDB recording. Matroska output only.
+
+An `.mnu` file holds an IG stream as records, one after another. All numbers are big-endian:
+
+Bytes | Content
+------|--------
+2     | the letters `IG`
+4     | presentation time, in 1/90000 s
+4     | decoding time, in 1/90000 s: not after the presentation time, and not before that of the record in front
+1     | type of the segment: 20, 21, 24 or 128
+2     | length of the data
+0 to 65519 | the data (up to 65524 bytes where the two times are equal)
+
+Each segment goes into the output as it is, in the order of the file. A job has at most 32 IG tracks, each on a line of its own:
+`S_HDMV/IGS, "name.mnu", lang=eng`
+The line takes `lang=` and `timeshift=`. An IG track needs a video track beside it, except in a demux. It is muxed as a whole: a cut that would leave out a part of it is refused, and so is a split of the output.
 
 Each track may have additional parameters. Track parameters do not have dashes. If a parameter's value consists of several words, it must be enclosed in quotes.
 
@@ -549,7 +607,7 @@ font-border       | Outline width: a number from 0. Also on a PGS line whose pic
 fadein-time       | Time in seconds for smooth subtitle appearance, for example 0.25.
 fadeout-time      | Time in seconds for smooth subtitle disappearance, for example 0.25.
 line-spacing      | Interval between subtitle lines: a number from 0. Default value is 1.0.
-keep-text         | Keep the subtitles as text instead of drawing them into pictures. Each subtitle is copied into the track as text, with its tags and its own start and end, and the font and picture parameters are not needed. For Matroska output, and for a demux, which then writes an SRT file (UTF-8, numbered from 1); ASS, SSA and WebVTT subtitles from a Matroska file are written as .ass, .ssa and .vtt files instead, in their own form. Other outputs draw the subtitles as usual, with a warning, which needs `video-width`, `video-height` and `fps`. A text track can be given on two lines, one with `keep-text` and one without: a Matroska output and a demux then have the track twice, as text for a player that draws it and as pictures for one that does not. The file is read a second time for the second line.
+keep-text         | Keep the subtitles as text instead of drawing them into pictures. Each subtitle is copied into the track as text, with its tags and its own start and end, and the font and picture parameters are not needed. For Matroska output, and for a demux, which then writes an SRT file (UTF-8, numbered from 1); ASS, SSA and WebVTT subtitles from a Matroska file, and WebVTT from an MP4 file, are written as .ass, .ssa and .vtt files instead, in their own form; a Matroska output keeps them in that form as well, with the cue settings, identifiers and comments of WebVTT (a WebM output keeps that form only for WebVTT from an MP4 file or a WebM file: as D_WEBVTT, without the header and the comments). WebVTT from an MP4 file is kept as SRT text instead, with a warning, where a file of its join holds no WebVTT, or where a file holds more than 64 MB of its samples or more than 524288 cues. Other outputs draw the subtitles as usual, with a warning, which needs `video-width`, `video-height` and `fps`. A text track can be given on two lines, one with `keep-text` and one without: a Matroska output and a demux then have the track twice, as text for a player that draws it and as pictures for one that does not. The file is read a second time for the second line.
 save-srt          | `save-srt="name.srt"`: while the subtitles are drawn into pictures, also write them as text to that SRT file (UTF-8, numbered from 1), as a demux with `keep-text` would write them. Ignored, with a warning, on a line with `keep-text`. In the window: "Also save drawn SRT subtitles as .srt files" on the Subtitles tab.
 fonts-dir         | `fonts-dir="folder"`: a folder of fonts that ASS and SSA subtitles drawn with libass may use, besides the fonts attached to the file and the fonts installed in the system (see below). In the window: "Fonts folder for ASS and SSA subtitles" on the Subtitles tab.
 ass-as-srt        | Draw ASS and SSA subtitles as plain text with the font parameters above, as SRT subtitles are drawn, instead of with libass. In the window: "Draw ASS and SSA subtitles as plain text, without their styles" on the Subtitles tab.

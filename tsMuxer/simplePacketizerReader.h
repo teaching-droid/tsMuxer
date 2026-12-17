@@ -17,8 +17,8 @@ class SimplePacketizerReader : public AbstractStreamReader
     SimplePacketizerReader();
     ~SimplePacketizerReader() override = default;
 
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     int64_t getProcessedSize() override;
 
@@ -53,6 +53,8 @@ class SimplePacketizerReader : public AbstractStreamReader
                                     int containerStreamIndex);
 
     void onJoinedFileStart() override { m_joinSeen = true; }
+    // a later file of a join of transport streams or Matroska files begins at this byte of the data given
+    void addJoinStart(const int64_t atByte) override { m_joinBytes.push_back(atByte); }
     virtual int getFreq() = 0;
     // The length of one frame in the internal clock, as far as the stream read so far tells: the step the frame
     // times go by. 0 where it is not known yet.
@@ -82,7 +84,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     }
 
     // split point can be on any frame
-    virtual bool isIFrame(AVPacket* packet) { return true; }
+    virtual bool isIFrame(MediaPacket* packet) { return true; }
 
     /// Maximum frame size (bytes) that readPacket will accept.
     /// Override for codecs whose frames can exceed MAX_AV_PACKET_SIZE (e.g. FLAC).
@@ -106,7 +108,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     virtual double getFrameDuration() = 0;  // frame duration at nano seconds
     // A frame handed over may be changed here, after it is counted as read: data and size may point elsewhere until
     // the next packet is read (AACStreamReader puts its program config element in)
-    virtual void adjustFrame(AVPacket& avPacket) {}
+    virtual void adjustFrame(MediaPacket& avPacket) {}
     virtual const std::string getStreamInfo() = 0;
     // The description at the first frame of a mux, which is at frame with the read data behind it up to end. A reader
     // whose description needs more than that frame reads ahead in it; the others give getStreamInfo().
@@ -119,10 +121,45 @@ class SimplePacketizerReader : public AbstractStreamReader
     /// subclasses.  The base implementation fills sampleRate and channels.
     virtual void fillDiscoveryData(StreamDiscoveryData& data);
 
-    virtual bool needSkipFrame(AVPacket& packet) { return false; }
+    virtual bool needSkipFrame(MediaPacket& packet) { return false; }
 
-    // The end of the source cut the last frame off: its bytes are left out with a warning, and counted as read.
-    void leaveOutCutFrame(int64_t bytes);
+    // The end of the source cut the last frame off: its bytes are left out with a warning, and counted as read. named:
+    // the stream is named as the last frame sent named it, where the cut frame was found by a search behind junk.
+    void leaveOutCutFrame(int64_t bytes, bool named = false);
+    // The frame held at the end of the data is one decodeFrame refuses: it is said (not again where the sync was lost
+    // before it) and left out as a bad frame, its bytes counted as read, and as lost once a frame was found. behind:
+    // the bytes of the data behind it, left out already; its lost run ends in front of them.
+    void leaveOutBadLastFrame(int64_t behind);
+    // The frame a search found in the data held at the end, after the sync was lost: where it is a whole frame
+    // decodeFrame refuses, it is left out as leaveOutBadLastFrame leaves one out, and the bytes held in front of it
+    // are billed as the search bills them in front of a frame. False, and nothing done, otherwise.
+    bool leaveOutBadFrameFound(uint8_t* frame);
+    // The same where that frame is cut off by the end of the data (for AAC and MPEG audio only with its header whole):
+    // the bytes in front of it are billed so, and the frame is left out as a cut last frame. False, and nothing done,
+    // otherwise, and for a frame that begins inside the chain of tags ending the data (both).
+    bool leaveOutCutFrameFound(uint8_t* frame);
+    // The bytes held in front of frame, billed as the search bills the bytes in front of a frame it finds
+    void billHeldInFront(uint8_t* frame);
+    // frame, in the data held at the end, begins inside the chain of tags that ends the data
+    [[nodiscard]] bool inEndTags(const uint8_t* frame) const;
+    // The bytes of the chain of tags ending the data that lie in the data held at the end
+    [[nodiscard]] int64_t endTagBytes() const;
+    // Where the data from..end ends in front of the chain of tags ending the source; end where it does not reach the
+    // end of the source, or no such chain is held
+    [[nodiscard]] uint8_t* beforeEndTags(uint8_t* from, uint8_t* end) const;
+    // The same at the end of the data given so far, more to come or not, and before the last block also where the end
+    // of that data cuts a chain of tags that begins in it; end where end is not where that data ends
+    [[nodiscard]] uint8_t* beforeTagsGiven(uint8_t* from, uint8_t* end) const;
+    // The chain of tags ending the source taken off the data of the last block, as a file source cuts it off
+    void cutEndTags();
+    // The length of the frame that begins at p, where its header is whole and good; 0 where none begins there, or
+    // where the reader cannot tell; -1 where it cannot tell yet, and nothing is to wait. beforeTagsGiven walks the
+    // frames by it and looks for a chain of tags behind them.
+    [[nodiscard]] virtual int64_t unitLength(const uint8_t* p, const uint8_t* end) const;
+    // A walk over the frames by unitLength begins (what the reader learnt on an earlier walk is let go)
+    virtual void unitWalkStart() const {}
+    // Where a chain of tags begins behind the frames from "from" on that end cuts, nullptr where none does
+    [[nodiscard]] uint8_t* chainCutBehindUnits(uint8_t* from, uint8_t* end) const;
 
     // The transport stream that carries the track declares it as this reader's codec by its stream type, as checkStream
     // has it in m_containerType and m_containerDataType. checkStream then asks less of a chain behind damage. False,
@@ -160,6 +197,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     int64_t m_lostBytes;
     int64_t m_readBytes;  // see getReadSize(), summed in setBuffer
     bool m_everSynced;    // a frame of this codec has been found at least once
+    const CodecInfo* m_sentCodec = nullptr;  // getCodecInfo() as the last frame sent left it
     // Past the last byte of a metadata tag run that the recogniser WALKED AND VERIFIED at the
     // current search position, or the position itself when there is none. A frame search may
     // disbelieve a sync below this and nowhere else. See oneTagCeiling for why.
@@ -193,6 +231,10 @@ class SimplePacketizerReader : public AbstractStreamReader
     int m_firstFreq = 0;  // the sample rate of the first frame, for the warning of a later one (readPacket)
     bool m_laterFreqSaid = false;
     bool m_joinSeen = false;  // onJoinedFileStart: a later file of a join has begun, whose rate may differ
+    std::vector<int64_t> m_joinBytes;  // addJoinStart: where later files begin, not reached yet
+    // The warning that a later file of a join has another sample rate than the first, once (readPacket, and
+    // AC3StreamReader::readPacketTHD for the rate of its TrueHD)
+    void sayLaterFreq(int firstFreq, int freq, int64_t pts);
     bool m_needSync;
     double m_curPts;
     std::vector<std::pair<int64_t, int64_t>> m_timeGaps;  // addTimeGap, in the order they come
@@ -314,6 +356,13 @@ class SimplePacketizerReader : public AbstractStreamReader
     [[nodiscard]] int64_t getPadBytes() const { return m_padBytes; }
     // The part of getLostSize that is such padding (m_lostPadBytes), at most all of it
     [[nodiscard]] int64_t getLostPadBytes() const { return (std::min)(m_lostPadBytes, getLostSize()); }
+    // The part of getLostSize that is frames left out at the end (m_lostFrameBytes), at most all of it but the padding.
+    // Their bytes inside the chain of tags ending the data are not in getLostSize, so they are not in it either.
+    [[nodiscard]] int64_t getLostFrameBytes() const
+    {
+        const int64_t outside = m_lostFrameBytes - bytesInTrailingTags(m_lostFrameRuns);
+        return (std::max)(int64_t{0}, (std::min)(outside, getLostSize() - getLostPadBytes()));
+    }
     // Where the lost bytes lie in the data of the track, as byte ranges from and to: for the report (--report)
     [[nodiscard]] std::vector<std::pair<int64_t, int64_t>> getLostRanges() const
     {
@@ -375,6 +424,10 @@ class SimplePacketizerReader : public AbstractStreamReader
     // kept here, beside the loss, which still reports it; held runs are promoted with the held loss.
     int64_t m_lostPadBytes = 0;
     int64_t m_pendingPad = 0;
+    // ** A DAMAGED LAST FRAME IS NOT ANOTHER CODEC EITHER. ** The bytes of the frames left out at the end of the data
+    // (leaveOutBadLastFrame), their padding aside: each is whole by a header of this codec, so it speaks for the codec
+    // and not against it. They are part of the loss, which still reports them.
+    int64_t m_lostFrameBytes = 0;
     // Counts the runs in [from, to) into m_padBytes and returns how many bytes of them it counted
     int64_t countPadding(const uint8_t* from, const uint8_t* to);
     // ** A TAG AT THE END IS FOUND FROM THE END. ** An APE tag that has only a footer (APEv1 always, APEv2 as Monkey's
@@ -388,6 +441,14 @@ class SimplePacketizerReader : public AbstractStreamReader
     [[nodiscard]] int64_t trailingTagBytes() const;
     static constexpr size_t TAIL_KEEP = 16384 + 256;  // Lyrics3 v1's search bound, and ID3v1 and the footers
     std::vector<uint8_t> m_tail;                      // the last bytes given to setBuffer, TAIL_KEEP up to twice that
+    // What beforeTagsGiven read on the data given (m_buffer up to m_bufEnd, with m_readBytes read): the chain of tags
+    // that ends it, and where the search for a chain that its end cuts began and what it found (nullptr: none)
+    mutable const uint8_t* m_givenBuffer = nullptr;
+    mutable const uint8_t* m_givenEnd = nullptr;
+    mutable int64_t m_givenRead = -1;
+    mutable int64_t m_givenChain = 0;
+    mutable const uint8_t* m_cutFrom = nullptr;
+    mutable uint8_t* m_cutAt = nullptr;
     // The stream offsets of the last tag chain credited going forward, so a tag credited there is not counted twice
     int64_t m_creditFrom = 0;
     int64_t m_creditTo = 0;
@@ -409,6 +470,8 @@ class SimplePacketizerReader : public AbstractStreamReader
     std::vector<ByteRun> m_lostRuns;     // billed to m_lostBytes
     std::vector<ByteRun> m_pendingRuns;  // held in m_pendingLost, moved to m_lostRuns when it is promoted
     std::vector<ByteRun> m_frameRuns;    // counted in m_frameBytes
+    // The runs of m_lostFrameBytes (in m_lostRuns as well), so that its bytes inside the end chain are taken out once
+    std::vector<ByteRun> m_lostFrameRuns;
     // At most this many runs are kept: the oldest are let go, as an end chain reaches back that far only on a
     // stream that is mostly damage, where the counts then stay as they were before
     static constexpr size_t MAX_BYTE_RUNS = 4096;

@@ -28,7 +28,7 @@ class AbstractMuxer
     virtual void intAddStream(const std::string& streamName, const std::string& codecName, int streamIndex,
                               const std::map<std::string, std::string>& params, AbstractStreamReader* codecReader) = 0;
 
-    virtual bool muxPacket(AVPacket& avPacket) = 0;
+    virtual bool muxPacket(MediaPacket& avPacket) = 0;
     virtual void setFileName(const std::string& fileName, FileFactory* fileFactory);
 
     /*

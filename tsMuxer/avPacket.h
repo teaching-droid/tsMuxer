@@ -3,6 +3,8 @@
 #ifndef AV_PACKET_H_
 #define AV_PACKET_H_
 
+#include <type_traits>
+
 #include "vod_common.h"
 
 static constexpr int MAX_AV_PACKET_SIZE = 32768 /*16 * 1024*/;
@@ -47,48 +49,49 @@ typedef std::vector<AVChapter> AVChapters;
 
 class BaseAbstractStreamReader;
 
-struct AVPacket
+// One unit of a stream as it passes from a demuxer through a stream reader to a muxer. Copied as a whole (also with
+// memcpy), so it must stay trivially copyable; a copy shares the payload bytes.
+struct MediaPacket
 {
-    AVPacket()
-        : pts(0),
-          dts(0),
-          data(nullptr),
-          size(0),
-          stream_index(0),
-          flags(0),
-          duration(0),
-          pos(0),
-          pcr(0),
-          codec(),
-          codecID(0)
+    // bits of packetFlags
+    static constexpr unsigned PCR_STREAM = 1;          // the stream that carries the program clock
+    static constexpr unsigned IS_COMPLETE_FRAME = 2;   // the payload is a whole frame
+    static constexpr unsigned FORCE_NEW_FRAME = 4;     // the payload starts a new frame
+    static constexpr unsigned IS_IFRAME = 8;           // the payload is (or starts) an I-frame
+    static constexpr unsigned PRIORITY_DATA = 16;      // the payload is priority data
+    static constexpr unsigned IS_SPS_PPS_IN_GOP = 32;  // SPS/PPS are repeated in the GOP
+    static constexpr unsigned IS_CORE_PACKET = 64;     // TrueHD only: the payload is the core
+
+    MediaPacket()
+        : presentTime(0),
+          decodeTime(0),
+          payload(nullptr),
+          payloadSize(0),
+          trackNo(0),
+          packetFlags(0),
+          shownDuration(0),
+          sourcePos(0),
+          clockRef(0),
+          producer(nullptr),
+          codecNumber(0)
     {
     }
 
-    int64_t pts;  // presentation time stamp in time_base units
-    int64_t dts;  // decompression time stamp in time_base units
-    uint8_t* data;
-    int32_t size;  // data len
-    int stream_index;
-    unsigned flags;
-    int64_t duration;  //  presentation duration in time_base units (0 if not available)
-    int64_t pos;       //  byte position in stream, -1 if unknown
-    int64_t pcr;       // last program clock reference if packet demuxed from TS container. used for VBV streaming in
-                       // RTP/RTSP mode
-    BaseAbstractStreamReader* codec;
-    int codecID;
-    // Bytes at the start of data that the reader wrote itself, in front of what the source had (the SEI units of
-    // insertSEI and forceSEI for a Matroska output, H264StreamReader). Set by that reader on each of its packets.
-    int addedBytes = 0;
-    static constexpr unsigned PCR_STREAM = 1;
-    static constexpr unsigned IS_COMPLETE_FRAME = 2;
-    static constexpr unsigned FORCE_NEW_FRAME = 4;
-    static constexpr unsigned IS_IFRAME = 8;
-    static constexpr unsigned PRIORITY_DATA = 16;
-    static constexpr unsigned IS_SPS_PPS_IN_GOP = 32;
-
-    // filled for THD only. need refactor for DTS as well
-    static constexpr unsigned IS_CORE_PACKET = 64;
+    int64_t presentTime;   // presentation time, in INTERNAL_PTS_FREQ units
+    int64_t decodeTime;    // decoding time, in INTERNAL_PTS_FREQ units
+    uint8_t* payload;      // the packet bytes; who owns them is up to the code that made the packet
+    int32_t payloadSize;   // the number of bytes at payload
+    int trackNo;           // the track the packet belongs to
+    unsigned packetFlags;  // a set of the bits above
+    // how long the packet is shown, in INTERNAL_PTS_FREQ units; 0 or TIME_UNSET where that is not known
+    int64_t shownDuration;
+    int64_t sourcePos;                   // set by the Matroska reader, read nowhere
+    int64_t clockRef;                    // not used
+    BaseAbstractStreamReader* producer;  // the stream reader that made the packet
+    int codecNumber;                     // the codec of the packet, one of the CODEC_ numbers
+    int addedBytes = 0;  // how many leading bytes of payload the stream reader added (not taken from the source)
 };
+static_assert(std::is_trivially_copyable_v<MediaPacket>);
 
 class BaseAbstractStreamReader
 {
@@ -96,7 +99,7 @@ class BaseAbstractStreamReader
     BaseAbstractStreamReader() = default;
     virtual ~BaseAbstractStreamReader() = default;
 
-    virtual int writeAdditionData(uint8_t* dst, uint8_t* dstEnd, AVPacket& avPacket, PriorityDataInfo* priorityData)
+    virtual int writeAdditionData(uint8_t* dst, uint8_t* dstEnd, MediaPacket& avPacket, PriorityDataInfo* priorityData)
     {
         return 0;
     }

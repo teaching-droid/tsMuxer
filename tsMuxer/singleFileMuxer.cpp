@@ -3,6 +3,7 @@
 #include "singleFileMuxer.h"
 
 #include <algorithm>
+#include <filesystem>
 
 #include <fs/directory.h>
 #include <fs/systemlog.h>
@@ -11,6 +12,8 @@
 #include "abstractMuxer.h"
 #include "ac3Codec.h"
 #include "ac3StreamReader.h"
+#include "audioConvert.h"
+#include "hevcStreamReader.h"
 #include "lpcmStreamReader.h"
 #include "mkvCopyStreamReader.h"
 #include "mpegAudioStreamReader.h"
@@ -33,6 +36,53 @@ std::string getNewName(const std::string& oldName, const int cnt)
     if (strEndWith(oldName, ".wav"))
         return oldName.substr(0, oldName.size() - 4) + "." + int32ToStr(cnt) + ".wav";
     return oldName + ".wav" + int32ToStr(cnt);
+}
+
+namespace
+{
+// Whether two names, without their folders, are one file name to the system
+bool oneName(const std::string& a, const std::string& b)
+{
+#ifdef _WIN32
+    return sameFileName(wideName(a), wideName(b));
+#elif defined(__APPLE__)
+    return strToLowerCase(a) == strToLowerCase(b);
+#else
+    return a == b;
+#endif
+}
+
+std::string withoutFolder(const std::string& name)
+{
+    const size_t slash = name.find_last_of("/\\");
+    return slash == std::string::npos ? name : name.substr(slash + 1);
+}
+}  // namespace
+
+bool SingleFileMuxer::nameTaken(const std::string& name, const StreamInfo* except) const
+{
+    const std::string file = withoutFolder(name);
+    for (const auto& [index, outputs] : m_streamInfo)
+        for (const StreamInfo* si : outputs)
+            if (si != except && oneName(withoutFolder(si->m_fileName), file))
+                return true;
+    return std::any_of(m_partNames.begin(), m_partNames.end(),
+                       [&](const std::string& part) { return oneName(withoutFolder(part), file); });
+}
+
+std::string SingleFileMuxer::finalName(const std::string& name) const
+{
+    const std::string& folder = m_owner->demuxFolder().empty() ? m_origFileName : m_owner->demuxFolder();
+    return closeDirPath(toNativeSeparators(folder)) + withoutFolder(name);
+}
+
+std::string SingleFileMuxer::nextPartName(StreamInfo* streamInfo)
+{
+    std::string name = getNewName(streamInfo->m_fileName, streamInfo->m_part);
+    while (nameTaken(name) || !m_owner->sourceSameAs(finalName(name)).empty())
+        name = getNewName(streamInfo->m_fileName, ++streamInfo->m_part);
+    m_partNames.push_back(name);
+    return name;
 }
 
 SingleFileMuxer::SingleFileMuxer(MuxerManager* owner) : AbstractMuxer(owner), m_lastIndex(-1) {}
@@ -145,6 +195,10 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
         else
             fileExt = srt && srt->keepText() ? ".srt" : ".sup";
     }
+    else if (codecName == "S_HDMV/IGS")
+    {
+        fileExt = ".mnu";
+    }
     else if (codecName[0] == 'V')
     {
         if (codecName == "V_MS/VFW/WVC1")
@@ -162,6 +216,10 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
         else if (codecName == "V_MPEGH/ISO/HEVC")
         {
             fileExt = ".hevc";
+            // ** A DOLBY VISION STREAM WITH NO FALLBACK IS SAID IN A DEMUX TOO, ** once, as on every other output:
+            // it was said for a transport stream and a disc only
+            if (const auto hevc = dynamic_cast<HEVCStreamReader*>(codecReader); hevc != nullptr)
+                hevc->warnIfDvTrackHasNoFallback();
         }
         else if (codecName == "V_MPEGI/ISO/VVC")
         {
@@ -193,6 +251,11 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
     else
         fileName = extractFileName(fileList[0]) + "+___+" + extractFileName(fileList[fileList.size() - 1]);
 
+    // a track that was converted is named as the track it was made from, not as the temporary file it is read from
+    string sourceName, sourceTrack;
+    if (fileList.size() == 1 && audioConvert::demuxName(unquoteStr(fileList[0]), sourceName, sourceTrack))
+        fileName = stripDelayToken(extractFileName(sourceName)) + sourceTrack;
+
     auto itr = params.find("track");
     if (itr != params.end())
     {
@@ -203,19 +266,12 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
         fileName += itr->second;
     }
 
-    int cnt = ++m_trackNameTmp[fileName];
-    if (cnt > 1)
-    {
-        fileName += "_";
-        fileName += int32ToStr(cnt);
-    }
-
-    itr = params.find("lang");
-    if (itr != params.end())
-    {
-        fileName += "_";
-        fileName += itr->second;
-    }
+    const string trackName = fileName;
+    int cnt = ++m_trackNameTmp[trackName];
+    const auto lang = params.find("lang");
+    const string langSuffix = lang != params.end() ? "_" + lang->second : string();
+    const auto numbered = [&] { return cnt > 1 ? "_" + int32ToStr(cnt) : string(); };
+    fileName = trackName + numbered() + langSuffix;
 
     // A raw elementary stream cannot carry a timestamp, so a track that was offset against
     // the video in its container comes out of a demux with that offset lost, and muxing it
@@ -226,6 +282,7 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
     // the loop once accumulates one token per generation.
     // The start a track has against the picture in its file is such an offset too, when no timeshift= is given: it
     // was lost on a demux, so the sound of the demuxed files muxed again started with the picture.
+    string delaySuffix;
     itr = params.find("timeshift");
     if (itr == params.end())
         itr = params.find("srcstartms");
@@ -235,18 +292,30 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
         // a sound track says its delay also where it is zero: the name then tells "no delay" from "not known" (#259)
         if (delayMs != 0 || (!codecName.empty() && codecName[0] == 'A'))
         {
-            fileName = stripDelayToken(fileName);
-            fileName += " DELAY ";
-            fileName += int32ToStr(static_cast<int32_t>(delayMs));
-            fileName += "ms";
+            delaySuffix = " DELAY " + int32ToStr(static_cast<int32_t>(delayMs)) + "ms";
+            fileName = stripDelayToken(fileName) + delaySuffix;
         }
+    }
+
+    // Each track has files of its own: where another track of the job has the finished name, the number in it goes up
+    // until none has. The second a.ac3 is a_2.ac3, and so is a track read from a file of that name.
+    const bool splitCore = fileExt == ".ac3+thd" && params.find("split-ac3-core") != params.end();
+    const auto taken = [&]
+    {
+        return nameTaken(fileName + fileExt) ||
+               (splitCore && (nameTaken(fileName + ".thd") || nameTaken(fileName + ".ac3")));
+    };
+    while (taken())
+    {
+        ++cnt;
+        fileName =
+            (delaySuffix.empty() ? trackName : stripDelayToken(trackName)) + numbered() + langSuffix + delaySuffix;
     }
 
     // a PGS track: its forced pictures also go to a file of their own, unless the line says no-forced-track, gives
     // the forced pictures alone (forced-pictures), or is itself the forced track of its language
     if (const auto* pgs = dynamic_cast<PGSStreamReader*>(codecReader); pgs && fileExt == ".sup")
     {
-        const auto lang = params.find("lang");
         m_pgsLanguage[streamIndex] = lang != params.end() ? lang->second : std::string();
         const auto flags = params.find("srcflags");
         const bool markedForced = params.count("forced") > 0 ||
@@ -282,7 +351,7 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
                    << ": it splits a TrueHD track that holds its AC-3 core (the disc form on an A_AC3 line, without "
                       "drop-ac3-core or down-to-ac3), and this track is written as "
                    << fileExt << ".");
-    if (fileExt == ".ac3+thd" && params.find("split-ac3-core") != params.end())
+    if (splitCore)
     {
         for (const auto& [part, ext] : {std::pair{StreamInfo::Part::LosslessOnly, string(".thd")},
                                         std::pair{StreamInfo::Part::CoreOnly, string(".ac3")}})
@@ -313,20 +382,58 @@ void SingleFileMuxer::openDstFile()
     // still said it was complete. Every name is compared with the sources before any file is opened, in the folder the
     // files end up in when they are written into a temporary folder first. It is refused as a mux onto its source is,
     // with exit code 1: it ended with 3, the code of an output that cannot be written.
-    const string finalDir =
-        m_owner->demuxFolder().empty() ? dir : closeDirPath(toNativeSeparators(m_owner->demuxFolder()));
+    const auto refuseSource = [this](const std::string& fileName)
+    {
+        const std::string name = finalName(fileName);
+        if (const std::string src = m_owner->sourceSameAs(name); !src.empty())
+            THROW(ERR_USAGE, "The demux would write " << name << ", which is the source " << src
+                                                      << " itself, and destroy it. Choose another output folder.")
+    };
+    const auto idxName = [](const std::string& sub) { return sub.substr(0, sub.size() - 4) + ".idx"; };
     for (auto& [index, outputs] : m_streamInfo)
         for (StreamInfo* si : outputs)
-            if (const std::string src = m_owner->sourceSameAs(finalDir + si->m_fileName); !src.empty())
-                THROW(ERR_USAGE, "The demux would write " << finalDir + si->m_fileName << ", which is the source "
-                                                          << src
-                                                          << " itself, and destroy it. Choose another output folder.")
+        {
+            refuseSource(si->m_fileName);
+            // DVD subtitles: the .idx file beside the .sub file
+            if (const auto* copy = dynamic_cast<const MatroskaCopyStreamReader*>(si->m_codecReader);
+                copy && copy->vobSubFileOutput())
+                refuseSource(idxName(si->m_fileName));
+        }
+    // a file of forced pictures that would have the name of a track of the job gets a number
+    const auto ownForcedName = [&](std::string& name)
+    {
+        const size_t dot = name.rfind('.');
+        const std::string stem = name.substr(0, dot);
+        const std::string ext = name.substr(dot);
+        for (int n = 2; nameTaken(name); ++n) name = stem + "_" + int32ToStr(n) + ext;
+    };
+    for (auto& [index, forced] : m_forcedPgs)
+    {
+        ownForcedName(forced.fileName);
+        refuseSource(forced.fileName);
+    }
+    for (auto& [index, forced] : m_forcedVobSub)
+    {
+        ownForcedName(forced.fileName);
+        refuseSource(forced.fileName);
+        refuseSource(idxName(forced.fileName));
+    }
+    std::vector<std::filesystem::path> opened;
     for (auto& [index, outputs] : m_streamInfo)
         for (StreamInfo* si : outputs)
         {
             si->m_fileName = dir + si->m_fileName;
+            const std::filesystem::path path(filesystemName(si->m_fileName));
+            // a drive can take two names for one where the system does not, as one that ignores capitals
+            for (const std::filesystem::path& other : opened)
+                if (std::error_code ec; std::filesystem::equivalent(path, other, ec) && !ec)
+                    THROW(ERR_USAGE, "Two tracks would be written to one file: to this drive "
+                                         << finalName(si->m_fileName)
+                                         << " has the name of another track's file. Demux them one at a time, into "
+                                            "folders of their own.")
             if (!si->m_file.open(si->m_fileName.c_str(), File::ofWrite, systemFlags))
                 THROW(ERR_CANT_CREATE_FILE, "Can't create output file " << si->m_fileName)
+            opened.push_back(path);
         }
 }
 
@@ -367,7 +474,7 @@ void SingleFileMuxer::writeOutBuffer(StreamInfo* streamInfo)
         streamInfo->m_file.open(streamInfo->m_fileName.c_str(), File::ofWrite + File::ofNoTruncate);
         lpcmReader->beforeFileCloseEvent(streamInfo->m_file);
         streamInfo->m_file.close();
-        const std::string newName = getNewName(streamInfo->m_fileName, streamInfo->m_part);
+        const std::string newName = nextPartName(streamInfo);
         deleteFile(newName);
         // in a run that writes nothing the part is a file that was only counted, and takes its name there
         if (!(dryRun::enabled() && dryRun::rename(streamInfo->m_fileName, newName)) &&
@@ -442,15 +549,15 @@ void SingleFileMuxer::writeForcedPgs(const int streamIndex, std::deque<PgsForced
 
 // A unit of a DVD subtitle track: a forced one goes to the pair of the forced pictures as well, once the track has
 // shown both kinds
-void SingleFileMuxer::writeForcedVobSub(const int streamIndex, const AVPacket& avPacket)
+void SingleFileMuxer::writeForcedVobSub(const int streamIndex, const MediaPacket& avPacket)
 {
     ForcedVobSub& forced = m_forcedVobSub[streamIndex];
-    auto* const source = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.codec);
+    auto* const source = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.producer);
     if (forced.failed || !source || !source->vobSubFileOutput())
         return;
     std::vector<VobSubForcedTrack::Unit> units;
     forced.track.push(
-        {avPacket.pts, avPacket.duration, std::vector<uint8_t>(avPacket.data, avPacket.data + avPacket.size), {}},
+        {avPacket.presentTime, avPacket.shownDuration, std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize), {}},
         units);
     if (units.empty())
         return;
@@ -494,56 +601,56 @@ void SingleFileMuxer::writeForcedVobSub(const int streamIndex, const AVPacket& a
     }
 }
 
-bool SingleFileMuxer::muxPacket(AVPacket& avPacket)
+bool SingleFileMuxer::muxPacket(MediaPacket& avPacket)
 {
-    if (avPacket.data == nullptr || avPacket.size == 0)
+    if (avPacket.payload == nullptr || avPacket.payloadSize == 0)
         return true;
-    if (m_forcedVobSub.count(avPacket.stream_index) > 0)
-        writeForcedVobSub(avPacket.stream_index, avPacket);
-    if (const auto forced = m_forcedPgs.find(avPacket.stream_index); forced != m_forcedPgs.end())
+    if (m_forcedVobSub.count(avPacket.trackNo) > 0)
+        writeForcedVobSub(avPacket.trackNo, avPacket);
+    if (const auto forced = m_forcedPgs.find(avPacket.trackNo); forced != m_forcedPgs.end())
     {
         std::deque<PgsForcedFilter::Segment> segments;
-        forced->second.track.push(avPacket.data, static_cast<size_t>(avPacket.size), internalClockToPts(avPacket.pts),
-                                  internalClockToPts(avPacket.dts), segments);
+        forced->second.track.push(avPacket.payload, static_cast<size_t>(avPacket.payloadSize), internalClockToPts(avPacket.presentTime),
+                                  internalClockToPts(avPacket.decodeTime), segments);
         if (!segments.empty())
-            writeForcedPgs(avPacket.stream_index, segments);
+            writeForcedPgs(avPacket.trackNo, segments);
     }
     // The disc form of a TrueHD track interleaves an AC-3 core with the lossless frames, and a
     // decoder handed the pair reports inconsistent timestamps or refuses the file outright. Each
     // output of this track says which of the two it wants, so the same packet can go to the file
     // holding the pair and to the file holding its own half, in one pass over the source.
-    const bool isCore = (avPacket.flags & AVPacket::IS_CORE_PACKET) || isTrueHDCorePacket(avPacket.data, avPacket.size);
+    const bool isCore = (avPacket.packetFlags & MediaPacket::IS_CORE_PACKET) || isTrueHDCorePacket(avPacket.payload, avPacket.payloadSize);
     bool rez = true;
-    for (StreamInfo* streamInfo : m_streamInfo[avPacket.stream_index])
+    for (StreamInfo* streamInfo : m_streamInfo[avPacket.trackNo])
         if (streamInfo->takes(isCore))
             rez = muxPacketTo(streamInfo, avPacket) && rez;
     return rez;
 }
 
-bool SingleFileMuxer::muxPacketTo(StreamInfo* streamInfo, AVPacket& avPacket)
+bool SingleFileMuxer::muxPacketTo(StreamInfo* streamInfo, MediaPacket& avPacket)
 {
-    if (avPacket.dts != streamInfo->m_dts || avPacket.pts != streamInfo->m_pts ||
-        m_lastIndex != avPacket.stream_index || avPacket.flags & AVPacket::FORCE_NEW_FRAME)
+    if (avPacket.decodeTime != streamInfo->m_dts || avPacket.presentTime != streamInfo->m_pts ||
+        m_lastIndex != avPacket.trackNo || avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME)
     {
         constexpr uint32_t blockSize = DEFAULT_FILE_BLOCK_SIZE;
-        streamInfo->m_bufLen += avPacket.codec->writeAdditionData(
+        streamInfo->m_bufLen += avPacket.producer->writeAdditionData(
             streamInfo->m_buffer + streamInfo->m_bufLen,
             streamInfo->m_buffer + blockSize + MAX_AV_PACKET_SIZE + ADD_DATA_SIZE, avPacket, nullptr);
         writeOutBuffer(streamInfo);
     }
-    m_lastIndex = avPacket.stream_index;
-    streamInfo->m_dts = avPacket.dts;
-    streamInfo->m_pts = avPacket.pts;
+    m_lastIndex = avPacket.trackNo;
+    streamInfo->m_dts = avPacket.decodeTime;
+    streamInfo->m_pts = avPacket.presentTime;
 
     // What goes in the file is the codec's ON DISK form, which for everything but AV1 is the packet
     // exactly as it stands. The size is taken AFTER any conversion, so the buffer test below is
     // made against what is really about to be written.
-    const uint8_t* outData = avPacket.data;
+    const uint8_t* outData = avPacket.payload;
     auto* const vobSub = dynamic_cast<MatroskaCopyStreamReader*>(streamInfo->m_codecReader);
     const int outSize =
         vobSub && vobSub->vobSubFileOutput()
-            ? vobSub->packVobSub(avPacket.pts, avPacket.data, static_cast<size_t>(avPacket.size), &outData)
-            : avPacket.codec->prepareDemuxPacket(avPacket.data, avPacket.size, &outData);
+            ? vobSub->packVobSub(avPacket.presentTime, avPacket.payload, static_cast<size_t>(avPacket.payloadSize), &outData)
+            : avPacket.producer->prepareDemuxPacket(avPacket.payload, avPacket.payloadSize, &outData);
 
     // If the frame would overflow the output buffer, force a flush first.
     // The buffer is blockSize + MAX_AV_PACKET_SIZE + ADD_DATA_SIZE; frames
@@ -744,12 +851,11 @@ bool SingleFileMuxer::close()
                     why = "the name would be too long";
                 else if (m_owner)
                 {
-                    // where the files end up (a demux written into a temporary folder first: openDstFile)
-                    const std::string finalDir =
-                        m_owner->demuxFolder().empty() ? dir : closeDirPath(toNativeSeparators(m_owner->demuxFolder()));
-                    if (!m_owner->sourceSameAs(finalDir + newName.substr(dir.size())).empty())
+                    if (!m_owner->sourceSameAs(finalName(newName)).empty())
                         why = "a source has that name";
                 }
+                if (why.empty() && nameTaken(newName, streamInfo))
+                    why = "another track has that name";
                 // the same name (a gap that rounds to 0 ms, a name that says it already): nothing to rename, and the
                 // file is not deleted under its own name
 #ifdef _WIN32
@@ -774,7 +880,7 @@ bool SingleFileMuxer::close()
             }
             if (streamInfo->m_part > 1)
             {
-                std::string newName = getNewName(streamInfo->m_fileName, streamInfo->m_part);
+                const std::string newName = nextPartName(streamInfo);
                 deleteFile(newName);
                 if (!(dryRun::enabled() && dryRun::rename(streamInfo->m_fileName, newName)) &&
                     rename(streamInfo->m_fileName.c_str(), newName.c_str()) != 0)

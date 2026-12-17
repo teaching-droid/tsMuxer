@@ -49,7 +49,7 @@ class VorbisStreamReader final : public SimplePacketizerReader
     const CodecInfo& getCodecInfo() override;
     const std::string getStreamInfo() override;
     // Demux: the Ogg page header of each packet, the header packets' pages in front of the first.
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
 
    public:

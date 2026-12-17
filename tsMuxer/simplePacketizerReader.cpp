@@ -816,8 +816,63 @@ int64_t SimplePacketizerReader::oneTagBeforeEnd(const uint8_t* const e, const in
     return 0;
 }
 
+// ** A TAG AT THE END OF A CONTAINER'S TRACK IS CHECKED AS ONE AT THE END OF A FILE IS. ** The file source checks the
+// start of each tag it finds from its end (tagChainAtFileEnd): the header an APE tag's flags give it and that its items
+// fill the tag, the "LYRICSBEGIN" of a Lyrics3 v2 tag, the header of an ID3v2 tag. The bytes held were believed on the
+// footer alone, so an APE footer at the end of a track in a transport stream took the bytes it named off the data
+// where the file of the codec alone kept them as sound. The same checks are made here on a tag whose start is held;
+// one that reaches back past the bytes held cannot be checked and is believed as before. e is where the tag ends.
+static bool tagStartHeld(const uint8_t* const e, const int64_t len, const SimplePacketizerReader::EndTagKind kind)
+{
+    const auto le32 = [](const uint8_t* q)
+    {
+        return static_cast<int64_t>(q[0]) | (static_cast<int64_t>(q[1]) << 8) | (static_cast<int64_t>(q[2]) << 16) |
+               (static_cast<int64_t>(q[3]) << 24);
+    };
+    const uint8_t* const start = e - len;
+    switch (kind)
+    {
+    case SimplePacketizerReader::EndTagKind::ape:
+    {
+        const uint8_t* const f = e - 32;
+        const int64_t size = le32(f + 12);
+        const int64_t count = le32(f + 16);
+        if ((static_cast<uint32_t>(le32(f + 20)) & 0x80000000u) != 0 &&
+            (len < size + 32 || memcmp(start, "APETAGEX", 8) != 0 ||
+             (static_cast<uint32_t>(le32(start + 20)) & 0x20000000u) == 0 || le32(start + 12) != size))
+            return false;
+        // the items fill what the footer gives them, as apeItemsFill reads them from the file
+        const uint8_t* pos = e - size;
+        if (count < 0 || count * 10 > size - 32)
+            return false;
+        for (int64_t i = 0; i < count; ++i)
+        {
+            if (f - pos < 10)
+                return false;
+            const int64_t n = (std::min)(static_cast<int64_t>(f - pos), static_cast<int64_t>(8 + 256));
+            const int64_t valueLen = le32(pos);
+            int64_t k = 8;
+            while (k < n && pos[k] >= 0x20 && pos[k] <= 0x7e) ++k;
+            if (k == 8 || k >= n || pos[k] != 0)
+                return false;
+            if (valueLen > f - (pos + k + 1))
+                return false;
+            pos += k + 1 + valueLen;
+        }
+        return pos == f;
+    }
+    case SimplePacketizerReader::EndTagKind::lyrics3v2:
+        return memcmp(start, "LYRICSBEGIN", 11) == 0;
+    case SimplePacketizerReader::EndTagKind::id3v2:
+        return memcmp(start, "ID3", 3) == 0 && start[3] == 4 && memcmp(start + 6, e - 4, 4) == 0;
+    default:
+        return true;
+    }
+}
+
 // The chain of tags that ENDS at end, tag by tag (oneTagBeforeEnd); base is where the bytes held begin and dataLen how
 // far back the data goes. A tag that reaches back past what is held ends the chain: nothing before it can be read.
+// A tag whose start is held and does not check (tagStartHeld) is no tag, and ends the chain in front of it.
 static int64_t tagChainBeforeEnd(const uint8_t* const base, const uint8_t* const end, const int64_t dataLen)
 {
     int64_t total = 0;
@@ -826,11 +881,24 @@ static int64_t tagChainBeforeEnd(const uint8_t* const base, const uint8_t* const
         const int64_t held = (end - base) - total;  // the bytes still held in front of the chain found so far
         if (held < 15)
             return total;
-        const int64_t len = SimplePacketizerReader::oneTagBeforeEnd(end - total, held, dataLen - total);
+        SimplePacketizerReader::EndTagKind kind = SimplePacketizerReader::EndTagKind::id3v1;
+        const int64_t len = SimplePacketizerReader::oneTagBeforeEnd(end - total, held, dataLen - total, &kind);
         if (len <= 0)
+            return total;
+        if (len <= held && !tagStartHeld(end - total, len, kind))
             return total;
         total += len;
     }
+}
+
+// The chain of tags that ends the data given so far, read on the reader's buffer where it reaches further back than
+// the last bytes kept (a whole track given in one block holds a long APE tag whole, and it is checked there)
+static int64_t chainGiven(const std::vector<uint8_t>& tail, const uint8_t* const buffer, const uint8_t* const bufEnd,
+                          const int64_t readBytes)
+{
+    if (buffer != nullptr && bufEnd - buffer > static_cast<int64_t>(tail.size()))
+        return tagChainBeforeEnd(buffer, bufEnd, readBytes);
+    return tail.empty() ? 0 : tagChainBeforeEnd(tail.data(), tail.data() + tail.size(), readBytes);
 }
 
 static bool readFileAt(const File& file, const int64_t pos, uint8_t* const buf, const uint32_t len)
@@ -1017,26 +1085,38 @@ void SimplePacketizerReader::countLostPadding(const uint8_t* from, const uint8_t
     m_tagCredit = credit;
 }
 
-int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
+int SimplePacketizerReader::flushPacket(MediaPacket& avPacket)
 {
-    avPacket.duration = 0;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME;
-    avPacket.codecID = getCodecInfo().codecID;
-    avPacket.codec = this;
+    avPacket.shownDuration = 0;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME;
+    avPacket.codecNumber = getCodecInfo().codecID;
+    avPacket.producer = this;
     int skipBytes = 0;
     int skipBeforeBytes = 0;
-    if (m_needSync && m_tmpBufferLen > 0 &&
-        findFrame(m_tmpBuffer.data(), m_tmpBuffer.data() + m_tmpBufferLen) != m_tmpBuffer.data())
+    if (m_needSync && m_tmpBufferLen > 0)
     {
-        // Held while a frame was being looked for, and no frame begins with them: the end of a
-        // tag or junk after the last frame, or junk and the start of a frame cut off by the end
-        // of the file. None of it is sound, and it used to be written out as a last frame.
-        m_processedBytes += m_tmpBufferLen;
-        m_tmpBufferLen = 0;
-        return 0;
+        // ** THE SEARCH ENDS WHERE THE TAGS ENDING THE DATA BEGIN. ** A frame is looked for in the bytes in front of
+        // them only. The search read on into the tags, and a lone DTS sync word in front of an APE tag was taken for
+        // the start of a frame and said as "the file ends inside a frame, 4 bytes left out", where the same track
+        // without the tag, and the file of the codec alone, find no frame there and say nothing.
+        const int64_t tags = endTagBytes();
+        const int64_t body = m_tmpBufferLen - tags;
+        uint8_t* const frame =
+            findFrame(m_tmpBuffer.data(), m_tmpBuffer.data() + (tags > 0 && body > 0 ? body : m_tmpBufferLen));
+        if (frame != nullptr && (leaveOutBadFrameFound(frame) || leaveOutCutFrameFound(frame)))
+            return 0;
+        if (frame != m_tmpBuffer.data())
+        {
+            // Held while a frame was being looked for, and no frame begins with them: the end of a
+            // tag or junk after the last frame, or junk and the start of a frame cut off by the end
+            // of the file. None of it is sound, and it used to be written out as a last frame.
+            m_processedBytes += m_tmpBufferLen;
+            m_tmpBufferLen = 0;
+            return 0;
+        }
     }
     // ** A FRAME THE END OF THE FILE CUT OFF IS NOT A FRAME. ** What is held here is what readPacket could not send
     // because the frame did not fit, and at the end of the source nothing more comes. It was sent as it was, as the
@@ -1053,10 +1133,61 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
     // stops in the middle of a frame is ordinary. What follows a whole frame without being the start of one, the
     // three zero bytes a DTS file was measured with, is not sound either and is left out without a word, as the
     // junk after the last frame is above.
+    int64_t behind = 0;  // the bytes behind the last whole frame, left out here
     if (m_tmpBufferLen > 0)
     {
         uint8_t* const tail = m_tmpBuffer.data();
         uint8_t* const tailEnd = tail + m_tmpBufferLen;
+        // ** A CUT LAST FRAME ENDS WHERE THE TAGS ENDING THE DATA BEGIN. ** In a container the chain of tags that ends
+        // the data is held here too, behind the cut frame. The frame's header and length were read on into the tags
+        // and the tags were counted as part of it: the two cut bytes of an AC-3 frame in front of an ID3v1 tag were
+        // "E-AC3 (DD+) stream ... 130 bytes left out", the name read from the tag, where the file of the codec alone
+        // says "AC3 stream ... 2 bytes". The cut frame is measured on the bytes in front of the tags only, and the tags
+        // are counted as read. Where only tags are held, or no tags, nothing changes.
+        //
+        // ** AND SO DOES THE CUT PART BEHIND A WHOLE LAST FRAME. ** The part behind a whole frame was measured on to the
+        // end of the data as well: the three bytes of a cut DTS frame in front of an ID3v1 tag gave no header there,
+        // and the bytes and the tag were left out without the line the file of the codec alone gives. The part is
+        // measured in front of the tags, and the tags are counted as read.
+        const int64_t tags = endTagBytes();
+        const int64_t body = m_tmpBufferLen - tags;
+        if (tags > 0 && body > 0)
+        {
+            const int first = wholeFrameSizeAt(tail, tail + body);
+            if (first == NOT_ENOUGH_BUFFER || first > body)
+            {
+                leaveOutCutFrame(body);
+                m_processedBytes += tags;
+                m_tmpBufferLen = 0;
+                return 0;
+            }
+            // Fewer bytes than a header in front of the tags are junk, as they are below without tags: three zero
+            // bytes between the last whole AC-3 frame and an ID3v1 tag were "bad frame detected ... Resync stream".
+            if (body < getHeaderLen())
+            {
+                m_processedBytes += m_tmpBufferLen;
+                m_tmpBufferLen = 0;
+                return 0;
+            }
+            if (first > 0 && first < body)
+            {
+                const int64_t rest = body - first;
+                const int next = wholeFrameSizeAt(tail + first, tail + body);
+                if (next == NOT_ENOUGH_BUFFER || next > rest)
+                {
+                    leaveOutCutFrame(rest);
+                    m_processedBytes += tags;
+                    m_tmpBufferLen = first;
+                    behind = rest + tags;
+                }
+                else if (next == 0)
+                {
+                    m_processedBytes += rest + tags;
+                    m_tmpBufferLen = first;
+                    behind = rest + tags;
+                }
+            }
+        }
         const int whole = wholeFrameSizeAt(tail, tailEnd);
         if (whole == NOT_ENOUGH_BUFFER || whole > m_tmpBufferLen)
         {
@@ -1072,11 +1203,13 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
             {
                 leaveOutCutFrame(rest);
                 m_tmpBufferLen = whole;
+                behind = rest;
             }
             else if (next == 0)
             {
                 m_processedBytes += rest;
                 m_tmpBufferLen = whole;
+                behind = rest;
             }
             // A whole frame behind it as well is not what readPacket leaves here, and is sent as it always was.
         }
@@ -1096,7 +1229,10 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
         const int size =
             decodeFrame(m_tmpBuffer.data(), m_tmpBuffer.data() + m_tmpBufferLen, skipBytes, skipBeforeBytes);
         if (size + skipBytes + skipBeforeBytes <= 0 && size != NOT_ENOUGH_BUFFER)
+        {
+            leaveOutBadLastFrame(behind);
             return 0;
+        }
         // A reader that gives no length above can still size the frame here. One longer than what is left was cut
         // off as well: MPEG audio sizes a frame from its header without asking whether the frame is all there.
         if (size > 0 && size + skipBytes + skipBeforeBytes > m_tmpBufferLen)
@@ -1114,19 +1250,19 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
         m_tmpBufferLen = 0;
         return 0;
     }
-    avPacket.dts = avPacket.pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+    avPacket.decodeTime = avPacket.presentTime = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
     if (m_tmpBufferLen > 0)
     {
-        avPacket.data = m_tmpBuffer.data();
-        avPacket.data += skipBeforeBytes;
-        avPacket.size = static_cast<int>(m_tmpBufferLen) - skipBeforeBytes;
+        avPacket.payload = m_tmpBuffer.data();
+        avPacket.payload += skipBeforeBytes;
+        avPacket.payloadSize = static_cast<int>(m_tmpBufferLen) - skipBeforeBytes;
         if (isPriorityData(&avPacket))
-            avPacket.flags |= AVPacket::PRIORITY_DATA;
+            avPacket.packetFlags |= MediaPacket::PRIORITY_DATA;
         if (isIFrame(&avPacket))
-            avPacket.flags |= AVPacket::IS_IFRAME;  // can be used in split points
+            avPacket.packetFlags |= MediaPacket::IS_IFRAME;  // can be used in split points
     }
     LTRACE(LT_DEBUG, 0, "Processed " << m_frameNum << " " << getCodecInfo().displayName << " frames");
-    m_processedBytes += avPacket.size + skipBytes + skipBeforeBytes;
+    m_processedBytes += avPacket.payloadSize + skipBytes + skipBeforeBytes;
     if (m_tmpBufferLen > 0)
         adjustFrame(avPacket);
     return static_cast<int>(m_tmpBufferLen);
@@ -1135,12 +1271,575 @@ int SimplePacketizerReader::flushPacket(AVPacket& avPacket)
 // The bytes are counted as read, so that a source whose last frame was cut off still counts as read to its end, and
 // the job does not end with "The mux stopped before the source was finished" over an output that has every whole
 // frame. They are not counted as lost either: nothing in the middle of the stream was thrown away.
-void SimplePacketizerReader::leaveOutCutFrame(const int64_t bytes)
+void SimplePacketizerReader::leaveOutCutFrame(const int64_t bytes, const bool named)
 {
+    // ** A CUT FRAME FOUND BEHIND JUNK IS NAMED AS THE STREAM WAS. ** Its header was read by the search and the
+    // decode, past the cut into the bytes behind it: a cut AC-3 frame of two bytes in front of an ID3v1 tag set the
+    // codec to E-AC-3 from the tag, and the line was "E-AC3 (DD+) stream". The name the last frame sent gave is kept.
+    const CodecInfo& info = named && m_sentCodec != nullptr ? *m_sentCodec : getCodecInfo();
     LTRACE(LT_WARN, 2,
-           getCodecInfo().displayName << " stream (track " << m_streamIndex << "): the file ends inside a frame, "
+           info.displayName << " stream (track " << m_streamIndex << "): the file ends inside a frame, "
                                       << bytes << " bytes left out");
     m_processedBytes += bytes;
+}
+
+// ** A DAMAGED LAST FRAME IS A BAD FRAME, AND ITS BYTES ARE READ. ** What is held at the end of the data begins like a
+// frame, and the reader refuses it there, as an AC-3 frame with a wrong check sum that no frame follows
+// (AC3Codec::keepDamagedFrame). It was dropped without a word and without its bytes counted as read: an AC-3 track of
+// ten frames whose last frame was damaged ended the job with "The mux stopped before the source was finished: 90.0
+// percent read", where the same frame in the middle of the track is kept. It is left out as readPacket leaves out a
+// bad frame it steps over: said at its time, its bytes counted as read and, once a frame was found, as lost. Where
+// the sync was lost after a frame was found (m_needSync), readPacket said the line there, and it is not said again.
+// Its lost run ends where the frame ends, in front of the bytes behind it that were left out before (behind).
+void SimplePacketizerReader::leaveOutBadLastFrame(const int64_t behind)
+{
+    if (!m_needSync || !m_everSynced)
+    {
+        const int64_t pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+        LTRACE(LT_INFO, 2,
+               getCodecInfo().displayName << " stream (track " << m_streamIndex << "): bad frame detected at position "
+                                          << floatToTime((double)(pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                                          << ". Resync stream.");
+    }
+    const int64_t bytes = m_tmpBufferLen;
+    const int64_t pad = countPadding(m_tmpBuffer.data(), m_tmpBuffer.data() + bytes);
+    m_processedBytes += bytes;
+    const int64_t paid = m_tagCredit < bytes ? m_tagCredit : bytes;
+    m_tagCredit -= paid;
+    if (m_everSynced)
+    {
+        m_lostBytes += bytes - paid;
+        m_lostPadBytes += (std::min)(pad, bytes - paid);
+        m_lostFrameBytes += bytes - paid - (std::min)(pad, bytes - paid);
+        addRun(m_lostRuns, m_readBytes - behind, bytes - paid);
+        addRun(m_lostFrameRuns, m_readBytes - behind, bytes - paid);
+    }
+    m_tmpBufferLen = 0;
+}
+
+// ** A DAMAGED LAST FRAME BEHIND A BAD FRAME OR JUNK IS LOST, AND SO ARE THE BYTES IN FRONT OF IT. ** Where the reader
+// lost the sync, its search held the data from where the search began, not from the frame it found, when that frame
+// waits for the bytes behind it, as a damaged AC-3 frame does (AC3Codec::keepDamagedFrame). At the end of the data
+// the frame was then not the start of what was held, and all of it was counted as read and nothing as lost: 93 good
+// AC-3 frames, 199 junk bytes and a damaged last frame left out 1735 bytes with no loss line, and a frame whose header
+// does not parse in front of the damaged one gave 867 of the 3072 bytes. Where the frame the search found is whole
+// and decodeFrame refuses it at the end of the data, the bytes in front of it are billed as readPacket bills those in
+// front of a frame its search finds (as lost once a frame was found, the tags they hold not, and what was held back
+// before them as well), and the frame is left out as leaveOutBadLastFrame leaves it out. What is behind it is left out
+// as behind a whole last frame. Anything else held here is left as it was. True where the frame was left out.
+bool SimplePacketizerReader::leaveOutBadFrameFound(uint8_t* const frame)
+{
+    uint8_t* const held = m_tmpBuffer.data();
+    uint8_t* const heldEnd = held + m_tmpBufferLen;
+    if (inEndTags(frame))
+        return false;
+    // the frame is measured on the bytes in front of the chain of tags ending the data only
+    uint8_t* const dataEnd = heldEnd - endTagBytes();
+    const int whole = wholeFrameSizeAt(frame, dataEnd);
+    if (whole <= 0 || whole > dataEnd - frame)
+        return false;
+    // and so is the cut part behind it: one byte of a cut AC-3 frame in front of an ID3v1 tag was measured on into
+    // the tag, found no frame there, and was left out without the line the file of the codec alone gives
+    const int64_t tags = heldEnd - dataEnd;
+    const int64_t rest = dataEnd - (frame + whole);
+    const int next = rest > 0 ? wholeFrameSizeAt(frame + whole, dataEnd) : 0;
+    if (next > 0 && next <= rest)
+        return false;  // a whole frame behind it as well is not what readPacket leaves here
+    int skipBytes = 0;
+    int skipBeforeBytes = 0;
+    const int size = decodeFrame(frame, frame + whole, skipBytes, skipBeforeBytes);
+    if (size == NOT_ENOUGH_BUFFER || size + skipBytes + skipBeforeBytes > 0)
+        return false;
+    billHeldInFront(frame);
+    if (next == NOT_ENOUGH_BUFFER || next > rest)
+        leaveOutCutFrame(rest, true);
+    else
+        m_processedBytes += rest;
+    m_processedBytes += tags;
+    memmove(held, frame, static_cast<size_t>(whole));
+    m_tmpBufferLen = whole;
+    leaveOutBadLastFrame(rest + tags);
+    return true;
+}
+
+// ** A CUT LAST FRAME BEHIND JUNK IS SAID, AND THE JUNK IS LOST. ** Where the search, after the sync was lost, found
+// a frame in the data held at the end that the end of the data cut off, all that was held was left out without a
+// word and nothing was counted as lost: three good AC-3 frames, 199 junk bytes and 640 bytes of a cut last frame left
+// out 839 bytes with "lost 0", where the same cut frame without the junk is said ("the file ends inside a frame").
+// The bytes in front of the frame are billed as leaveOutBadFrameFound bills them, and the frame is left out as a
+// cut last frame. Only once a frame was found, and only where the frame is not the start of what is held (that
+// one is left out further on, as it always was). The readers that take a frame whose header is whole as a frame of
+// that length (AAC, MPEG audio) never hold one here, only one whose header the end cut off, so for them only a frame
+// with its header whole is taken, and AAC with a cut header does not differ from AAC with a whole one (both as in
+// 4.0.0). AC-3, E-AC-3 and DTS hold a cut frame here at any length, the header cut or not, and are said alike for
+// every length of the cut part. True where it was left out.
+bool SimplePacketizerReader::leaveOutCutFrameFound(uint8_t* const frame)
+{
+    uint8_t* const held = m_tmpBuffer.data();
+    uint8_t* const heldEnd = held + m_tmpBufferLen;
+    if (!m_everSynced || frame == held || inEndTags(frame))
+        return false;
+    // The frame ends where the chain of tags ending the data begins: its header and its length are read from the
+    // bytes in front of the tags only, and the tags are not counted as part of it
+    const int64_t tags = endTagBytes();
+    uint8_t* const end = heldEnd - tags;
+    const int codec = getCodecInfo().codecID;
+    const bool holdsCutFrames =
+        codec == CODEC_A_AC3 || codec == CODEC_A_EAC3 || codec == CODEC_A_HDAC3 || codec == CODEC_A_DTS;
+    if (!holdsCutFrames && end - frame < getHeaderLen())
+        return false;
+    const int whole = wholeFrameSizeAt(frame, end);
+    if (whole != NOT_ENOUGH_BUFFER && (whole <= 0 || whole <= end - frame))
+        return false;
+    billHeldInFront(frame);
+    leaveOutCutFrame(end - frame, true);
+    m_processedBytes += tags;
+    m_tmpBufferLen = 0;
+    return true;
+}
+
+// ** A SYNC WORD IN A TAG AT THE END IS NOT A FRAME. ** The chain of tags that ends the data is held here too where the
+// source is a container (in a file of the codec alone it is cut off before reading). A sync word and a header in the
+// text of such a tag, an ID3v1 title holding the bytes 0B 77 for AC-3, was taken for a cut last frame: "the file ends
+// inside a frame, 125 bytes left out" for tag bytes behind a whole stream, and behind junk the lost run reached into
+// the tag. A frame the search found that begins inside that chain is left as before. True where it begins there.
+bool SimplePacketizerReader::inEndTags(const uint8_t* const frame) const
+{
+    const int64_t chain = endTagBytes();
+    return chain > 0 && frame - m_tmpBuffer.data() >= m_tmpBufferLen - chain;
+}
+
+// The bytes of the chain of tags ending the data that lie in the data held at the end
+int64_t SimplePacketizerReader::endTagBytes() const
+{
+    if (m_tail.empty())
+        return 0;
+    const int64_t chain = tagChainBeforeEnd(m_tail.data(), m_tail.data() + m_tail.size(), m_readBytes);
+    return (std::min)((std::max)(chain, int64_t{0}), static_cast<int64_t>(m_tmpBufferLen));
+}
+
+// ** A TAG IS NOT PART OF THE FIRST FRAME EITHER. ** What the reader is given in one go can hold the whole track, and
+// in a container the chain of tags that ends it is held behind the frames. A track that is only the cut start of a
+// frame had the rest of its header read from the tag: two bytes of an AC-3 frame in front of an ID3v1 tag were named
+// "E-AC3 (DD+)" from the letters of the title, where the same track without the tag, and the file of the codec alone,
+// are "AC3". A header is read from the bytes in front of the chain only.
+uint8_t* SimplePacketizerReader::beforeEndTags(uint8_t* const from, uint8_t* const end) const
+{
+    if (!m_lastBlock || m_tail.empty() || from == nullptr || end <= from)
+        return end;
+    const int64_t chain =
+        end == m_bufEnd ? chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes)
+                        : tagChainBeforeEnd(m_tail.data(), m_tail.data() + m_tail.size(), m_readBytes);
+    if (chain <= 0)
+        return end;
+    return chain >= end - from ? from : end - chain;
+}
+
+static int64_t cutLe32(const uint8_t* q)
+{
+    return static_cast<int64_t>(q[0]) | (static_cast<int64_t>(q[1]) << 8) | (static_cast<int64_t>(q[2]) << 16) |
+           (static_cast<int64_t>(q[3]) << 24);
+}
+
+// ** A CHAIN OF TAGS THAT THE END OF A READ BLOCK CUTS IS READ FROM ITS START. ** A transport stream, an M2TS or a
+// Matroska file gives a track in blocks, and the chain of tags behind the last TrueHD unit can begin in one block and
+// end in a later one. The data given then ends inside the chain, and nothing at that end tells it. Such a chain is read
+// forwards, tag by tag, each to where it says it ends: ID3v1 (128 bytes, with the 227 of the enhanced tag in front of
+// it), an APE tag (its header, or only its items, then its footer), Lyrics3 (v2 by its fields, v1 up to its
+// "LYRICSEND") and ID3v2.4 with its footer, the tags the chain is read by from its end (oneTagBeforeEnd). Each must
+// hold what its bytes up to the end of the data say, the first with all the bytes that begin it, and the last must go
+// on past that end. The functions below give -1 where the bytes at p are no such tag, 0 where the end of the data e
+// cuts it, and 1 where it ends in front of e, *len bytes long. first: the tag would begin the chain. *work is what the
+// search may still spend (a step for each item, field or tag, a byte for each byte searched); where it is spent, there
+// is no tag.
+//
+// The items of an APE tag from b on, then its footer. With a header, footerAt is where it puts the footer (from b on)
+// and count how many items it gives; without one (footerAt -1) the footer stands where an item would, and says how
+// many bytes and items are in front of it.
+static int apeItemsCut(const uint8_t* const b, const uint8_t* const e, const int64_t footerAt, const int64_t count,
+                       const bool first, int64_t* const len, int64_t* const work)
+{
+    constexpr int64_t VALUE_MAX = 16 * 1024 * 1024;  // longer than a picture in a tag; the length's last byte is 0
+    const int64_t avail = e - b;
+    int64_t at = 0;
+    int64_t items = 0;
+    for (;;)
+    {
+        if (--*work < 0)
+            return -1;
+        const int64_t r = avail - at;
+        if (r <= 0)
+            return 0;
+        const uint8_t* const q = b + at;
+        const int64_t sig = (std::min)(r, static_cast<int64_t>(8));
+        if (footerAt >= 0 ? at == footerAt : memcmp(q, "APETAGEX", static_cast<size_t>(sig)) == 0)
+        {
+            if (r < 32)  // the end cuts the footer: not as the first tag, whose header must be whole
+                return memcmp(q, "APETAGEX", static_cast<size_t>(sig)) == 0 && !(first && items == 0) ? 0 : -1;
+            const int64_t version = cutLe32(q + 8);
+            const auto flags = static_cast<uint32_t>(cutLe32(q + 20));
+            if (memcmp(q, "APETAGEX", 8) != 0 || (version != 1000 && version != 2000) || (flags & 0x20000000u) != 0 ||
+                ((flags & 0x80000000u) != 0) != (footerAt >= 0) || cutLe32(q + 12) != at + 32 ||
+                cutLe32(q + 16) != items || (footerAt >= 0 && items != count))
+                return -1;
+            *len = at + 32;
+            return 1;
+        }
+        // an item: the length of its value, its flags (of the item kinds only), a key of 2 to 255 printable
+        // characters ended by a zero, and the value
+        if (r < 8)
+        {
+            if ((r > 3 && q[3] != 0) || (r > 4 && q[4] >= 8) || (r > 5 && q[5] != 0) || (r > 6 && q[6] != 0))
+                return -1;
+            return first && items == 0 ? -1 : 0;
+        }
+        const int64_t value = cutLe32(q);
+        if (value >= VALUE_MAX || (cutLe32(q + 4) & ~static_cast<int64_t>(7)) != 0)
+            return -1;
+        int64_t k = 8;
+        while (k < r && k - 8 <= 255 && q[k] >= 0x20 && q[k] <= 0x7e) ++k;
+        if (k - 8 > 255)
+            return -1;
+        if (k >= r)
+            return first && items == 0 ? -1 : 0;
+        if (k - 8 < 2 || q[k] != 0)
+            return -1;
+        ++items;
+        const int64_t next = at + k + 1 + value;
+        if (footerAt >= 0 && (next > footerAt || items > count))
+            return -1;
+        if (next > avail)
+            return 0;
+        at = next;
+    }
+}
+
+// An APE tag with its header: "APETAGEX", version 2.000, the flags of the header (bit 29) and none undefined, the
+// size of the items and the footer, the number of items, eight bytes of zero
+static int apeHeaderCut(const uint8_t* const p, const uint8_t* const e, const bool first, int64_t* const len,
+                        int64_t* const work)
+{
+    const int64_t avail = e - p;
+    if (avail < 32)
+        return !first && memcmp(p, "APETAGEX", static_cast<size_t>((std::min)(avail, static_cast<int64_t>(8)))) == 0
+                   ? 0
+                   : -1;
+    const auto flags = static_cast<uint32_t>(cutLe32(p + 20));
+    const int64_t size = cutLe32(p + 12);
+    const int64_t count = cutLe32(p + 16);
+    if (memcmp(p, "APETAGEX", 8) != 0 || cutLe32(p + 8) != 2000 || (flags & 0x20000000u) == 0 ||
+        (flags & 0x1FFFFFF8u) != 0 || (p[24] | p[25] | p[26] | p[27] | p[28] | p[29] | p[30] | p[31]) != 0 ||
+        size < 32 || count > (1 << 20))
+        return -1;
+    const int rez = apeItemsCut(p + 32, e, size - 32, count, false, len, work);
+    if (rez == 1)
+        *len += 32;
+    return rez;
+}
+
+// ID3v1, "TAG" and the year of digits, spaces or zeros (as oneTagLength reads it), or where plus, the enhanced tag
+// ("TAG+", 227 bytes) that an ID3v1 tag follows: *plus is set where that was read
+static int id3v1Cut(const uint8_t* const p, const uint8_t* const e, const bool first, const bool plusAllowed,
+                    int64_t* const len, bool* const plus)
+{
+    const int64_t avail = e - p;
+    *plus = false;
+    if (avail < 3)
+        return !first && memcmp(p, "TAG", static_cast<size_t>(avail)) == 0 ? 0 : -1;
+    if (memcmp(p, "TAG", 3) != 0)
+        return -1;
+    if (plusAllowed && avail > 3 && p[3] == '+')
+    {
+        if (avail < 227)
+            return 0;
+        if (memcmp(p + 227, "TAG", static_cast<size_t>((std::min)(avail - 227, static_cast<int64_t>(3)))) == 0)
+        {
+            *plus = true;
+            *len = 227;
+            return 1;
+        }
+    }
+    for (int64_t i = 93; i < 97 && i < avail; ++i)
+        if (!(p[i] == 0 || p[i] == ' ' || (p[i] >= '0' && p[i] <= '9')))
+            return -1;
+    if (avail < 128)
+        return 0;
+    *len = 128;
+    return 1;
+}
+
+// Lyrics3: "LYRICSBEGIN", then v2 fields (three capitals, five digits of size, the text) up to six digits of the size
+// so far and "LYRICS200", or v1 text up to "LYRICSEND", in 16384 bytes at most (the bound the forward reading has)
+static int lyrics3Cut(const uint8_t* const p, const uint8_t* const e, const bool first, int64_t* const len,
+                      int64_t* const work)
+{
+    constexpr int64_t LYRICS3_MAX = 16384;
+    const int64_t avail = e - p;
+    if (avail < 11)
+        return !first && memcmp(p, "LYRICSBEGIN", static_cast<size_t>(avail)) == 0 ? 0 : -1;
+    if (memcmp(p, "LYRICSBEGIN", 11) != 0)
+        return -1;
+    const auto isDigit = [](const uint8_t c) { return c >= '0' && c <= '9'; };
+    const auto isUpper = [](const uint8_t c) { return c >= 'A' && c <= 'Z'; };
+    for (int64_t at = 11;;)
+    {
+        if (--*work < 0)
+            return -1;
+        const int64_t r = avail - at;
+        if (r <= 0)
+            return 0;
+        const uint8_t* const q = p + at;
+        bool close = true;
+        for (int64_t i = 0; i < (std::min)(r, static_cast<int64_t>(15)) && close; ++i)
+            close = i < 6 ? isDigit(q[i]) : q[i] == static_cast<uint8_t>("LYRICS200"[i - 6]);
+        if (close)
+        {
+            if (r < 15)
+                return 0;
+            int64_t size = 0;
+            for (int i = 0; i < 6; ++i) size = size * 10 + (q[i] - '0');
+            if (size != at)
+                return -1;
+            *len = at + 15;
+            return 1;
+        }
+        bool field = true;
+        for (int64_t i = 0; i < (std::min)(r, static_cast<int64_t>(8)) && field; ++i)
+            field = i < 3 ? isUpper(q[i]) : isDigit(q[i]);
+        if (!field)
+            break;
+        if (r < 8)
+            return 0;
+        int64_t size = 0;
+        for (int i = 3; i < 8; ++i) size = size * 10 + (q[i] - '0');
+        at += 8 + size;
+    }
+    const int64_t stop = (std::min)(avail, LYRICS3_MAX);
+    *work -= stop;
+    if (*work < 0)
+        return -1;
+    for (int64_t q = 11; q + 9 <= stop; ++q)
+        if (memcmp(p + q, "LYRICSEND", 9) == 0)
+        {
+            *len = q + 9;
+            return 1;
+        }
+    return avail < LYRICS3_MAX ? 0 : -1;
+}
+
+// ID3v2.4 with its footer: "ID3", version 4, the footer flag, a SYNCSAFE size of the frames, the frames as
+// id3v2BodyIsPlausible reads them, and the footer "3DI" with the same size
+static int id3v2Cut(const uint8_t* const p, const uint8_t* const e, const bool first, int64_t* const len,
+                    int64_t* const work)
+{
+    const int64_t avail = e - p;
+    if (avail < 10)
+        return !first && memcmp(p, "ID3", static_cast<size_t>((std::min)(avail, static_cast<int64_t>(3)))) == 0 &&
+                       (avail < 4 || p[3] == 4)
+                   ? 0
+                   : -1;
+    if (memcmp(p, "ID3", 3) != 0 || p[3] != 4 || p[4] == 0xff || (p[5] & 0x10) == 0 ||
+        (p[6] | p[7] | p[8] | p[9]) >= 0x80)
+        return -1;
+    const int64_t tagLen = 20 + ((static_cast<int64_t>(p[6]) << 21) | (static_cast<int64_t>(p[7]) << 14) |
+                                 (static_cast<int64_t>(p[8]) << 7) | static_cast<int64_t>(p[9]));
+    *work -= (std::min)(avail, tagLen) / 10 + 1;  // the frames walked, ten bytes each at least
+    if (*work < 0 || !id3v2BodyIsPlausible(p, e, tagLen))
+        return -1;
+    if (tagLen > avail)
+        return 0;
+    const uint8_t* const f = p + tagLen - 10;
+    if (memcmp(f, "3DI", 3) != 0 || f[3] != 4 || memcmp(f + 6, p + 6, 4) != 0)
+        return -1;
+    *len = tagLen;
+    return 1;
+}
+
+// A chain of tags begins at s that the end of the data, e, cuts. A chain that ends at e is read from its end instead
+// (chainGiven); only an enhanced tag that ends there is not, as its ID3v1 tag is still to come.
+static bool chainCutAt(const uint8_t* const s, const uint8_t* const e, int64_t* const work)
+{
+    const uint8_t* p = s;
+    bool id3v1Next = false;  // an enhanced tag was read, which its ID3v1 tag follows
+    for (;;)
+    {
+        if (p >= e)
+            return id3v1Next;
+        if (--*work < 0)
+            return false;
+        const bool first = p == s;
+        int64_t len = 0;
+        bool plus = false;
+        int rez = -1;
+        if (*p == 'T')
+            rez = id3v1Cut(p, e, first, !id3v1Next, &len, &plus);
+        else if (id3v1Next)
+            return false;
+        else if (*p == 'A')
+            rez = apeHeaderCut(p, e, first, &len, work);
+        else if (*p == 'L')
+            rez = lyrics3Cut(p, e, first, &len, work);
+        else if (*p == 'I')
+            rez = id3v2Cut(p, e, first, &len, work);
+        if (rez < 0 && !id3v1Next && *work >= 0)
+            rez = apeItemsCut(p, e, -1, 0, first, &len, work);  // an APE tag with only its footer begins with its items
+        if (rez <= 0)
+            return rez == 0;
+        p += len;
+        id3v1Next = plus;
+    }
+}
+
+// The first place from "from" on where a chain begins that e cuts (chainCutAt), nullptr where there is none. Only a
+// place that can begin a tag is read: the first letter of one, or the first bytes of an APE item, a length below 16 MB,
+// the flags of the item kinds and a printable first character of its key. The search spends at most work steps (a chain
+// of real tags takes a step for each tag and item in it, a few hundred thousand at most in a block): for data made of
+// tag headers that never end in a chain it gives up, and nothing waits.
+static uint8_t* chainCutIn(uint8_t* const from, const uint8_t* const e, int64_t work)
+{
+    for (uint8_t* p = from; p < e; ++p)
+    {
+        const uint8_t c = *p;
+        if (c != 'T' && c != 'A' && c != 'L' && c != 'I' &&
+            !(e - p >= 11 && p[3] == 0 && p[4] < 8 && p[5] == 0 && p[6] == 0 && p[7] == 0 && p[8] >= 0x20 &&
+              p[8] <= 0x7e))
+            continue;
+        if (chainCutAt(p, e, &work))
+            return p;
+        if (work < 0)
+            return nullptr;
+    }
+    return nullptr;
+}
+
+int64_t SimplePacketizerReader::unitLength(const uint8_t* /*p*/, const uint8_t* /*end*/) const { return 0; }
+
+// ** A CHAIN OF TAGS IS LOOKED FOR BEHIND THE UNITS, NOT INSIDE ONE. ** The bytes inside a TrueHD unit can be those
+// that begin a tag, even a single "A" at the end of the data given, and units that wait for no reason come out late: at
+// the end of the first file of a join, in front of a pause of the track or at an early end, the next block comes much
+// later or never. The units are walked from "from" by the length each gives (unitLength), and a chain is looked for
+// where each begins. Where no whole unit is (a unit the end cuts, or bytes that are none), the bytes up to the end are
+// searched (chainCutIn), from the last two whole units on: the last unit of a track that was cut short says a length
+// that runs into the chain behind it, and the bytes of the chain where that length ends can pass for a unit once. Where
+// the units end where the data ends, no chain is cut, and where the reader cannot tell a unit (unitLength -1: a TrueHD
+// unit before any substream count is known), nothing waits. The walk and the search spend at most four read blocks'
+// worth of steps.
+uint8_t* SimplePacketizerReader::chainCutBehindUnits(uint8_t* const from, uint8_t* const end) const
+{
+    int64_t work = 4 * static_cast<int64_t>(DEFAULT_FILE_BLOCK_SIZE);
+    uint8_t* before = from;  // where the unit in front of the last whole unit walked begins
+    uint8_t* last = from;    // where the last whole unit walked begins
+    unitWalkStart();
+    for (uint8_t* p = from; p < end;)
+    {
+        if (chainCutAt(p, end, &work))
+            return p;
+        if (work < 0)
+            return nullptr;
+        const int64_t len = unitLength(p, end);
+        if (len < 0)
+            return nullptr;
+        if (len == 0 || len > end - p)
+            return chainCutIn(before, end, work);
+        before = last;
+        last = p;
+        p += len;
+    }
+    return nullptr;
+}
+
+// Where the data from..end ends in front of the chain of tags that ends the data given so far, or, before the last
+// block, of a chain that begins in that data behind its units and that its end cuts (chainCutBehindUnits). What was
+// read is kept for the data given: a reader asks at every frame, and the data is searched once.
+uint8_t* SimplePacketizerReader::beforeTagsGiven(uint8_t* const from, uint8_t* const end) const
+{
+    if (end != m_bufEnd || m_tail.empty() || m_buffer == nullptr || from == nullptr || end <= from)
+        return end;
+    if (m_givenBuffer != m_buffer || m_givenEnd != m_bufEnd || m_givenRead != m_readBytes)
+    {
+        m_givenBuffer = m_buffer;
+        m_givenEnd = m_bufEnd;
+        m_givenRead = m_readBytes;
+        m_givenChain = chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes);
+        m_cutFrom = nullptr;
+        m_cutAt = nullptr;
+    }
+    if (m_givenChain > 0)
+        return m_givenChain >= end - from ? from : end - m_givenChain;
+    if (m_lastBlock)
+        return end;
+    if (m_cutFrom == nullptr || from < m_cutFrom || (m_cutAt != nullptr && m_cutAt < from))
+    {
+        m_cutFrom = from;
+        m_cutAt = chainCutBehindUnits(from, end);
+    }
+    return m_cutAt != nullptr ? m_cutAt : end;
+}
+
+// ** THE TAGS THAT END A CONTAINER'S TRACK, CUT OFF AS A FILE CUTS THEM OFF. ** A file of the codec alone has the chain
+// of tags at its end cut off before it is read (tagChainAtFileEnd); from a transport stream or a Matroska file the
+// chain comes to the reader with the frames. For a reader that cannot tell those bytes from its frames at the end, the
+// chain is taken off the data of the last block here, and off the bytes read and the last bytes kept, so that it reads
+// what the file of the codec alone gives it; its bytes are counted as passed, as a tag stepped over is. Only a chain
+// that lies whole in the data held: where the reading went into it already, nothing is taken off.
+//
+// ** A CHAIN LONGER THAN THE LAST BYTES KEPT IS CUT OFF WHOLE. ** An APE tag with a picture in it runs to tens or
+// hundreds of KB, longer than the last bytes kept (m_tail). The chain is read on the data held, where that is longer
+// than the bytes kept (chainGiven), and after the cut the bytes kept are taken anew from in front of the chain.
+void SimplePacketizerReader::cutEndTags()
+{
+    if (!m_lastBlock || m_tail.empty() || m_buffer == nullptr)
+        return;
+    const int64_t chain = chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes);
+    if (chain <= 0 || chain > m_bufEnd - m_buffer)
+        return;
+    // The forward reading credits a chain it stands on as tags (readPacket), and it stood on this one where the units
+    // in front of it waited for this block: that credit goes with the chain, which the file of the codec alone never
+    // reads. Kept, it would take the chain's bytes off the bytes read twice, which the rule that a track of less than
+    // half frames is another codec counts with.
+    const int64_t from = m_readBytes - chain;
+    const int64_t credited = (std::min)(m_creditTo, m_readBytes) - (std::max)(m_creditFrom, from);
+    if (credited > 0)
+    {
+        m_tagBytes -= credited;
+        m_tagCredit = (std::max)(static_cast<int64_t>(0), m_tagCredit - credited);
+        m_creditTo = (std::max)(m_creditFrom, from);
+    }
+    m_bufEnd -= chain;
+    m_processedBytes += chain;
+    m_readBytes -= chain;
+    if (static_cast<size_t>(chain) < m_tail.size())
+        m_tail.resize(m_tail.size() - static_cast<size_t>(chain));
+    else
+        m_tail.assign(m_bufEnd - (std::min)(static_cast<int64_t>(m_bufEnd - m_buffer), static_cast<int64_t>(TAIL_KEEP)),
+                      m_bufEnd);
+}
+
+// The bytes held in front of the frame a search found at the end of the data are billed as readPacket bills those in
+// front of a frame its search finds: counted as read, as lost once a frame was found (the tags they hold not, and
+// what was held back before them as well).
+void SimplePacketizerReader::billHeldInFront(uint8_t* const frame)
+{
+    uint8_t* const held = m_tmpBuffer.data();
+    uint8_t* const heldEnd = held + m_tmpBufferLen;
+    const int64_t region = frame - held;
+    const int64_t pad = countPadding(held, frame);
+    m_processedBytes += region;
+    if (m_everSynced)
+    {
+        const int64_t paid = m_tagCredit < region ? m_tagCredit : region;
+        m_tagCredit -= paid;
+        const int64_t bill = region - paid - tagBytesAt(held + paid, frame);
+        m_lostBytes += bill > 0 ? bill : 0;
+        m_lostPadBytes += (std::min)(pad, bill > 0 ? bill : 0);
+        for (const ByteRun& r : m_pendingRuns) addRun(m_lostRuns, r.to, r.to - r.from);
+        m_pendingRuns.clear();
+        addRun(m_lostRuns, m_readBytes - (heldEnd - frame), bill);
+    }
+    m_lostBytes += m_pendingLost;
+    m_pendingLost = 0;
+    m_lostPadBytes += m_pendingPad;
+    m_pendingPad = 0;
 }
 
 void SimplePacketizerReader::addTimeGap(const int64_t atNs, const int64_t gapNs)
@@ -1637,19 +2336,56 @@ void SimplePacketizerReader::applyTimeGaps()
     }
 }
 
-int SimplePacketizerReader::readPacket(AVPacket& avPacket)
+void SimplePacketizerReader::sayLaterFreq(const int firstFreq, const int freq, const int64_t pts)
+{
+    if (freq == firstFreq || m_laterFreqSaid)
+        return;
+    // A disc carries audio at 48, 96 or 192 kHz only. The rate is checked when the track is added, from its first
+    // frames, so a join whose later file has another rate went onto the disc without a word (AC-3 at 48 kHz, then
+    // 44.1 kHz).
+    if ((V3_flags & BLURAY_OUT) && freq != 48000 && freq != 96000 && freq != 192000)
+    {
+        m_laterFreqSaid = true;
+        LTRACE(LT_WARN, 2,
+               "Warning: track "
+                   << m_streamIndex << " (" << getCodecInfo().displayName << ") changes its sample rate from "
+                   << firstFreq << " to " << freq << " Hz at "
+                   << floatToTime(static_cast<double>(pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                   << ", as a join of files with different rates does. A Blu-ray disc carries audio at 48, 96 "
+                      "or 192 kHz only, and its stream information gives one rate for the track, so a player "
+                      "may not play this part. Convert the audio to 48 kHz before muxing.");
+    }
+    // Every other output, and a disc whose later rate is one a disc has, states one rate for the track as well: the
+    // Matroska header and the descriptor of a TS give the first. Such a join went on without a word. A demux writes
+    // the frames as they are, each with its own rate. Only once a later file of the join has begun: within one file
+    // another rate is a damaged frame or a file of another codec.
+    else if (!m_demuxMode && m_joinSeen)
+    {
+        m_laterFreqSaid = true;
+        LTRACE(LT_WARN, 2,
+               "Warning: track "
+                   << m_streamIndex << " (" << getCodecInfo().displayName << ") changes its sample rate from "
+                   << firstFreq << " to " << freq << " Hz at "
+                   << floatToTime(static_cast<double>(pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                   << ", as a join of files with different rates does. The output gives one rate for the "
+                      "track, the first, so a player may play this part at the wrong speed or not at all. "
+                      "Convert the audio of the joined files to one rate before muxing.");
+    }
+}
+
+int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
 {
     applyTimeGaps();
     do
     {
-        avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-        avPacket.stream_index = m_streamIndex;
-        avPacket.codecID = getCodecInfo().codecID;
-        avPacket.codec = this;
-        avPacket.data = nullptr;
-        avPacket.size = 0;
-        avPacket.duration = 0;
-        avPacket.dts = avPacket.pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+        avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+        avPacket.trackNo = m_streamIndex;
+        avPacket.codecNumber = getCodecInfo().codecID;
+        avPacket.producer = this;
+        avPacket.payload = nullptr;
+        avPacket.payloadSize = 0;
+        avPacket.shownDuration = 0;
+        avPacket.decodeTime = avPacket.presentTime = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
         assert(m_curPos <= m_bufEnd);
         if (m_curPos == m_bufEnd)
             return NEED_MORE_DATA;
@@ -1887,7 +2623,7 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
             m_needSync = false;
         }
         applyTimeJumps();
-        avPacket.dts = avPacket.pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+        avPacket.decodeTime = avPacket.presentTime = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
         if (m_bufEnd - m_curPos < getHeaderLen())
         {
             memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
@@ -1910,13 +2646,75 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
         }
         if (frameLen + skipBytes + skipBeforeBytes <= 0)
         {
-            LTRACE(LT_INFO, 2,
-                   getCodecInfo().displayName
-                       << " stream (track " << m_streamIndex << "): bad frame detected at position "
-                       << floatToTime((double)(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                       << ". Resync stream.");
+            // ** THE TAGS THAT END THE DATA ARE NOT A BAD FRAME. ** In a container the chain of tags behind the last
+            // whole frame is read here as the next frame, and an ID3v1 or APE tag behind whole AC-3 or DTS frames
+            // was "bad frame detected ... Resync stream", where the file of the codec alone says nothing. The tags
+            // are stepped over as before, without the line. Fewer bytes than a header in front of them are held for
+            // flushPacket, which leaves them out without a word as the file of the codec alone does at its end: the
+            // search for the next frame stepped one byte past a sync word in them and counted that byte as lost.
+            const int64_t junk = beforeEndTags(m_curPos, m_bufEnd) - m_curPos;
+            if (m_lastBlock && junk > 0 && junk < getHeaderLen())
+            {
+                memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
+                m_tmpBufferLen = m_bufEnd - m_curPos;
+                m_curPos = m_bufEnd;
+                return NEED_MORE_DATA;
+            }
+            // ** BUT A FRAME THAT TOOK TAG BYTES IS SAID. ** Where the read block ended inside that chain, the frame in
+            // front of it was read on into the tag and sent before the chain could be seen; the line is the only sign
+            // of the tag bytes in that frame, and is said as before.
+            //
+            // ** AND TAGS GIVEN BEFORE THE LAST BLOCK WAIT FOR IT. ** A transport stream gives its frames and the tags
+            // behind them in a block that is not the last: the tags were read there as a bad frame and said, where the
+            // file of the codec alone says nothing (MPEG audio behind any tag, AAC and MP3 behind a long APE tag). What
+            // lies in a chain of tags at the end of the data given so far waits for the next block, as a frame that
+            // reaches into one does (below).
+            const int64_t chain = chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes);
+            if (!m_lastBlock && chain > 0 && chain >= m_bufEnd - m_curPos &&
+                m_bufEnd - m_curPos <= DEFAULT_FILE_BLOCK_SIZE)
+            {
+                memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
+                m_tmpBufferLen = m_bufEnd - m_curPos;
+                m_curPos = m_bufEnd;
+                return NEED_MORE_DATA;
+            }
+            const bool tookTags =
+                m_lastBlock && chain > m_bufEnd - m_curPos && m_lastFrameEnd > m_readBytes - chain;
+            if (!m_lastBlock || junk >= getHeaderLen() || tookTags)
+                LTRACE(LT_INFO, 2,
+                       getCodecInfo().displayName
+                           << " stream (track " << m_streamIndex << "): bad frame detected at position "
+                           << floatToTime((double)(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                           << ". Resync stream.");
             m_needSync = true;
             return 0;
+        }
+        // A frame that reaches into the tags that end the data is a frame the end of the data cut off, with the tag
+        // bytes read as the rest of it. It is held for flushPacket, which leaves it out and says so, as the file of
+        // the codec alone does. Only where flushPacket can measure the frame (wholeFrameSizeAt): TrueHD gives no
+        // length there, and its reader itself waits in front of the tags (MLPStreamReader::decodeFrame).
+        //
+        // ** AND IT WAITS FOR THE END OF THE DATA. ** A transport stream or a Matroska file gives the frames in a block
+        // that is not the last, and an empty last block after it. A cut frame whose cut part and the tag bytes behind
+        // it reach its length was sent from that block before the end of the data was known: a 40 KB APE tag behind
+        // a cut AAC frame gave a false frame of cut sound and tag bytes and "bad frame detected", where the file of
+        // the codec alone says "the file ends inside a frame". A frame that reaches into a chain of tags at the end of
+        // the data given so far waits for the next block: more data shows the bytes were no tags, the end of the data
+        // that they were. Not for more than a read block.
+        {
+            const int64_t chain = chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes);
+            uint8_t* const tags = chain <= 0                       ? m_bufEnd
+                                  : chain >= m_bufEnd - m_curPos ? m_curPos
+                                                                 : m_bufEnd - chain;
+            if (tags < m_bufEnd && m_curPos < tags && frameLen + skipBytes + skipBeforeBytes > tags - m_curPos &&
+                wholeFrameSizeAt(m_curPos, tags) != 0 &&
+                (m_lastBlock || m_bufEnd - m_curPos <= DEFAULT_FILE_BLOCK_SIZE))
+            {
+                memmove(m_tmpBuffer.data(), m_curPos, m_bufEnd - m_curPos);
+                m_tmpBufferLen = m_bufEnd - m_curPos;
+                m_curPos = m_bufEnd;
+                return NEED_MORE_DATA;
+            }
         }
         if (m_bufEnd - m_curPos < frameLen + skipBytes + skipBeforeBytes)
         {
@@ -1925,52 +2723,31 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
             m_curPos = m_bufEnd;
             return NEED_MORE_DATA;
         }
-        avPacket.data = m_curPos;
-        avPacket.data += skipBeforeBytes;
+        avPacket.payload = m_curPos;
+        avPacket.payload += skipBeforeBytes;
         if (frameLen > getMaxFrameSize())
             THROW(ERR_AV_FRAME_TOO_LARGE, "AV frame too large (" << frameLen << " bytes). Increase AV buffer.")
-        avPacket.size = frameLen;
+        avPacket.payloadSize = frameLen;
         if (isPriorityData(&avPacket))
-            avPacket.flags |= AVPacket::PRIORITY_DATA;
+            avPacket.packetFlags |= MediaPacket::PRIORITY_DATA;
         if (isIFrame(&avPacket))
-            avPacket.flags |= AVPacket::IS_IFRAME;  // can be used in split points
+            avPacket.packetFlags |= MediaPacket::IS_IFRAME;  // can be used in split points
 
-        // A disc carries audio at 48, 96 or 192 kHz only. The rate is checked when the track is added, from its first
-        // frames, so a join whose later file has another rate went onto the disc without a word (AC-3 at 48 kHz, then
-        // 44.1 kHz).
+        // ** A LATER FILE OF A JOIN OF TRANSPORT STREAMS OR MATROSKA FILES IS ONE TOO. ** Where it begins, the demuxer
+        // says by the byte (addJoinStart). It was not taken for a later file, so the warning of a later file of another
+        // rate came for a join of elementary streams only: a join of M2TS clips at 96 and 48 kHz said nothing.
+        for (const int64_t frameByte = m_readBytes - (m_bufEnd - m_curPos);
+             !m_joinBytes.empty() && m_joinBytes.front() <= frameByte;)
+        {
+            m_joinSeen = true;
+            m_joinBytes.erase(m_joinBytes.begin());
+        }
         if (const int freq = getFreq(); freq > 0)
         {
             if (m_firstFreq == 0)
                 m_firstFreq = freq;
-            else if (freq != m_firstFreq && !m_laterFreqSaid && (V3_flags & BLURAY_OUT) && freq != 48000 &&
-                     freq != 96000 && freq != 192000)
-            {
-                m_laterFreqSaid = true;
-                LTRACE(LT_WARN, 2,
-                       "Warning: track "
-                           << m_streamIndex << " (" << getCodecInfo().displayName << ") changes its sample rate from "
-                           << m_firstFreq << " to " << freq << " Hz at "
-                           << floatToTime(static_cast<double>(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                           << ", as a join of files with different rates does. A Blu-ray disc carries audio at 48, 96 "
-                              "or 192 kHz only, and its stream information gives one rate for the track, so a player "
-                              "may not play this part. Convert the audio to 48 kHz before muxing.");
-            }
-            // Every other output, and a disc whose later rate is one a disc has, states one rate for the track as well:
-            // the Matroska header and the descriptor of a TS give the first. Such a join went on without a word. A
-            // demux writes the frames as they are, each with its own rate. Only once a later file of the join has
-            // begun: within one file another rate is a damaged frame or a file of another codec.
-            else if (freq != m_firstFreq && !m_laterFreqSaid && !m_demuxMode && m_joinSeen)
-            {
-                m_laterFreqSaid = true;
-                LTRACE(LT_WARN, 2,
-                       "Warning: track "
-                           << m_streamIndex << " (" << getCodecInfo().displayName << ") changes its sample rate from "
-                           << m_firstFreq << " to " << freq << " Hz at "
-                           << floatToTime(static_cast<double>(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                           << ", as a join of files with different rates does. The output gives one rate for the "
-                              "track, the first, so a player may play this part at the wrong speed or not at all. "
-                              "Convert the audio of the joined files to one rate before muxing.");
-            }
+            else
+                sayLaterFreq(m_firstFreq, freq, avPacket.presentTime);
         }
 
         if (m_halfFrameLen == 0.0)
@@ -1978,9 +2755,10 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
         const double frameStep = getFrameDuration();
         m_curPts += frameStep;
         int64_t nextDts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
-        avPacket.duration = nextDts - avPacket.dts;
+        avPacket.shownDuration = nextDts - avPacket.decodeTime;
         // doMplsCorrection();
         m_frameNum++;
+        m_sentCodec = &getCodecInfo();
         const int taken = frameLen + skipBytes + skipBeforeBytes;
         m_frameBytes += taken;
         noteRun(m_frameRuns, m_curPos + taken, taken);
@@ -2001,11 +2779,11 @@ int SimplePacketizerReader::readPacket(AVPacket& avPacket)
         {
             if (/*m_demuxMode && */ m_mplsOffset > m_halfFrameLen)
             {  // overlap frame detected. skip frame
-                if (avPacket.duration)
+                if (avPacket.shownDuration)
                     LTRACE(LT_INFO, 2,
                            getCodecInfo().displayName
                                << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
-                               << floatToTime((double)(avPacket.pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                               << floatToTime((double)(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
                                << ". Remove frame.");
                 m_mplsOffset -= getFrameDuration();
                 m_curPts -= getFrameDuration();

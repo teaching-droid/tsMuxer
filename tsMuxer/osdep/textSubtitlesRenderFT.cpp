@@ -479,10 +479,10 @@ struct Rect
 
     void Include(const Vec2& r)
     {
-        xmin = FFMIN(xmin, r.x);
-        ymin = FFMIN(ymin, r.y);
-        xmax = FFMAX(xmax, r.x);
-        ymax = FFMAX(ymax, r.y);
+        xmin = smallerOf(xmin, r.x);
+        ymin = smallerOf(ymin, r.y);
+        xmax = largerOf(xmax, r.x);
+        ymax = largerOf(ymax, r.y);
     }
 
     int Width() const { return xmax - xmin + 1; }
@@ -671,7 +671,7 @@ void RenderGlyph(const FT_Library& library, const uint32_t ch, const FT_Face& fa
                         dst->g = static_cast<uint8_t>(static_cast<float>(dst->g + (src.g - dst->g) * src.a) / 255.0f);
                         dst->b = static_cast<uint8_t>(static_cast<float>(dst->b + (src.b - dst->b) * src.a) / 255.0f);
                         if (fontCol.a == 255)
-                            dst->a = FFMIN(255, dst->a + src.a);
+                            dst->a = smallerOf(255, dst->a + src.a);
                         else
                             dst->a = static_cast<uint8_t>(src.a + dst->a * (255 - src.a) / 255);
                     }

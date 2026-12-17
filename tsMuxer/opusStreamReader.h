@@ -53,8 +53,8 @@ class OpusStreamReader final : public SimplePacketizerReader
     // block). At each joint the end padding of the file before and the pre-skip of the file after add up to samples
     // that are not sound; whole packets of them are left out (readPacket).
     void setJoinEndPadding(std::vector<int64_t> nanoseconds) { m_joinEndPadNs = std::move(nanoseconds); }
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     // The track is written to a transport stream: the times of its packets are those of the sound they hold, less
     // what is trimmed in the access units before (timeForTs)
     void setTsTiming(const bool on) { m_tsTiming = on; }
@@ -80,7 +80,7 @@ class OpusStreamReader final : public SimplePacketizerReader
     const CodecInfo& getCodecInfo() override;
     const std::string getStreamInfo() override;
     void setTestMode(bool value) override { m_testMode = value; }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
 
    private:
@@ -116,8 +116,8 @@ class OpusStreamReader final : public SimplePacketizerReader
     bool m_tsTiming = false;      // setTsTiming
     int m_timedTrimLeft = -1;     // timeForTs: the pre-skip not yet counted; -1 before the first packet
     int m_timedTrim = 0;          // timeForTs: the samples trimmed in the packets so far
-    int readJoinedPacket(AVPacket& avPacket);
-    void timeForTs(AVPacket& avPacket);
+    int readJoinedPacket(MediaPacket& avPacket);
+    void timeForTs(MediaPacket& avPacket);
     int64_t m_joinLeftOutNs = 0;  // the packets left out at the joints so far, in nanoseconds
     int m_startTrimLeft = -1;     // the pre-skip still to be trimmed in a transport stream; -1 before the first packet
 

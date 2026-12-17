@@ -51,7 +51,8 @@ class MovDemuxer final : public IOContextDemuxer
         return (ns >= 0 ? ns + 500000 : ns - 500000) / 1000000;
     }
     double getTrackFps(uint32_t trackId) override;
-    static int readPacket(AVPacket&) { return 0; }
+    bool getTrackSteps(uint32_t trackId, TrackSteps& steps) override;
+    static int readPacket(MediaPacket&) { return 0; }
     void setFileIterator(FileNameIterator* itr) override;
     [[nodiscard]] bool isPidFilterSupported() const override { return true; }
     [[nodiscard]] int64_t getFileDurationNano() const override;
@@ -59,50 +60,92 @@ class MovDemuxer final : public IOContextDemuxer
     // where the cues of text track pid start against the first picture, in ns, as a sound track does (soundOffsetNs):
     // its start against the first video track, less what its edit list skips, plus the pictures before a cut
     [[nodiscard]] int64_t textStartNs(const int32_t pid) const { return soundOffsetNs(pid - 1); }
-    // Where the open file of a join starts: the pictures of the files before it, as the video reader times them (the
-    // text reader moves its cues by it as well)
-    [[nodiscard]] int64_t joinStartNs() const { return m_joinStartNs; }
+    // Where the open file of a join starts: the pictures of the files before it, as the video reader times them, or
+    // their sound in files without video (the text reader moves its cues by it as well, so the text of a file stays
+    // with its sound); in a join of text alone, where the file of a video join at its place starts (setJoinStarts)
+    [[nodiscard]] int64_t joinStartNs() const
+    {
+        return static_cast<size_t>(m_joinPart) < m_joinStartsNs.size() ? m_joinStartsNs[m_joinPart] : m_partStartNs;
+    }
+    // Where each file of a join of text tracks alone starts, in ns: as the video files joined beside it
+    // (METADemuxer::placeJoinedSubtitles)
+    void setJoinStarts(std::vector<int64_t> ns) { m_joinStartsNs = std::move(ns); }
+    // Where the file after the open one starts, in ns: where the pictures of the open file end, or its sound in a file
+    // without video, or its text in a file of text alone, or in a join of text alone where the next video file starts
+    // (setJoinStarts); -1 for the last file
+    [[nodiscard]] int64_t nextJoinStartNs() const;
+    // What ends the open file of a join where the next file starts (nextJoinStartNs): its pictures, those of the video
+    // file at its place (setJoinStarts), its sound, or its text
+    enum class JoinEnd
+    {
+        Pictures,
+        PlacedPictures,
+        Sound,
+        Text
+    };
+    [[nodiscard]] JoinEnd nextJoinBy() const;
+    // Whether the files of the join are placed as the video files joined beside them (setJoinStarts)
+    [[nodiscard]] bool joinPlaced() const { return !m_joinStartsNs.empty(); }
+    // Whether the open file has a sound track
+    [[nodiscard]] bool hasSound() const;
     // How long the pictures of the open file last as the video reader times them, one usual picture length each; -1
     // for a file without video
     [[nodiscard]] int64_t videoLengthNs() const;
+    // Whether track pid is WebVTT (wvtt), and then its WebVTT header, the file up to its first cue (the vttC box)
+    bool wvttCopySource(int pid, std::vector<uint8_t>& header) const;
+    // Why WebVTT track pid does not fit in memory in its own form (setWvttCopy): its samples come to more bytes, or
+    // hold more cues, than that form keeps; empty where it fits. The track's samples are read to count its cues.
+    std::string wvttCopyOverLimit(int pid);
+    // The chunks of track trackIndex (from 0) as the demux reads them: where each starts in the file and the bytes
+    // handed to the track's reader (up to the next chunk of any track or the end of its mdat, or where the samples of
+    // the chunk end by its track's tables if that comes first, and no further than the file)
+    [[nodiscard]] std::vector<std::pair<int64_t, int64_t>> chunkSpans(int trackIndex) const;
+    // From now on, and in every later file of a join, hand the WebVTT track on as the records of a copied Matroska
+    // text track, in WebM's form for webm
+    void setWvttCopy(int pid, bool webm);
 
    private:
-    struct MOVAtom
+    // A box: its type (the four letters, the first in the lowest byte), where its payload starts and how long the
+    // payload is (negative where its header reaches past the end of its parent)
+    struct BoxHeader
     {
-        MOVAtom() : type(0), offset(0), size(0) {}
-        MOVAtom(const uint32_t _type, const int64_t _offset, const int64_t _size)
-            : type(_type), offset(_offset), size(_size)
+        uint32_t type = 0;
+        int64_t offset = 0;
+        int64_t size = 0;
+        BoxHeader() = default;
+        BoxHeader(const uint32_t boxType, const int64_t payloadAt, const int64_t payloadSize)
+            : type(boxType), offset(payloadAt), size(payloadSize)
         {
         }
-        uint32_t type;
-        int64_t offset;
-        int64_t size;  // total size (excluding the size and type fields)
     };
 
-    struct MOVFragment
+    // The defaults of a fragmented track (trex)
+    struct TrackExtends
     {
-        int track_id;
-        int64_t base_data_offset;
-        int64_t moof_offset;     // where the next track fragment's data begins when its header names no base
-        int64_t moof_start = 0;  // where the moof box begins
-        int runs = 0;            // track runs read in the current track fragment
-        unsigned stsd_id;
-        unsigned duration;
-        unsigned size;
-        unsigned flags;
+        uint32_t trackId = 0;
+        uint32_t descIndex = 0;
+        uint32_t duration = 0;
+        uint32_t size = 0;
+        uint32_t flags = 0;
     };
 
-    struct MOVTrackExt
+    // The track fragment being read (tfhd) and the moof around it
+    struct FragmentState
     {
-        int track_id;
-        unsigned stsd_id;
-        unsigned duration;
-        unsigned size;
-        unsigned flags;
+        int track_id = 0;        // the track's place (1-based), 0 for none
+        int64_t base = 0;        // where the data of its runs is counted from
+        int64_t moofStart = 0;   // where the moof starts
+        int64_t nextData = 0;    // where the data of the next run starts: after the last run read, or the moof
+        uint32_t descIndex = 0;  // the sample description its samples use (1-based)
+        uint32_t duration = 0;   // the default sample duration
+        uint32_t size = 0;       // the default sample size
+        uint32_t flags = 0;      // the default sample flags
+        bool firstRun = false;   // no run read since the tfhd
     };
 
-    int found_moov;  // when both 'moov' and 'mdat' sections has been found
-    bool found_moof;
+    int m_moovFound;    // a moov was read in the open file
+    int m_itunesStyle;  // an ilst is being read: its items are iTunes style data boxes
+    bool m_moofFound;
     int64_t m_mdat_pos;
     int64_t m_mdat_size;
     int64_t m_fileSize;
@@ -112,6 +155,7 @@ class MovDemuxer final : public IOContextDemuxer
     int m_joinPart = 0;  // which file of a join is open: 0 the first
     // where the open file of a join starts (joinStartNs)
     int64_t m_joinStartNs = 0;
+    std::vector<int64_t> m_joinStartsNs;  // setJoinStarts
     // where the open file starts in a join for its cut-off (--cut-end): as m_joinStartNs, and by its sound where it
     // has no video
     int64_t m_partStartNs = 0;
@@ -136,6 +180,8 @@ class MovDemuxer final : public IOContextDemuxer
     std::map<int, JoinAudio> m_joinAudio;
     [[nodiscard]] int64_t soundOffsetNs(int index) const;
     [[nodiscard]] int64_t partVideoNs(int audioIndex) const;
+    [[nodiscard]] int64_t partSoundNs() const;
+    [[nodiscard]] int64_t partTextNs() const;
     void accountJoinPart();
     void dropJoinPriming();
     std::vector<std::pair<int64_t, int64_t>> takeTimeGaps(int pid) override;
@@ -151,9 +197,18 @@ class MovDemuxer final : public IOContextDemuxer
         m_nextCueStarts[pid].emplace_back(ms, nextMs);
     }
     std::vector<std::pair<int64_t, int64_t>> takeNextCueStarts(int pid) override;
+    // Where the next file of a join plays, in ms, for the drawn text of track pid: no subtitle of a later file starts
+    // before it (SRTStreamReader::addJoint); taken out once asked for
+    void addJoint(const int pid, const int64_t ms) { m_joints[pid].push_back(ms); }
+    std::vector<int64_t> takeJoints(int pid);
 
    private:
+    std::map<int, std::vector<int64_t>> m_joints;  // by track, see takeJoints
     std::vector<std::pair<int64_t, int64_t>> topLevelMdats() const;
+    std::map<int, bool> m_wvttCopy;                     // setWvttCopy's tracks, true for the WebM form
+    std::map<int, std::vector<uint8_t>> m_wvttHeaders;  // the header of each, from the first file of a join
+    std::set<int> m_wvttWebmHeaderWarned;               // the WebM form: a header left out was said
+    void applyWvttCopy();
     uint32_t m_timescale;
     // Where each track starts on the movie's timeline, in ns: its leading empty edits, or without an edit list the
     // composition time of its first sample, a fragmented track's first tfdt, and a start offset written as a long
@@ -167,6 +222,8 @@ class MovDemuxer final : public IOContextDemuxer
     // its samples (the kind, the time), and the samples whose lengths make a clean hole, with the length of the
     // pictures around it
     void pictureHoles();
+    void keepSourceTimes(int pid) override;
+    void noteTableTimes(int pid);
     void holeRun(int trackIndex);
     std::map<int, std::map<size_t, std::pair<int64_t, int64_t>>> m_holeMarks;
     std::map<int, std::map<size_t, int64_t>> m_holeSamples;
@@ -175,7 +232,7 @@ class MovDemuxer final : public IOContextDemuxer
     void fragmentHoles();
     void fragmentRun(int trackIndex, size_t chunk);
     [[nodiscard]] bool keepsFragmentTimes(int index) const;
-    static bool takesLossMarks(const struct MOVStreamContext* st);
+    static bool takesLossMarks(const struct MovTrack* st);
     std::map<int, int64_t> m_handedBytes;  // the bytes handed on for a track with a lost fragment or a hole so far
     std::map<int, size_t> m_runsHanded;    // its chunks handed on so far
     struct RunAt
@@ -184,8 +241,8 @@ class MovDemuxer final : public IOContextDemuxer
     };
     std::map<int, RunAt> m_runBefore;
     std::map<int, std::vector<TimeJump>> m_lossJumps;  // by track, see takeTimeJumps
-    std::map<int32_t, int64_t> m_emptyEditUnits;       // leading empty edits per track, in movie units (mov_read_elst)
-    std::map<int32_t, int64_t> m_editMediaTime;        // where a track's first edit starts in its media (mov_read_elst)
+    std::map<int32_t, int64_t> m_emptyEditUnits;       // leading empty edits per track, in movie units (readElst)
+    std::map<int32_t, int64_t> m_editMediaTime;        // where a track's first edit starts in its media (readElst)
     std::map<int32_t, int64_t> m_editDuration;         // how long that edit plays, in the movie's time scale
     std::map<int32_t, int64_t> m_codecDelayNs;         // an audio track's edit list start, as CodecDelay for Matroska
     int64_t m_videoLeadNs = 0;     // what the first video track's edit list skips beyond its first composition offset
@@ -195,18 +252,30 @@ class MovDemuxer final : public IOContextDemuxer
     std::map<int32_t, int64_t> m_firstTfdt;
     std::map<int32_t, int64_t> m_firstCompositionOffset;
     std::map<int32_t, int64_t> m_videoMediaTime;
-    int64_t m_countOnlySamples = 0;  // the samples of the open file's runs without fields of their own (mov_read_trun)
-    int m_boxDepth = 0;              // how deep mov_read_default is in the boxes
+    int64_t m_countOnlySamples = 0;  // the samples of the open file's runs without fields of their own (readTrun)
+    int m_boxDepth = 0;              // how deep readChildBoxes is in the boxes
     // the edits that play something, per track: their duration in movie units and their start in media units
     std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> m_playedEdits;
-    int mov_read_tfdt(MOVAtom atom);
+    int readTfdt(BoxHeader atom);
     void fragmentStartDelays();
+    // The steps at the end of each moov (endOfMoov runs them in order)
+    void endOfMoov();
+    void dropFarEdits();
+    void applyLeadingDelays();
+    void warnPlayedParts();
+    void applyEditMediaTimes();
+    void findVideoLead();
+    void applyEditDurations();
+    void startsWithoutEditList();
+    // The end-of-file check of the samples of a fragment run
+    [[nodiscard]] bool cutOffNotChecked() const;
+    void runSampleCutOff(const struct MovTrack* sc, int64_t offset, unsigned sampleSize, bool& cutNoted);
     // List<chunk offset, chunk size>
     std::vector<std::pair<int64_t, int64_t>> m_mdat_data;
     // The size of the chunk of a fragmented file at offset (from the first mdat at mdatPos) whose successor is at next.
     [[nodiscard]] int fragmentChunkSize(int64_t mdatPos, int64_t offset, int64_t next, bool last) const;
-    int itunes_metadata;  ///< metadata are itunes style
-    int64_t moof_offset;
+    FragmentState fragment;
+    int64_t nextDataPos;
     std::map<std::string, std::string> metaData;
     // Metadata a Matroska output can carry (getTitle, getChapters, getPassThroughAttachments, the track names)
     std::vector<AVChapter> m_chplChapters;    // Nero chapters (udta/chpl)
@@ -215,22 +284,21 @@ class MovDemuxer final : public IOContextDemuxer
     uint32_t m_coverType = 0;                 // its data type: 13 JPEG, 14 PNG, 27 BMP
     bool m_inIlst = false;
     bool m_inTrak = false;  // a udta string inside a trak names that track, not the movie
-    int mov_read_meta(MOVAtom atom);
-    int mov_read_ilst(MOVAtom atom);
-    int mov_read_covr(MOVAtom atom);
-    int mov_read_chpl(MOVAtom atom);
-    int mov_read_tref_chap(MOVAtom atom);
-    int mov_read_colour(MOVAtom atom);  // colr, mdcv, clli, CoLL and pasp of a video sample entry
+    int readMeta(BoxHeader atom);
+    int readIlst(BoxHeader atom);
+    int readCovr(BoxHeader atom);
+    int readChpl(BoxHeader atom);
+    int readTrefChap(BoxHeader atom);
+    int readColour(BoxHeader atom);  // colr, mdcv, clli, CoLL and pasp of a video sample entry
     std::vector<AVChapter> chapterTrackChapters() const;
-    MOVFragment fragment;  ///< current fragment in moof atom
-    std::vector<MOVTrackExt> trex_data;
+    std::vector<TrackExtends> m_trackExtends;
     int64_t fileDuration;
-    int isom;
+    int m_isomBrand;
     std::vector<std::pair<int64_t, int64_t>> chunks;
     // The size of each chunk of `chunks` by its own track's tables (stsc and stsz), or -1 where they do not say.
     std::vector<int64_t> m_chunkBytes;
     size_t m_curChunk;
-    AVPacket m_deliveredPacket;
+    MediaPacket m_deliveredPacket;
     std::vector<uint8_t> m_tmpChunkBuffer;
     bool m_firstDemux;
     bool m_filtersFlushed = false;  // the filters were told that the file has ended (SubTrackFilter::flush)
@@ -246,47 +314,49 @@ class MovDemuxer final : public IOContextDemuxer
     void buildIndex();
     void takeFreshReader();
     void seekOnFreshReader(int64_t pos);
-    int ParseTableEntry(MOVAtom atom);
+    // The box walk
+    bool m_walkStopped = false;  // the header walk has read what it needs
+    int64_t m_boxLimit = 0;      // the end of the data the boxes are read from (the file, or an unpacked header)
+    void skipBoxRest(int64_t end);
+    void stepBackTo(const BoxHeader& box, int64_t end);
+    [[nodiscard]] bool headerWalkDone(int64_t boxEnd) const;
+    int readBox(const BoxHeader& box);
+    [[nodiscard]] struct MovTrack* latestTrack() const;
     // The bytes of a box not read yet. A table of a damaged file names more entries than its box holds, up to 2^32,
     // which were asked for in memory or read one by one far past the box: no table is longer than its box.
-    [[nodiscard]] int64_t atomLeft(const MOVAtom& atom) const { return atom.size - (m_processedBytes - atom.offset); }
-    int mov_read_default(MOVAtom atom);
-    int mov_read_extradata(MOVAtom atom);
-    int mov_read_mdat(MOVAtom atom);
-    int mov_read_stss(MOVAtom atom);
-    int mov_read_stsz(MOVAtom atom);
-    int mov_read_stts(MOVAtom atom);
-    int mov_read_tkhd(MOVAtom atom);
-    int mov_read_tfhd(MOVAtom atom);
-    int mov_read_trak(MOVAtom atom);
-    int mov_read_trex(MOVAtom atom);
-    int mov_read_trkn(MOVAtom atom);
-    int mov_read_trun(MOVAtom atom);
-    int mov_read_wide(MOVAtom atom);
-    int mov_read_cmov(MOVAtom atom);
-    int mov_read_udta_string(MOVAtom atom);
-    int mov_read_moof(MOVAtom atom);
-    int mov_read_moov(MOVAtom atom);
-    int mov_read_mvhd(MOVAtom atom);
-    int mov_read_mdhd(MOVAtom atom);
-    int mov_read_stsd(MOVAtom atom);
-    int mov_read_stco(MOVAtom atom);
-    int mov_read_glbl(MOVAtom atom);
-    int mov_read_vvcc(MOVAtom atom);
-    int mov_read_ftyp(MOVAtom atom);
-    int mov_read_hdlr(MOVAtom atom);
-    int mov_read_esds(MOVAtom atom);
-    int mov_read_dref(MOVAtom atom);
-    int mov_read_stsc(MOVAtom atom);
-    int mov_read_wave(MOVAtom atom);
-    int mov_read_ctts(MOVAtom atom);
-    int mov_read_elst(MOVAtom atom);
-
-    // int mov_read_enda(MOVAtom atom);
-    // int mov_read_ilst(MOVAtom atom);
-    // int mov_read_meta(MOVAtom atom);
-    // int mov_read_pasp(MOVAtom atom);
-    int mp4_read_descr(int* tag);
+    [[nodiscard]] int64_t atomLeft(const BoxHeader& atom) const { return atom.size - (m_processedBytes - atom.offset); }
+    int readChildBoxes(BoxHeader atom);
+    int readFtyp(const BoxHeader& box);
+    int readMoov(const BoxHeader& box);
+    int readMvhd(const BoxHeader& box);
+    int readTrak(const BoxHeader& box);
+    int readTkhd(const BoxHeader& box);
+    int readMdhd(const BoxHeader& box);
+    int readHdlr(const BoxHeader& box);
+    int readStsd(const BoxHeader& box);
+    int readSampleEntry(const BoxHeader& stsd, int64_t entryNumber);
+    int readStts(const BoxHeader& box, bool composition);
+    int readStss(const BoxHeader& box);
+    int readStsz(const BoxHeader& box);
+    int readStsc(const BoxHeader& box);
+    int readChunkOffsets(const BoxHeader& box, bool wide);
+    int readElst(const BoxHeader& box);
+    int readEsds(const BoxHeader& box);
+    int readWave(const BoxHeader& box);
+    int readSrat(const BoxHeader& box);
+    int readEnda(const BoxHeader& box);
+    int appendCodecBox(const BoxHeader& box);
+    int readUserText(const BoxHeader& box);
+    int readTrkn(const BoxHeader& box);
+    int readMdat(const BoxHeader& box);
+    int readWide(const BoxHeader& box);
+    int readMoof(const BoxHeader& box);
+    int readTrex(const BoxHeader& box);
+    int readTfhd(const BoxHeader& box);
+    int readTrun(const BoxHeader& box);
+    int readCmov(const BoxHeader& box);
+    int replaceCodecPrivate(BoxHeader atom);
+    int readVvcC(BoxHeader atom);
 };
 
 #endif

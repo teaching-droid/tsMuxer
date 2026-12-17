@@ -3,6 +3,7 @@
 #ifndef MPEG2_STREAM_READER_H_
 #define MPEG2_STREAM_READER_H_
 
+#include <cmath>
 #include <vector>
 
 #include "avCodecs.h"
@@ -50,6 +51,14 @@ class MPEG2StreamReader final : public MPEGStreamReader
     {
         return m_nextProgressive >= 0 ? m_nextProgressive == 0 : interlacedBy(curNalUnit);
     }
+    // a sequence header says only the rates of frame_rate_code 1 to 8 (MPEGSequenceHeader::setFrameRate)
+    [[nodiscard]] bool carriesFps(const double fps) const override
+    {
+        for (uint8_t i = 1; i < 9; i++)
+            if (std::abs(frame_rates[i] - fps) < 3e-5)
+                return true;
+        return false;
+    }
 
     // An MPEG-1 video stream has no sequence extension; every MPEG-2 stream has one right after its sequence header
     [[nodiscard]] bool isMpeg1() const { return spsFound && !m_seqExtFound; }
@@ -63,14 +72,14 @@ class MPEG2StreamReader final : public MPEGStreamReader
     void updateStreamAR(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
     double getStreamFPS(void* curNalUnit) override { return m_sequence.getFrameRate(); }
     bool isIFrame() override { return m_lastIFrame; }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     void onSplitEvent() override { m_firstFileFrame = true; }
 
    public:
     void checkFileEnd(const std::string& fileName) override;
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
 
    protected:
    private:
@@ -113,7 +122,7 @@ class MPEG2StreamReader final : public MPEGStreamReader
     bool m_joinHeader = false;          // a later file of a join begins with a sequence header, after no end code
     std::vector<uint8_t> m_partBefore;  // the last sequence header of the file before, as it went out
     bool m_heldFrame = false;           // m_held is sent next, after an end code written in front of it
-    AVPacket m_held;
+    MediaPacket m_held;
     int64_t m_lastPts = 0;  // the times of the last packet with data sent
     int64_t m_lastDts = 0;
     [[nodiscard]] static bool sameSequence(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);

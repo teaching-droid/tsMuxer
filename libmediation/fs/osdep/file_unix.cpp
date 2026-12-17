@@ -284,6 +284,7 @@ bool File::open(const char* fName, unsigned int oflag, unsigned int systemDepend
     // Matroska output, which opens each part with the same File, wrote the sizes and the index of every part after the
     // first at the wrong places.
     m_pos = 0;
+    m_noted = false;
 
     if (isOpen())
         close();
@@ -379,10 +380,35 @@ int File::read(void* buffer, uint32_t count) const
         return -1;
     if (m_dry)
         return readDry(buffer, count);
+    if (!m_noted)
+    {
+        m_noted = true;
+        readFiles::note(m_name);
+    }
     if (m_view)
         return readInImage(buffer, count);
-    m_pos += count;
-    return ::read(to_fd(m_impl), buffer, count);
+    // One ::read may return fewer bytes than asked though the file goes on (a network or FUSE mount, a signal), and
+    // the readers take a short block for the end of the file: a join or playlist then went on to its next part from
+    // the middle of this one. Read on until the count, the end of the file, or an error.
+    auto* data = static_cast<char*>(buffer);
+    uint32_t done = 0;
+    while (done < count)
+    {
+        const ssize_t got = ::read(to_fd(m_impl), data + done, count - done);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0)
+        {
+            if (done == 0)
+                return -1;
+            break;
+        }
+        if (got == 0)
+            break;
+        done += static_cast<uint32_t>(got);
+    }
+    m_pos += done;
+    return static_cast<int>(done);
 }
 
 // A failed or short write was returned as it came, the position moved on regardless, and none of the writers

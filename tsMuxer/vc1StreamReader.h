@@ -14,7 +14,7 @@ class VC1StreamReader final : public MPEGStreamReader
     {
         m_isFirstFrame = true;
         m_spsFound = 0;
-        m_frame.pict_type = VC1PictType::I_TYPE;
+        m_frame.picType = Vc1PicType::I_TYPE;
         m_lastIFrame = false;
         m_decodedAfterSeq = false;
         m_firstFileFrame = false;
@@ -38,18 +38,18 @@ class VC1StreamReader final : public MPEGStreamReader
     int intDecodeNAL(uint8_t* buff) override;
     bool unusableUnit(const uint8_t* unit, const uint8_t* end, int& maxLen) override;
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     double getStreamFPS(void* curNalUnit) override { return m_sequence.getFPS(); }
-    [[nodiscard]] unsigned getStreamWidth() const override { return m_sequence.coded_width; }
-    [[nodiscard]] unsigned getStreamHeight() const override { return m_sequence.coded_height; }
+    [[nodiscard]] unsigned getStreamWidth() const override { return m_sequence.codedWidth; }
+    [[nodiscard]] unsigned getStreamHeight() const override { return m_sequence.codedHeight; }
     [[nodiscard]] int getStreamHDR() const override { return 0; }
     bool getInterlaced() override { return m_sequence.interlace; }
     [[nodiscard]] VideoCoding getVideoCoding() const override
     {
         VideoCoding c;
-        if (m_sequence.coded_width == 0)
+        if (m_sequence.codedWidth == 0)
             return c;
         c.profile = static_cast<int>(m_sequence.profile);
         c.level = m_sequence.level;
@@ -72,9 +72,13 @@ class VC1StreamReader final : public MPEGStreamReader
     std::vector<uint8_t> m_seqBuffer;
     bool m_isFirstFrame;
     int m_spsFound;
-    VC1SequenceHeader m_sequence;
-    VC1Frame m_frame;
-    int getNextBFrames(uint8_t* buffer, int64_t& bTiming) const;
+    Vc1SequenceHeader m_sequence;
+    Vc1FrameHeader m_frame;
+    // run, where given: each B picture counted and the anchor picture after them, where it begins and how far its
+    // decoding time stands after that of the first of them in the count
+    int getNextBFrames(uint8_t* buffer, int64_t& bTiming, std::vector<ReadAfter>* run = nullptr) const;
+    std::vector<ReadAfter> m_readAfter;  // those read after the anchor picture read last (lossMove)
+    bool m_bPictures = false;            // a B picture was counted
     uint8_t* findNextFrame(uint8_t* buffer) const;
     bool m_firstFileFrame;
     bool m_decodedAfterSeq;

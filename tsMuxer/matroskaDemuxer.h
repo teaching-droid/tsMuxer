@@ -28,7 +28,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     MatroskaDemuxer(const BufferedReaderManager& readManager);
     ~MatroskaDemuxer() override { readClose(); }
     void openFile(const std::string& streamName) override;
-    int readPacket(AVPacket& avPacket);  // not implemented
+    int readPacket(MediaPacket& avPacket);  // not implemented
     void readClose() override;
     static void freeTrack(MatroskaTrack* track);
     int simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize) override;
@@ -90,11 +90,18 @@ class MatroskaDemuxer final : public IOContextDemuxer
         return 0;
     }
     double getTrackFps(uint32_t trackId) override;
+    bool getTrackSteps(uint32_t trackId, TrackSteps& steps) override;
+    // (the rate readerRateNs gave before is asked for anew)
+    void setLineFps(const uint32_t trackId, const double fps) override
+    {
+        m_lineFps[trackId] = fps;
+        m_readerRateTrack = -1;
+    }
     const uint8_t* getTrackCodecPrivate(int32_t pid, int& size) override;
 
     [[nodiscard]] int64_t getFileDurationNano() const override { return fileDuration; }
     // The file's WritingApp (Info), empty when it has none
-    [[nodiscard]] std::string writingApplication() const { return writing_app ? writing_app : ""; }
+    [[nodiscard]] std::string writingApplication() const { return m_writingApp ? m_writingApp : ""; }
     [[nodiscard]] int64_t getDemuxedTime() const override { return m_demuxedTime; }
     bool getVideoSpanNano(int64_t& startNano, int64_t& endNano) override;
     // The first block of one track against the first block of another, in ns, read as the start of a track is read
@@ -187,28 +194,18 @@ class MatroskaDemuxer final : public IOContextDemuxer
     void applyAssDrawing();
     typedef IOContextTrackType MatroskaTrackType;
 
-    typedef struct MatroskaLevel
+    typedef struct ElementLevel
     {
         int64_t start;
         int64_t length;
         bool unknownSize;  // the size field has all its value bits set (RFC 8794, 6.2)
-    } MatroskaLevel;
+    } ElementLevel;
 
-    typedef struct MatroskaDemuxIndex
-    {
-        uint64_t pos;  /* of the corresponding *cluster*! */
-        int16_t track; /* reference to 'num' */
-        uint64_t time; /* in nanoseconds */
-    } MatroskaDemuxIndex;
-
-    // ffmpeg matroska vars
-    MatroskaLevel levels[EBML_MAX_DEPTH];
-    std::queue<AVPacket*> packets;
-    std::vector<MatroskaDemuxIndex> indexes;
-    // std::vector<MatroskaDemuxLevel> levels;
-    int num_levels;
-    int level_up;
-    int peek_id;
+    ElementLevel levels[kMaxElementDepth];
+    std::queue<MediaPacket*> packets;
+    int m_levelCount;
+    int m_levelsUp;
+    int m_peekedId;
     bool done;
     bool m_demuxEnded = false;      // simpleDemuxBlock has met the end of the stream
     int64_t m_joinShiftNs = 0;      // a plain join: where the part being read is put, against its own clock
@@ -218,22 +215,22 @@ class MatroskaDemuxer final : public IOContextDemuxer
     // there, and a Matroska output carried the cut title
     std::string m_title;
 
-    uint64_t segment_start;
+    uint64_t m_segmentStart;
     uint64_t created;
     int64_t fileDuration;
     bool m_infoRead = false;  // the Info element was read in the header
-    char* writing_app;
-    char* muxing_app;
-    uint64_t time_scale;
+    char* m_writingApp;
+    char* m_muxingApp;
+    uint64_t m_timestampScale;
     std::map<int64_t, int64_t> m_firstTimecode;
     // For a video track whose first picture is shown after its first block, how long after, in the file's units; less
     // than 0 where it is shown before it (the B pictures of an MPEG-1 or MPEG-2 group that is not closed). Either way
     // for MPEG-1 and MPEG-2 whose first blocks come before the first sequence header, which are not decoded.
     std::map<int64_t, int64_t> m_shownAfterFirstBlock;
-    bool index_parsed;
-    bool metadata_parsed;
+    bool m_cuesRead;
+    bool m_tagsRead;
     bool attachments_parsed;
-    int num_streams;
+    int m_streamCount;
 
     // Where each attached file's payload lives, rather than the payload itself.
     struct MatroskaAttachment
@@ -251,8 +248,12 @@ class MatroskaDemuxer final : public IOContextDemuxer
     // Per track number, what loadTrackExtras found, under the keys the muxers read (srcflags, srccolour, ...).
     std::map<int64_t, std::map<std::string, std::string>> m_trackExtras;
     std::map<uint32_t, double> m_estimatedFps;  // getTrackFps for a video track without DefaultDuration, or of fields
+    std::map<uint32_t, double> m_lineFps;       // setLineFps
     bool measureBlockTimes(const MatroskaTrack* track, bool& fields, double& spacingNs, size_t& count,
                            bool* progressive = nullptr);
+    // The frame rate of the first sequence header in the blocks of an MPEG-2 track (0: none found), and whether its
+    // sequence extension does not say progressive_sequence
+    double mpeg2BlockFps(const MatroskaTrack* track, bool& interlaced);
     static double standardFps(double fps);
     void applyStartCodeRule();
     std::vector<std::string> m_joinFiles;  // the files of a joined input, in order; empty for a single file
@@ -433,6 +434,14 @@ class MatroskaDemuxer final : public IOContextDemuxer
         uint64_t id;
     };
     PictureHoles<HoleBlock> m_holes{VIDEO_REORDER, 0, INT64_C(2000000000)};
+    int m_holesLeftSaid = 0;  // the warnings of holes left to the rate said (noteVideoBlock)
+    // given the files to read (setFileIterator): the demuxer the mux reads, and not a look at the file, which does not
+    // know fps= of the line and so not the rate the reader times the pictures at
+    bool m_muxRead = false;
+    int64_t readerRateNs(int track);
+    int m_readerRateTrack = -1;  // the track readerRateNs was last asked for, and its answer
+    int64_t m_readerRateNs = 0;
+    int64_t m_readerAltNs = 0;  // and the other rate the times may step at (PictureHoles::setRate)
     uint64_t m_videoBlockIds = 0;
     std::deque<std::pair<uint64_t, HandedVideo>> m_holeHanded;
     std::map<uint64_t, int64_t> m_holeMarks;
@@ -487,52 +496,111 @@ class MatroskaDemuxer final : public IOContextDemuxer
    private:
     std::map<int64_t, AheadWalk> m_aheadWalks;  // by track number
 
-    AVPacket* m_lastDeliveryPacket;
+    MediaPacket* m_lastHanded;
 
-    uint32_t ebml_peek_id(int* levelUp);
-    int ebml_read_element_id(uint32_t* id, int* levelUp);
-    int ebml_read_num(int max_size, int64_t* number);
-    int ebml_read_element_level_up();
-    int matroska_parse_cluster();
-    // clusterTime: the element is a block of the cluster of that time, which may be cut off by the end of the file
-    static constexpr int64_t NOT_A_BLOCK = INT64_MIN;
-    int ebml_read_binary(uint32_t* id, uint8_t** binary, int* size, int64_t clusterTime = NOT_A_BLOCK);
-    int ebml_read_element_length(int64_t* length);
-    int ebml_read_master(uint32_t* id);
-    int ebml_read_skip();
-    int ebml_read_uint(uint32_t* id, int64_t* num);
-    int ebml_read_sint(uint32_t* id, int64_t* num);
-    static int matroska_ebmlnum_sint(const uint8_t* data, int32_t size, int64_t* num);
-    int matroska_parse_blockgroup(int64_t cluster_time);
-    static int matroska_ebmlnum_uint(const uint8_t* data, int32_t size, uint64_t* num);
+    // The reader of the EBML stream: element IDs and sizes, the open masters (levels), typed values
+    bool m_sizeUnknown = false;       // the size read last has all its value bits set
+    bool m_sizeCut = false;            // the end of the data came where the size read last was to be
+    int peekElementId(uint32_t* id);  // 0, or 1 at the end of the data; the ID is kept for readElementId
+    void enterLevel(int64_t length);
+    bool nextChild(int level, uint32_t* id);  // the next child of the master opened at level, false at its end
+    void skipElement();
+    uint64_t readUintValue(int64_t length);
+    int64_t readSintValue(int64_t length);
+    double readFloatValue(int64_t length);
+    char* readTextValue(int64_t length);
+    uint8_t* readBinaryValue(int64_t length);
+    // The header: the EBML header, the Segment up to its first Cluster, Cues and Tags at the front
+    bool readEbmlHeader();
+    void readCues();
+    void readCuePoint();
+    void readCuePositions();
+    void readTags();
+    void prepareTracks();
+    // Tracks
+    void readTrackEntry();
+    void readVideo(MatroskaTrack* track);
+    void readAudio(MatroskaTrack* track);
+    void readContentEncodings(MatroskaTrack* track);
+    // Clusters and blocks
+    int readTopLevel();
+    void readCluster();
+    bool readBlockBody(int64_t& pos, uint8_t*& body, int& bodySize, int64_t clusterTime);
+    void readBlockGroup(int64_t clusterTime);
+    void parseBlock(uint8_t* body, int bodySize, int64_t pos, int64_t clusterTime, int64_t duration, bool simple,
+                    bool referenced);
+    bool unpackFrame(const uint8_t* data, int size);
+    int readElementId(uint32_t* id, int* levelUp);
+    int readElementSize(int64_t* length);
+    static int readVarUint(const uint8_t* data, int32_t size, uint64_t* num);
     static int oneFrameLaceSize(const uint8_t* data, int size);
-    [[nodiscard]] int matroska_find_track_by_num(int64_t num) const;
-    int matroska_parse_block(uint8_t* data, int size, int64_t pos, int64_t cluster_time, int64_t duration,
-                             int is_keyframe, int is_bframe);
-    static int rv_offset(const uint8_t* data, int slice, int slices);
-    void matroska_queue_packet(AVPacket* pkt);
-    int matroska_deliver_packet(AVPacket*& avPacket);
-    int matroska_read_header();
-    int ebml_read_header(char** doctype, int* version);
-    int ebml_read_ascii(uint32_t* id, char** str);
-    int matroska_parse_index();
-    int matroska_parse_info();
-    int ebml_read_date(uint32_t* id, int64_t* date);
-    int ebml_read_float(uint32_t* id, double* num);
-
-    int ebml_read_utf8(uint32_t* id, char** str);
-    int matroska_parse_metadata();
-    int ebml_read_seek(int64_t offset);
-    int matroska_parse_tracks();
+    [[nodiscard]] int trackIndexByNumber(int64_t num) const;
+    void queuePacket(MediaPacket* pkt);
+    int readHeader();
+    int readInfo();
+    int readTracks();
     // Tracks or Info, read where the SeekHead says when they follow the clusters
     void readAfterClusters(uint32_t wanted);
-    int matroska_add_stream();
     static int getTrackType(const MatroskaTrack* track);
 
-    int readTrackEncodings(MatroskaTrack* track);
-    int readTrackEncoding(MatroskaTrack* track);
-    int readEncodingCompression(MatroskaTrack* track);
-    void decompressData(uint8_t* data, int size);
+
+    // What planBlock decides for one block before its frames are handed on, and where its next frame begins
+    // (keepLace). Times in ns.
+    struct BlockTiming
+    {
+        bool timeline = false;        // the file is read as a play timeline
+        int64_t blockNs = 0;          // the block's time on the clock of its file; TIME_UNSET: none
+        bool isVideo = false;         // a block of a video track
+        bool keepVideo = true;        // a video block inside the stretch of its part (keepBlock)
+        int64_t timelineShiftNs = 0;  // what moves the block's packets to where they play
+        bool delayCodec = false;      // isJoinDelayCodec
+        bool varCodec = false;        // isJoinVarCodec
+        bool joinSound = false;       // a sound block placed on the timeline of a plain join (keepJoinSound)
+        int64_t soundNs = 0;          // the length of the block (soundLenNs); 0 where not asked
+        int64_t laceLenNs = 0;        // the length of one frame; 0: not known
+        int64_t leadNs = 0;           // the pre-skip of an Opus track
+        bool opus = false;            // an Opus track
+        int64_t joinNs = 0;           // the block's time on the timeline of the join
+        bool flac = false;            // a FLAC track
+        int flacRate = 0;             // its sample rate in a plain join; 0: not asked
+        int64_t laceOffNs = 0;        // where the next frame begins after the block's first, in a plain join
+        int64_t discardNs = 0;        // the DiscardPadding of the block's group
+    };
+    int64_t takeBlockDiscard();
+    void noteUnreadTrackNumber(int64_t clusterTicks);
+    void noteStrayBlock(int track, int64_t trackNumber, int size, const uint8_t* data, int64_t clusterTicks);
+    void noteBadLaceSizes(int track, int16_t blockTime, int64_t clusterTicks);
+    bool blockOfOtherCodec(int track, const uint8_t* data, const int* laceSize, int laces, int size, int16_t blockTime,
+                           int64_t clusterTicks);
+    static int64_t trackScaledTime(const MatroskaTrack* track, int64_t timecode);
+    BlockTiming planBlock(int track, int64_t timecode, const uint8_t* data, const int* laceSize, int laces, int size,
+                          int64_t duration, int isKeyframe, int64_t discardNs);
+    bool keepLace(BlockTiming& bt, int track, int n, int laces, const uint8_t* data, int laceSize, int64_t timecode,
+                  int64_t duration);
+    [[nodiscard]] int64_t toInternalTime(int64_t t) const;
+    int64_t blockPacketPts(int64_t timecode, int64_t shiftNs);
+    [[nodiscard]] int64_t blockPacketDuration(const MatroskaTrack* track, int64_t duration) const;
+    bool prependStrippedBytes(const MatroskaTrack* track, int offset, int sliceSize, uint8_t*& curPtr, int& curSize);
+    void limitClusterUnpack(int packedSize);
+    static bool sliceFits(int curSize, int sliceSize, int offset);
+    void noteBlockSideData(int track, int n, int laces, int64_t pts, int64_t timecode, int64_t duration, bool timeline);
+    void passBlockExtras(int track, int n, int laces, int64_t discardNs);
+    static int64_t nextFrameTime(int64_t timecode, int64_t duration);
+    void keepPendingAdditions(uint8_t* body, int bodySize);
+    static void noteUnknownInGroup(int64_t number, int64_t ticks, int64_t& lostTrack, int64_t& lostTicks);
+    void noteGroupWithoutBlock(int64_t lostTrack, int64_t lostTicks, int64_t clusterTicks);
+    int noteCutOffBlock(uint8_t** binary, int got, int64_t clusterTime);
+    void noteClusterPastData();
+    void noteUnknownInCluster(int64_t number, int64_t ticks, int64_t clusterTicks);
+    bool finishTracksOnce();
+    void beginNextJoinFile();
+    void endNextJoinFile();
+    void clearTrackFacts();
+    void makeTrackConverter(MatroskaTrack* track);
+    void finishTrackSetup();
+    void takeLanguageBcp47(MatroskaTrack* track, char* text);
+    void keepAdditionMapping(const MatroskaTrack* track, uint8_t* body, int bodySize);
+    static void applyLanguageBcp47(MatroskaTrack* track);
 
     std::map<uint64_t, AVChapter> chapters;
     MemoryBlock m_tmpBuffer;

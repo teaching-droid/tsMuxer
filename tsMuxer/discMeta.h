@@ -36,6 +36,9 @@ std::string discTitleOfSource(const std::string& sourceFile);
 // Where the files come from and the titles they give, for the log.
 std::string describeDiscMeta(const DiscMeta& meta);
 
+// The files of the library with their folder.
+std::vector<std::string> discMetaFiles(const DiscMeta& meta);
+
 // The bytes of one file of the library. Throws when it cannot be read.
 std::vector<uint8_t> readDiscMetaFile(const DiscMeta& meta, const std::string& name);
 

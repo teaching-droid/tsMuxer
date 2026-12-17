@@ -2,12 +2,15 @@
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "jsonListing.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 #include <streambuf>
+
+#include "vodCoreException.h"
 
 namespace jsonListing
 {
@@ -164,6 +167,7 @@ std::streambuf* g_realErr = nullptr;
 Value g_doc;
 std::string g_failure;
 bool g_failed = false;
+bool g_scan = false;  // --scan was given with --json
 bool g_written = false;
 
 // Should the program end on a way that does not come by finish(), the two outputs get their own buffers back before
@@ -378,6 +382,11 @@ bool takeOption(int& argc, char** argv, const char* version)
     g_doc.text("program", "tsMuxeR");
     g_doc.text("version", version);
 
+    // A scan (--scan) has its numbers in the document as well
+    for (int i = 1; i < argc; ++i) g_scan = g_scan || std::strcmp(argv[i], "--scan") == 0;
+    if (g_scan)
+        return true;
+
     // What is left has to be a listing: a source, and before it only the options a listing takes. The source is the
     // last word, and it is none of the options that are a run of their own: --batch=<list> stood there and its jobs
     // were run, writing what they write.
@@ -413,8 +422,8 @@ bool takeOption(int& argc, char** argv, const char* version)
         fail(
             "--json gives the listing of a source as a JSON document: tsMuxeR --json <source>, where the source is a "
             "file, a playlist, or a disc folder or image. The options of a listing may stand before the source: "
-            "--all-playlists, --min-title-length=, --show-title=, --lang-codes= and --playlist-clips=. It does not "
-            "go with a mux or with any other option.");
+            "--all-playlists, --min-title-length=, --show-title=, --lang-codes= and --playlist-clips=. With --scan it "
+            "gives the numbers of the scan. It does not go with a mux or with any other option.");
     return listing;
 }
 
@@ -435,7 +444,17 @@ void finish(const int exitCode)
         const std::lock_guard<std::mutex> guard(g_lock);
         lines.swap(g_lines);
     }
-    if (exitCode != 0)
+    if (g_scan)  // how far the scan has come is no message
+        lines.erase(std::remove_if(lines.begin(), lines.end(),
+                                   [](const Line& line)
+                                   {
+                                       static const std::string progress = "% complete";
+                                       return line.text.size() > progress.size() &&
+                                              line.text.compare(line.text.size() - progress.size(), progress.size(),
+                                                                progress) == 0;
+                                   }),
+                    lines.end());
+    if (exitCode != 0 && !(g_scan && exitCode == ExitCode::ScanWarnings))
     {
         // the reason: the one given, or the last line of the error output, which then is no message as well
         std::string message = g_failure;

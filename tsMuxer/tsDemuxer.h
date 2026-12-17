@@ -318,6 +318,24 @@ class TSDemuxer final : public AbstractDemuxer
     int64_t m_joinBase = 0;             // where the first decoding time of the video of the file being read is
     bool m_joinBaseKnown = true;
     bool m_joinOneClock = false;  // the file being read goes on from the clock of the file before (endJoinFile)
+    // the times shown of the last PES of each video track, of the files read on one clock so far (shownRunsOn);
+    // dropped: older ones were let go
+    struct ShownTail
+    {
+        std::vector<int64_t> times;
+        bool dropped = false;
+        bool lastDts = false;  // the last PES carried a decoding time (shownHole)
+        static constexpr size_t SIZE = 64;
+    };
+    std::map<int, ShownTail> m_joinShownTail;
+    // the times shown of the files whose place on the timeline of the join is known (laid by the sound, on one clock,
+    // or the first file), on that timeline (endJoinFile); m_joinTimelineTrusted: the file being read is one of them
+    std::vector<int64_t> m_joinTimeline;
+    bool m_joinTimelineTrusted = true;
+    bool m_joinSoundDenied = false;  // at the last joint, the pictures refused the base of the sound
+    [[nodiscard]] bool shownRunsOn(int pid, int64_t nextShown, int64_t step) const;
+    [[nodiscard]] int64_t shownHole(int pid, int64_t end, int count, bool byDts, int64_t step,
+                                    int64_t* latest = nullptr, bool held = false) const;
     std::pair<int64_t, int64_t> m_joinFileDts{-1, -1};  // the first and the last decoding time of the video in the file
     // ** A JOIN OF A MULTIPLEX BY THE VIDEO OF ITS OWN PROGRAM. ** The files of a join were laid by the first video of
     // the file and by the span of the pictures of every program. In a multiplex whose programs run on clocks hours
@@ -326,11 +344,141 @@ class TSDemuxer final : public AbstractDemuxer
     // Where the first file has video of more than one program, the files are laid by the video of the program of the
     // tracks muxed (joinVideoPid): the same times as above, of that video track. A file without that track is laid
     // by the first video of the file, as before.
+    // ** THE STEP OF A VIDEO WHOSE PES CARRY NO DECODING TIME. ** A video track whose PES carry presentation times
+    // only has them in decode order, out of order where pictures are reordered: the step after its first time was
+    // taken from the first time after it that is later, up to 4 pictures on (160 ms of a 25 fps stream), and the next
+    // file of a join was laid that much late, its sound with it, later with each file. Where no PES of the track in a
+    // file carries a decoding time, the step of that file is the shortest one between the times of its first 64 PES
+    // (noteTime), learnt anew in each file of a join. A track that carries a decoding time in the file keeps the step
+    // taken as before (stepOr). Its times, taken for decoding times, stand later than those by how long its first
+    // picture is decoded before it is shown: the next file of a join that carries decoding times was laid that much
+    // early against it, and the sound of the file after a file without them late (113 ms). The times of such a file are
+    // set back by that (lead): its first decoding time is the lowest of its times less its count of steps before it.
+    // A file whose first PES carry no decoding time and later ones do stood as late by its first time: its first
+    // decoding time is that of its first PES that carries one less the steps of the PES before it, and its step is
+    // that of the decoding times (decodeStep). Set back where a file without decoding times came before it, it was
+    // laid that much late against it, and its sound was cut by 5 frames at its end. The step of the track is taken
+    // once, in its first file: where that file had no decoding times there, a later file that has them from its first
+    // PES takes the step of its own decoding times (dtsRise), not the one of the times shown (100 ms late for HEVC).
+    struct ShownStep
+    {
+        std::vector<int64_t> times;
+        int64_t step = -1;
+        bool decodeTimes = false;  // a PES of the track carries a decoding time: the step is taken as it was
+        bool firstNoDts = false;   // the first PES of the file carries none
+        // the first PES carries one and no later PES does: an encoder that marks its first picture only; its PES were
+        // taken for ones with decoding times, the step after the first one ran to the next time shown (240 ms at 25
+        // fps) and its last time was a time shown, and each later file of a join was laid that much late
+        bool firstOnlyDts = false;
+        int64_t count = 0;  // the PES of the file so far
+        // of a file whose first PES carries a decoding time: it and its PES number, and the step after it (per PES: a
+        // PES without a decoding time between, as a B picture whose decoding time is its own, counts as one)
+        int64_t firstDts = -1;
+        int64_t firstDtsAt = -1;
+        int64_t dtsRise = -1;
+        // ** AND THE LAST DECODING TIME OF A FILE WITHOUT THEM. ** Its last time shown less the lead was taken for it:
+        // a file cut before a key picture ends with B pictures shown before its last P picture, and its last decoding
+        // time is that of the last B picture, two pictures later; the next file of the join was laid that much early,
+        // and its sound lost up to 5 frames. It is the lowest of the times of the last PES plus the steps after each
+        // (lastDecode).
+        std::vector<int64_t> tail;  // the times of the last TAIL PES of a file without decoding times, in decode order
+        static constexpr size_t TAIL = 16;
+        [[nodiscard]] int64_t lastDecode() const;  // -1: not known
+        // of such a file: the first PES that carry one (number, time)
+        std::vector<std::pair<int64_t, int64_t>> decodes;
+        void noteTime(int64_t pts, int64_t dts, bool hasDts);
+        [[nodiscard]] int64_t decodeStep() const;
+        // the step as a fraction (ticks, steps) where the times step evenly but for their rounding to the clock: the
+        // lead and the last decoding time were counted in whole ticks a step, up to 34 ticks off over 45 pictures
+        [[nodiscard]] std::pair<int64_t, int64_t> fineStep() const;
+        [[nodiscard]] std::pair<int64_t, int64_t> fineDecodeStep() const;
+        static int64_t stepsOf(int64_t n, const std::pair<int64_t, int64_t>& fine);
+        // taken: the step taken in the first file; takenShown: taken from a PES without a decoding time
+        [[nodiscard]] int64_t stepOr(const int64_t taken, const bool takenShown) const
+        {
+            if (!decodeTimes)
+                return step > 0 ? step : taken;
+            const int64_t d = firstNoDts ? decodeStep() : takenShown ? dtsRise : 0;
+            return d > 0 ? d : taken;
+        }
+        [[nodiscard]] int64_t lead() const;  // 0 where the first PES carries a decoding time or it is not known
+        // ** AND AT LEAST THE PICTURES ITS STREAM SAYS IT REORDERS BY. ** (reorder, from its SPS; -1 not known) The
+        // least lead its times allow is shorter where its first pictures do not use the whole depth: a file of a
+        // few pictures was laid one picture early, and its sound lost a frame or was put a whole PES off its
+        // pictures at the joint after it.
+        int reorder = -1;
+        // ** A DECODING LEAD OF MORE PICTURES THAN ITS STREAM REORDERS BY. ** (HEVC, of a file with decoding times)
+        // The decoding times may run ahead of the pictures by more than the stream reorders by and its times need;
+        // the output video keeps the depth its stream gives. Laid by its own decoding times, such a file put its sound
+        // later than its picture by the pictures more, after a file of the least lead, and lost sound frames before
+        // one. Its decoding times are taken that much later (extraLead), as for the file without them (lead).
+        // ** AND OF H.264 CODED AS FRAMES. ** (avcFrames: its SPS has frame_mbs_only_flag) The same lead in an H.264
+        // file was laid by its decoding times too: 3 sound frames lost, or the file 80 ms late. A stream that may code
+        // fields (a PES then holds a field, the depth counts frames), one whose SPS does not give the depth, and one
+        // whose times do not step by whole pictures (pulldown) are taken as before.
+        bool hevc = false;
+        bool avcFrames = false;
+        std::vector<int64_t> shownOfDecoded;  // the times shown of its first PES, of a file with decoding times
+        [[nodiscard]] int64_t extraLead() const;
+        [[nodiscard]] bool extraKnown() const
+        {
+            return (!hevc && !avcFrames) || !firstOnlyDts || reorder < 0 || shownOfDecoded.size() >= 64;
+        }
+        // the decoding time of a PES of such a file, as its decoding is counted: from that of its first PES (where the
+        // join read it ahead, countedStart; -2 not looked for, -1 not known), a step for each field before it
+        // (countedFields: a PES of a frame counts two; the step is that of a field where a PES holds one, fieldPes);
+        // -1 not known
+        [[nodiscard]] int64_t countedDecode() const;
+        static bool tickFits(const std::pair<int64_t, int64_t>& tick, const std::pair<int64_t, int64_t>& fine);
+        int64_t countedStart = -2;
+        int64_t countedFields = 0;
+        bool fieldPes = false;
+        // the step and fieldPes of the file as the join read it ahead (from countedStart on)
+        std::pair<int64_t, int64_t> countedFine{-1, 1};
+        bool countedFieldStep = false;
+        // ** THE FIELDS OF EVERY PICTURE OF THE STREAM ARE COUNTED. ** (FieldCount) Only the first picture of a PES was
+        // counted, and a PES without a time not at all: where a PES holds a field pair or more, the count fell behind
+        // the times, up to 10 s at the next joint. The fields counted before the first PES of the file
+        // (countedBase), and the field pictures (countedFieldBase); the step of a field the SPS gives ({ticks, per},
+        // first -1 not given)
+        int64_t countedBase = -1;
+        int64_t countedFieldBase = -1;
+        bool countedSeenField = false;
+        std::pair<int64_t, int64_t> countedTick{-1, 1};
+        // ** AND THE COUNT KEEPS TO THE TIMES. ** A jump of the times, or PES lost, put the count seconds off them.
+        // The least time a PES is shown after its counted decoding is learnt from the first PES of the file
+        // (countedFloor); a PES shown before that, or a second or more after it, sets the count to it, and so does
+        // the least of each block of PES where all are shown later than it (countedShift).
+        int64_t countedShift = 0;
+        int64_t countedFloor = INT64_MAX;
+        int countedLearnt = 0;
+        int64_t countedBlockMin = INT64_MAX;
+        int countedBlock = 0;
+        // ** AND THE FIRST PES OF A LATER FILE IS LAID BY THE FIELDS BEFORE EACH PES. ** (fieldLead) Its lead was taken
+        // from the steps between its PES as if each held one picture: where a PES holds several fields, the file came
+        // up to 80 ms off its sound. The time and the fields before each of the first PES, as the join reads the file
+        // ahead (fieldTimes), and whether they hold a field (fieldSeen)
+        std::vector<std::pair<int64_t, int64_t>> fieldTimes;
+        bool fieldSeen = false;
+        int fieldReorder = -1;  // as the SPS of its pictures gives it, where its first PES has none
+        // the lead of the first PES by them (at least the depth the stream reorders by, in fields); -1 not known
+        [[nodiscard]] int64_t fieldLead() const;
+        // whether the lead is known as far as it can be (fileVideoStart)
+        [[nodiscard]] bool settled() const
+        {
+            return times.size() >= 64 || (decodeTimes && (!firstNoDts || decodes.size() >= DECODES));
+        }
+        static constexpr size_t DECODES = 8;
+    };
     struct JoinVideo
     {
         std::pair<int64_t, int64_t> fileDts{-1, -1};  // as m_joinFileDts
         int64_t firstDts = -1;                        // its first decoding time, and the step after it (m_videoDtsGap)
         int64_t step = -1;
+        bool stepShown = false;   // the step was taken from a PES without a decoding time
+        bool stepOfJoin = false;  // step is the one of the first file of the join (endJoinFile)
+        [[nodiscard]] int64_t joinStep() const { return stepOfJoin ? step : shown.stepOr(step, stepShown); }
+        ShownStep shown;
     };
     std::map<int, JoinVideo> m_joinVideoOfPid;      // by PID, of each video track
     std::map<int, int64_t> m_joinLastPtsOfProgram;  // as m_lastVideoPTS, in the file, by program number
@@ -354,9 +502,36 @@ class TSDemuxer final : public AbstractDemuxer
     bool m_laterJoinProbe = false;
     std::map<unsigned, std::shared_ptr<SPSUnit>> m_fieldSps;  // the SPS of the video read, by id
     std::map<unsigned, unsigned> m_fieldPps;                  // the SPS id of each PPS id
+    // the pictures of an H.264 track of a join, counted in fields (a frame two) from the bytes handed on
+    struct FieldCount
+    {
+        enum class State
+        {
+            Idle,
+            Type,
+            Head
+        };
+        State state = State::Idle;
+        uint32_t window = 0xffffffff;
+        uint8_t head[256]{};  // the NAL unit from its header byte: of a slice its first bytes
+        int len = 0;
+        int64_t fields = 0;
+        int64_t fieldPictures = 0;
+        int lastFields = 2;
+        std::pair<int64_t, int64_t> tick{-1, 1};
+        int reorder = -1;  // num_reorder_frames of the SPS of the last picture; -1 not given
+    };
+    std::map<int, FieldCount> m_fieldCount;
+    void countFields(FieldCount& count, const uint8_t* p, const uint8_t* end);
+    void readFieldCount(FieldCount& count, bool whole);  // whole: ended by the next start code
     // the first picture of the PES of H.264: -1 not known, 0 a frame, 1 a top field, 2 a bottom field; intra: it is
     // of an I picture; pocType2: its SPS has picture order counts of type 2
     int fieldOfPes(uint8_t* p, uint8_t* end, bool& intra, bool& pocType2);
+    // the pictures the SPS at the start of the PES says its stream reorders by (H.264 or HEVC); -1 not given;
+    // framesOnly: of H.264, that SPS codes frames only (frame_mbs_only_flag)
+    static int declaredReorder(uint8_t* p, uint8_t* end, bool hevc, bool* framesOnly = nullptr);
+    // of a PES at the start of a file whose later PES carry no decoding time, as ShownStep::reorder
+    void noteReorder(ShownStep& shown, const uint8_t* pkt, int pid, const uint8_t* payload, StreamType type) const;
     [[nodiscard]] int joinVideoPid() const;
     // the time the subtitles of the file being read are counted from where the join goes on from the clock of the
     // file before (endJoinFile), of the program m_joinClockProgram (-1: any); -1: from the file's own first picture
@@ -374,6 +549,7 @@ class TSDemuxer final : public AbstractDemuxer
     [[nodiscard]] bool onJoinClock(int pid, int clockProgram) const;
     [[nodiscard]] static int64_t clockDelta(int64_t a, int64_t b);
     std::map<int, int64_t> m_fileFirstDts;               // the first decoding time of each video stream in the file
+    std::map<int, int> m_fileStartKind;                  // of a later file of a join: the kind of its first picture
     std::pair<int64_t, int64_t> m_videoSpanDts{-1, -1};  // the first and the last decoding time of the first video
     std::map<int, std::vector<std::pair<int64_t, int64_t>>> m_joinGaps;  // by PID, see takeTimeGaps
     std::map<int, std::vector<TimeJump>> m_soundJumps;                   // by PID, see takeTimeJumps
@@ -399,7 +575,13 @@ class TSDemuxer final : public AbstractDemuxer
     // A file read without its listing: the tracks found by their PES headers where it has no PAT, entered in the map
     // as getTrackList enters them
     void adoptPesTracks();
-    [[nodiscard]] int64_t fileVideoStart(const std::string& fileName, int videoPid) const;
+    // (counted: where given, takes the decoding time of the first PES of a file without DTS, its step and whether its
+    // PES hold fields: ShownStep::countedStart, countedFine; shown: where given, takes its first time shown, as
+    // endJoinFile takes it, of its program where ofProgram, -1 not known; kind: where given, the kind of its first
+    // picture, JoinStart; firstTimes: where given with shown, the first PTS of each PID)
+    [[nodiscard]] int64_t fileVideoStart(const std::string& fileName, int videoPid, ShownStep* counted = nullptr,
+                                         int64_t* shown = nullptr, bool ofProgram = false, int* kind = nullptr,
+                                         std::map<int, int64_t>* firstTimes = nullptr) const;
     void endJoinFile();
     [[nodiscard]] int64_t joinedFileSpan(int64_t end, int64_t firstPicture, bool sameProgram) const;
     bool keepJoinSound(int pid, StreamType type, int64_t pts, const uint8_t* data = nullptr,
@@ -710,6 +892,9 @@ class TSDemuxer final : public AbstractDemuxer
     int64_t m_lastVideoPTS;
     int64_t m_lastVideoDTS;
     int64_t m_videoDtsGap;
+    ShownStep m_videoShownStep;       // of the first video, beside m_videoDtsGap
+    bool m_videoDtsGapShown = false;  // m_videoDtsGap was taken from a PES without a decoding time
+    bool m_videoStepOfJoin = false;   // m_videoDtsGap is the step of the first file of the join (endJoinFile)
     std::vector<MPLSPlayItem> m_mplsInfo;
     int64_t m_lastPCRVal;
     bool m_nonMVCVideoFound;

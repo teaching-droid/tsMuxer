@@ -13,7 +13,7 @@ class SubTrackFilter
     static bool isSubTrack(const int pid) { return pid >= 0x10000; }
 
     [[nodiscard]] bool isSupportedTrack(const int pid) const { return m_srcPID == pid; }
-    virtual int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket) = 0;
+    virtual int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket) = 0;
     // The source has ended: what the filter still holds is handed on. A filter that hands every packet on as it
     // comes holds nothing.
     virtual void flush(DemuxedData& /*demuxedData*/, const PIDSet& /*acceptedPIDs*/) {}

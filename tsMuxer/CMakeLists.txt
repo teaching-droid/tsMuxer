@@ -14,6 +14,7 @@ add_executable (tsmuxer
   wavpackStreamReader.cpp
   wavpackFile.cpp
   mkvCopyStreamReader.cpp
+  wvttCopy.cpp
   videoCopyStreamReader.cpp
   bdSsifImport.cpp
   abstractDemuxer.cpp
@@ -23,6 +24,7 @@ add_executable (tsmuxer
   assFile.cpp
   diagnosticReport.cpp
   streamReport.cpp
+  scanChecks.cpp
   sampleCutter.cpp
   batchRunner.cpp
   pgsForcedFilter.cpp
@@ -82,6 +84,7 @@ add_executable (tsmuxer
   pesPacket.cpp
   programStreamDemuxer.cpp
   pgsStreamReader.cpp
+  igStreamReader.cpp
   simplePacketizerReader.cpp
   singleFileMuxer.cpp
   srtStreamReader.cpp

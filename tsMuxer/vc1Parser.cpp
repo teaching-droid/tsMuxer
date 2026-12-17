@@ -15,32 +15,60 @@
 
 using namespace std;
 
-const char* pict_type_str[4] = {"I_TYPE", "P_TYPE", "B_TYPE", "BI_TYPE"};
-
 namespace
 {
-int get_unary(BitStreamReader& bitReader, const bool stop, const int len)
-{
-    int i;
-    for (i = 0; i < len && bitReader.getBit() != stop; i++);
-    return i;
-}
+// FRAMERATENR 1..7, in frames per thousand seconds.
+constexpr int kRateNumerators[8] = {0, 24000, 25000, 30000, 50000, 60000, 48000, 72000};
+// FRAMERATEDR 1..2.
+constexpr int kRateDenominators[3] = {0, 1000, 1001};
+// ASPECT_RATIO 1..13; 0, 14 and 15 are not looked up here.
+constexpr int kAspectRatios[14][2] = {{0, 1},   {1, 1},   {12, 11}, {10, 11}, {16, 11}, {40, 33}, {24, 11},
+                                      {20, 11}, {32, 11}, {80, 33}, {18, 11}, {15, 11}, {64, 33}, {160, 99}};
 
-int decode012(BitStreamReader& bitReader)
-{
-    const int n = bitReader.getBit();
-    if (n == 0)
-        return 0;
-    return bitReader.getBit() + 1;
-}
+// Coded size from a 12 bit field.
+uint16_t codedSize(const unsigned value) { return static_cast<uint16_t>((value + 1) * 2); }
 }  // namespace
 
-// ---------------------------- VC1Unit ------------------------------------------
-
-void VC1Unit::updateBits(const int bitOffset, const int bitLen, const int value) const
+uint8_t* Vc1Unit::findNextStartCode(uint8_t* begin, uint8_t* end)
 {
-    // Through a scratch buffer, as NALUnit::updateBits: the bit writer stores whole 32 bit words, and a field near the
-    // end of the unit made it read and write past the buffer. Only the bytes the field covers are copied back.
+    if (begin >= end || end - begin < 3)
+        return end;
+    uint8_t* const marker = findStartCodeMarker(begin, end);
+    return marker != nullptr ? marker - 2 : end;
+}
+
+int64_t Vc1Unit::unescapeBuffer(uint8_t* data, const int64_t count)
+{
+    delete[] m_nalBuffer;
+    m_nalBuffer = nullptr;
+    m_nalBufferLen = 0;
+    if (count <= 0)
+        return 0;
+    m_nalBuffer = new uint8_t[static_cast<size_t>(count)];
+    uint8_t* out = m_nalBuffer;
+    bool afterRemoved = false;
+    for (int64_t i = 0; i < count; ++i)
+    {
+        const uint8_t b = data[i];
+        if (!afterRemoved && count >= 4 && b == 3 && i >= 2 && i <= count - 2 && data[i - 2] == 0 && data[i - 1] == 0 &&
+            data[i + 1] <= 3)
+        {
+            afterRemoved = true;  // the next byte is copied as it is
+            continue;
+        }
+        afterRemoved = false;
+        *out++ = b;
+    }
+    m_nalBufferLen = static_cast<size_t>(out - m_nalBuffer);
+    return static_cast<int64_t>(m_nalBufferLen);
+}
+
+// ---------------------------- Vc1Unit ------------------------------------------
+
+void Vc1Unit::updateBits(const int bitOffset, const int bitLen, const int value) const
+{
+    // Writes through a scratch buffer and copies back only the bytes the field covers, so that the whole words the bit
+    // writer stores stay inside the held bytes.
     uint8_t* ptr = bitReader.getBuffer() + bitOffset / 8;
     const int byteOffset = bitOffset % 8;
     const int endBitsPostfix = 8 - ((bitOffset + bitLen) % 8);
@@ -69,32 +97,30 @@ void VC1Unit::updateBits(const int bitOffset, const int bitLen, const int value)
     memcpy(ptr, scratch, touched);
 }
 
-// ---------------------------- VC1SequenceHeader ------------------------------------------
+// ---------------------------- Vc1SequenceHeader ------------------------------------------
 
-string VC1SequenceHeader::getStreamDescr() const
+string Vc1SequenceHeader::getStreamDescr() const
 {
     std::ostringstream rez;
     rez << "Profile: ";
     switch (profile)
     {
-    case Profile::SIMPLE:
+    case Vc1Profile::SIMPLE:
         rez << "Simple";
         break;
-    case Profile::MAIN:
+    case Vc1Profile::MAIN:
         rez << "Main";
         break;
-    case Profile::COMPLEX:
+    case Vc1Profile::COMPLEX:
         rez << "Complex";
         break;
-    case Profile::ADVANCED:
-        // level is a uint8_t, and streaming one prints the CHARACTER with that code rather than
-        // the number. Advanced profile level 3 came out as "Advanced@" followed by a control
-        // character, which is what issue 883 reports as a cosmetic bug.
+    case Vc1Profile::ADVANCED:
+        // level printed as a number, not as a character.
         rez << "Advanced@" << static_cast<int>(level);
         break;
     }
 
-    rez << " Resolution: " << coded_width << ':' << coded_height;
+    rez << " Resolution: " << codedWidth << ':' << codedHeight;
     rez << (interlace ? 'i' : 'p') << "  ";
     rez << "Frame rate: ";
     const double fps = getFPS();
@@ -105,22 +131,17 @@ string VC1SequenceHeader::getStreamDescr() const
     return rez.str();
 }
 
-double VC1SequenceHeader::getFPS() const
+double Vc1SequenceHeader::getFPS() const
 {
-    if (time_base_num == 0 || time_base_den == 0)
+    if (rateNum == 0 || rateDen == 0)
         return 0;
-    const double fps = time_base_den / static_cast<double>(time_base_num);
-    // if (fps > 25.0 && pulldown)
-    //	fps /= 1.25;
+    const double fps = rateDen / static_cast<double>(rateNum);
     return fps;
 }
 
-void VC1SequenceHeader::setFPS(const double value)
+void Vc1SequenceHeader::setFPS(const double value)
 {
-    // if (value < 25.0 && pulldown)
-    //	value *= 1.25;
-
-    if (m_fpsFieldBitVal > 0)
+    if (rateBitPos > 0)
     {
         int nr;
         const int time_scale = lround(value) * 1000;
@@ -129,8 +150,8 @@ void VC1SequenceHeader::setFPS(const double value)
              time_scale == 60000) &&
             (num_units_in_tick == 1000 || num_units_in_tick == 1001))
         {
-            time_base_den = time_scale;
-            time_base_num = num_units_in_tick;
+            rateDen = time_scale;
+            rateNum = num_units_in_tick;
         }
         else
             THROW(ERR_VC1_ERR_FPS, "Can't overwrite stream fps. Non standard fps values not supported for VC-1 streams")
@@ -157,72 +178,91 @@ void VC1SequenceHeader::setFPS(const double value)
         }
         const int dr = (num_units_in_tick == 1000) ? 1 : 2;
 
-        updateBits(m_fpsFieldBitVal, 8, nr);
-        updateBits(m_fpsFieldBitVal + 8, 4, dr);
+        updateBits(rateBitPos, 8, nr);
+        updateBits(rateBitPos + 8, 4, dr);
     }
 }
 
-int VC1SequenceHeader::decode_sequence_header()
+int Vc1SequenceHeader::readSequence()
 {
+    if (m_nalBufferLen == 0)
+        return NOT_ENOUGH_BUFFER;
     try
     {
-        bitReader.setBuffer(m_nalBuffer, m_nalBuffer + m_nalBufferLen);  // skip 00 00 01 xx marker
-        profile = static_cast<Profile>(bitReader.getBits(2));
-        if (profile == Profile::COMPLEX)
-            LTRACE(LT_WARN, 0, "WMV3 Complex Profile is not fully supported");
+        bitReader.setBuffer(m_nalBuffer, m_nalBuffer + m_nalBufferLen);
+        profile = static_cast<Vc1Profile>(bitReader.getBits(2));
+        if (profile == Vc1Profile::ADVANCED)
+        {
+            readAdvanced();
+            return 0;
+        }
 
-        else if (profile == Profile::ADVANCED)
-            return decode_sequence_header_adv();
+        const bool simple = profile == Vc1Profile::SIMPLE;
+        if (profile == Vc1Profile::COMPLEX)
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: complex profile streams are handled only in part");
+        }
         else
         {
-            const auto res_sm = bitReader.getBits<uint8_t>(2);  // reserved
-            if (res_sm)
+            const unsigned lowBits = bitReader.getBits(2);
+            if (lowBits != 0)
             {
-                LTRACE(LT_ERROR, 0, "Reserved RES_SM=" << res_sm << " is forbidden");
+                LTRACE(
+                    LT_ERROR, 0,
+                    "VC-1 sequence header: the low bits of the simple/main profile code are " << lowBits << ", not 0");
                 return NALUnit::UNSUPPORTED_PARAM;
             }
         }
 
-        bitReader.skipBits(8);                                 // frmrtq_postproc, bitrtq_postproc
-        if (bitReader.getBit() && profile == Profile::SIMPLE)  // loop_filter
-            LTRACE(LT_WARN, 0, "LOOPFILTER shell not be enabled in simple profile");
-        if (bitReader.getBit())  // reserved res_x8
-            LTRACE(LT_WARN, 0, "1 for reserved RES_X8 is forbidden");
-        bitReader.skipBit();                        // multires
-        const int res_fasttx = bitReader.getBit();  // reserved
-        if (!res_fasttx)
-            LTRACE(LT_WARN, 0, "0 for reserved RES_FASTTX is forbidden");
-        if (profile == Profile::SIMPLE && !bitReader.getBit())  // fastuvmc
+        bitReader.skipBits(8);  // frame rate and bit rate for post processing
+        if (bitReader.getBit() && simple)
         {
-            LTRACE(LT_ERROR, 0, "FASTUVMC unavailable in Simple Profile");
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: LOOPFILTER is set, which the simple profile does not allow");
+        }
+        if (bitReader.getBit())
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: the reserved bit after LOOPFILTER is 1, it must be 0");
+        }
+        bitReader.skipBit();  // MULTIRES
+        const bool lastBitsPresent = !bitReader.getBit();
+        if (lastBitsPresent)
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: the reserved bit after MULTIRES is 0, it must be 1");
+        }
+        if (simple)
+        {
+            if (!bitReader.getBit())
+            {
+                LTRACE(LT_ERROR, 0, "VC-1 sequence header: FASTUVMC is 0, which the simple profile does not allow");
+                return NALUnit::UNSUPPORTED_PARAM;
+            }
+            if (bitReader.getBit())
+            {
+                LTRACE(LT_ERROR, 0,
+                       "VC-1 sequence header: EXTENDED_MV is set, which the simple profile does not allow");
+                return NALUnit::UNSUPPORTED_PARAM;
+            }
+        }
+        bitReader.skipBits(3);
+        if (bitReader.getBit())
+        {
+            LTRACE(LT_ERROR, 0, "VC-1 sequence header: the reserved bit after VSTRANSFORM is 1, it must be 0");
             return NALUnit::UNSUPPORTED_PARAM;
         }
-        if (profile == Profile::SIMPLE && bitReader.getBit())  // extended_mv
-        {
-            LTRACE(LT_ERROR, 0, "Extended MVs unavailable in Simple Profile");
-            return NALUnit::UNSUPPORTED_PARAM;
-        }
-        bitReader.skipBits(3);  // dquant, vstransform
-
-        if (bitReader.getBit())  // res_transtab
-        {
-            LTRACE(LT_ERROR, 0, "1 for reserved RES_TRANSTAB is forbidden\n");
-            return NALUnit::UNSUPPORTED_PARAM;
-        }
-        bitReader.skipBits(2);  // overlap, resync_marker
-
+        bitReader.skipBits(2);
         rangered = bitReader.getBit();
-        if (rangered && profile == Profile::SIMPLE)
-            LTRACE(LT_WARN, 0, "RANGERED should be set to 0 in simple profile");
-        max_b_frames = bitReader.getBits<uint8_t>(3);
-        bitReader.skipBits(2);  // quantizer_mode
+        if (rangered && simple)
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: RANGERED is 1, a simple profile stream is expected to have it 0");
+        }
+        maxBFrames = static_cast<uint8_t>(bitReader.getBits(3));
+        bitReader.skipBits(2);
         finterpflag = bitReader.getBit();
-
-        if (!bitReader.getBit())  // res_rtm_flag
-            LTRACE(LT_WARN, 0, "Old WMV3 version detected.");
-        // When res_fasttx is 0, the next 16 bits are reserved transform coefficients
-        // from older WMV3 streams (empirically observed as 0x402F).
-        if (!res_fasttx)
+        if (!bitReader.getBit())
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: the stream uses an old version of the format");
+        }
+        if (lastBitsPresent)
             bitReader.skipBits(16);
         return 0;
     }
@@ -232,118 +272,99 @@ int VC1SequenceHeader::decode_sequence_header()
     }
 }
 
-int VC1SequenceHeader::decode_sequence_header_adv()
+void Vc1SequenceHeader::readAdvanced()
 {
-    level = bitReader.getBits<uint8_t>(3);
+    level = static_cast<uint8_t>(bitReader.getBits(3));
     if (level >= 5)
-        LTRACE(LT_WARN, 0, "Reserved LEVEL " << static_cast<int>(level));
-    bitReader.skipBits(11);  // chromaformat, frmrtq_postproc, bitrtq_postproc, postprocflag
-    coded_width = (bitReader.getBits<uint16_t>(12) + 1) * 2;
-    coded_height = (bitReader.getBits<uint16_t>(12) + 1) * 2;
+    {
+        LTRACE(LT_WARN, 0, "VC-1 sequence header: LEVEL " << static_cast<int>(level) << " is a reserved value");
+    }
+    bitReader.skipBits(11);  // colour difference format, quantized rates, post processing flag
+    codedWidth = codedSize(bitReader.getBits(12));
+    codedHeight = codedSize(bitReader.getBits(12));
     pulldown = bitReader.getBit();
     interlace = bitReader.getBit();
     tfcntrflag = bitReader.getBit();
     finterpflag = bitReader.getBit();
     bitReader.skipBit();
     psf = bitReader.getBit();
-    /*
-if(psf) { //PsF, 6.1.13
-    LTRACE(LT_ERROR, 0, "Progressive Segmented Frame mode: not supported (yet)");
-            return NALUnit::UNSUPPORTED_PARAM;
-}
-    */
-    max_b_frames = 7;
-    if (bitReader.getBit())
-    {  // Display Info - decoding is not affected by it
-        uint16_t w, h;
-        uint8_t ar = 0;
-        display_width = w = bitReader.getBits<uint16_t>(14) + 1;
-        display_height = h = bitReader.getBits<uint16_t>(14) + 1;
-        if (bitReader.getBit())
-            ar = bitReader.getBits<uint8_t>(4);
-        if (ar > 0 && ar < 14)
-        {
-            sample_aspect_ratio = ff_vc1_pixel_aspect[ar];
-        }
-        else if (ar == 15)
-        {
-            w = bitReader.getBits<uint8_t>(8);
-            h = bitReader.getBits<uint8_t>(8);
-            sample_aspect_ratio = AVRational(w, h);
-        }
+    maxBFrames = 7;
 
-        if (bitReader.getBit())
-        {  // framerate stuff
-            if (bitReader.getBit())
+    if (bitReader.getBit())  // display extension
+    {
+        bitReader.skipBits(14);  // display width
+        bitReader.skipBits(14);  // display height
+        if (bitReader.getBit())  // aspect ratio flag
+        {
+            const unsigned aspect = bitReader.getBits(4);
+            if (aspect >= 1 && aspect <= 13)
+                sampleAspect = AVRational(kAspectRatios[aspect][0], kAspectRatios[aspect][1]);
+            else if (aspect == 15)
             {
-                time_base_num = 32;
-                time_base_den = bitReader.getBits<uint16_t>(16) + 1;
+                const int horiz = static_cast<int>(bitReader.getBits(8));
+                const int vert = static_cast<int>(bitReader.getBits(8));
+                sampleAspect = AVRational(horiz, vert);
+            }
+        }
+        if (bitReader.getBit())  // frame rate flag
+        {
+            if (bitReader.getBit())  // explicit frame rate
+            {
+                rateDen = static_cast<int>(bitReader.getBits(16)) + 1;
+                rateNum = 32;
             }
             else
             {
-                m_fpsFieldBitVal = bitReader.getBitsCount();
-                const auto nr = bitReader.getBits<uint8_t>(8);
-                const auto dr = bitReader.getBits<uint8_t>(4);
-                if (nr > 0 && nr < 8 && dr > 0 && dr < 3)
+                rateBitPos = bitReader.getBitsCount();
+                const unsigned nr = bitReader.getBits(8);
+                const unsigned dr = bitReader.getBits(4);
+                if (nr >= 1 && nr <= 7 && dr >= 1 && dr <= 2)
                 {
-                    time_base_num = ff_vc1_fps_dr[dr - 1];
-                    time_base_den = ff_vc1_fps_nr[nr - 1] * 1000;
+                    rateDen = kRateNumerators[nr];
+                    rateNum = kRateDenominators[dr];
                 }
                 else
-                    LTRACE(LT_WARN, 0, "Invalid fps value");
+                {
+                    LTRACE(LT_WARN, 0, "VC-1 sequence header: the frame rate code is not valid");
+                }
             }
         }
-
-        if (bitReader.getBit())
-            bitReader.skipBits(24);  // color_prim, transfer_char, matrix_coef
+        if (bitReader.getBit())  // colour format flag
+            bitReader.skipBits(24);
     }
 
-    hrd_param_flag = bitReader.getBit();
-    if (hrd_param_flag)
+    hrdParamFlag = bitReader.getBit();
+    if (hrdParamFlag)
     {
-        hrd_num_leaky_buckets = bitReader.getBits<uint8_t>(5);
-        bitReader.skipBits(8);  // bitrate exponent, buffer size exponent
-        for (int i = 0; i < hrd_num_leaky_buckets; i++) bitReader.skipBits(32);  // hrd_rate[n], hrd_buffer[n]
+        hrdBuckets = static_cast<int>(bitReader.getBits(5));
+        bitReader.skipBits(8);  // rate and buffer size exponents
+        for (int i = 0; i < hrdBuckets; ++i) bitReader.skipBits(32);
     }
-    return 0;
 }
 
-int VC1SequenceHeader::decode_entry_point()
+int Vc1SequenceHeader::readEntryPoint()
 {
+    if (m_nalBufferLen == 0)
+        return NOT_ENOUGH_BUFFER;
     try
     {
-        bitReader.setBuffer(m_nalBuffer, m_nalBuffer + m_nalBufferLen);  // skip 00 00 01 xx marker
-        bitReader.skipBit();                                             // blink = broken link
-        bitReader.skipBit();                                             // clentry = closed entry
-        bitReader.skipBit();                                             // panscanflag
-        bitReader.skipBit();                                             // refdist flag
-        bitReader.skipBit();                                             // loop_filter
-        bitReader.skipBit();                                             // fastuvmc
-        const int extended_mv = bitReader.getBit();
-        bitReader.skipBits(6);  // dquant, vstransform, overlap, quantizer_mode
-
-        if (hrd_param_flag)
+        bitReader.setBuffer(m_nalBuffer, m_nalBuffer + m_nalBufferLen);
+        bitReader.skipBits(6);
+        const bool extendedMv = bitReader.getBit();
+        bitReader.skipBits(6);
+        if (hrdParamFlag)
+            for (int i = 0; i < hrdBuckets; ++i) bitReader.skipBits(8);
+        if (bitReader.getBit())  // coded size flag
         {
-            for (int i = 0; i < hrd_num_leaky_buckets; i++) bitReader.skipBits(8);  // hrd_full[n]
+            codedWidth = codedSize(bitReader.getBits(12));
+            codedHeight = codedSize(bitReader.getBits(12));
         }
-
-        if (bitReader.getBit())
-        {
-            coded_width = (bitReader.getBits<uint16_t>(12) + 1) * 2;
-            coded_height = (bitReader.getBits<uint16_t>(12) + 1) * 2;
-        }
-        if (extended_mv)
-            bitReader.skipBit();  // extended_dmv
-        if (bitReader.getBit())
-        {
-            // av_log(avctx, AV_LOG_ERROR, "Luma scaling is not supported, expect wrong picture\n");
-            bitReader.skipBits(3);  // Y range, ignored for now
-        }
-        if (bitReader.getBit())
-        {
-            // av_log(avctx, AV_LOG_ERROR, "Chroma scaling is not supported, expect wrong picture\n");
-            bitReader.skipBits(3);  // UV range, ignored for now
-        }
+        if (extendedMv)
+            bitReader.skipBit();
+        if (bitReader.getBit())  // luma range mapping
+            bitReader.skipBits(3);
+        if (bitReader.getBit())  // chroma range mapping
+            bitReader.skipBits(3);
         return 0;
     }
     catch (BitStreamException&)
@@ -352,16 +373,20 @@ int VC1SequenceHeader::decode_entry_point()
     }
 }
 
-// -------------------------- VC1Frame ---------------------------
+// ---------------------------- Vc1FrameHeader ------------------------------------------
 
-int VC1Frame::decode_frame_direct(const VC1SequenceHeader& sequenceHdr, uint8_t* buffer, const uint8_t* end)
+int Vc1FrameHeader::readFrame(const Vc1SequenceHeader& seq, uint8_t* begin, const uint8_t* end)
 {
+    if (begin >= end)
+        return NOT_ENOUGH_BUFFER;
     try
     {
-        bitReader.setBuffer(buffer, end);  // skip 00 00 01 xx marker
-        if (sequenceHdr.profile < Profile::ADVANCED)
-            return vc1_parse_frame_header(sequenceHdr);
-        return vc1_parse_frame_header_adv(sequenceHdr);
+        bitReader.setBuffer(begin, end);
+        if (seq.profile < Vc1Profile::ADVANCED)
+            readSimpleMain(seq);
+        else
+            readAdvanced(seq);
+        return 0;
     }
     catch (BitStreamException&)
     {
@@ -369,95 +394,60 @@ int VC1Frame::decode_frame_direct(const VC1SequenceHeader& sequenceHdr, uint8_t*
     }
 }
 
-int VC1Frame::vc1_parse_frame_header(const VC1SequenceHeader& sequenceHdr)
+void Vc1FrameHeader::readSimpleMain(const Vc1SequenceHeader& seq)
 {
-    if (sequenceHdr.finterpflag)
-        bitReader.skipBit();  // interpfrm
-    bitReader.skipBits(2);    // framecnt
-    if (sequenceHdr.rangered)
-        bitReader.skipBit();  // rangeredfrm
-    pict_type = static_cast<VC1PictType>(bitReader.getBit());
-    if (sequenceHdr.max_b_frames > 0)
-    {
-        if (pict_type == VC1PictType::I_TYPE)
-        {
-            if (bitReader.getBit())
-                pict_type = VC1PictType::I_TYPE;
-            else
-                pict_type = VC1PictType::B_TYPE;
-        }
-        else
-            pict_type = VC1PictType::P_TYPE;
-    }
+    if (seq.finterpflag)
+        bitReader.skipBit();  // INTERPFRM
+    bitReader.skipBits(2);    // FRMCNT
+    if (seq.rangered)
+        bitReader.skipBit();  // RANGEREDFRM
+    if (bitReader.getBit())
+        picType = Vc1PicType::P_TYPE;
+    else if (seq.maxBFrames == 0)
+        picType = Vc1PicType::I_TYPE;
     else
-        pict_type = (pict_type != VC1PictType::I_TYPE) ? VC1PictType::P_TYPE : VC1PictType::I_TYPE;
-    return 0;
+        picType = bitReader.getBit() ? Vc1PicType::I_TYPE : Vc1PicType::B_TYPE;
 }
 
-int VC1Frame::vc1_parse_frame_header_adv(const VC1SequenceHeader& sequenceHdr)
+void Vc1FrameHeader::readAdvanced(const Vc1SequenceHeader& seq)
 {
-    fcm = sequenceHdr.interlace ? decode012(bitReader) : 0;
+    if (!seq.interlace)
+        fcm = 0;
+    else if (!bitReader.getBit())
+        fcm = 0;
+    else
+        fcm = bitReader.getBit() ? 2 : 1;
 
-    if (fcm == 2)  // is coded field
+    if (fcm == 2)
     {
-        switch (bitReader.getBits(3))
-        {
-        case 0:
-        case 1:
-            pict_type = VC1PictType::I_TYPE;
-            break;
-        case 2:
-        case 3:
-            pict_type = VC1PictType::P_TYPE;
-            break;
-        case 4:
-        case 5:
-            pict_type = VC1PictType::B_TYPE;
-            break;
-        case 6:
-        case 7:
-            pict_type = VC1PictType::BI_TYPE;
-            break;
-        default:;
-        }
+        // Type of the first field.
+        static constexpr Vc1PicType firstField[8] = {Vc1PicType::I_TYPE,  Vc1PicType::I_TYPE, Vc1PicType::P_TYPE,
+                                                     Vc1PicType::P_TYPE,  Vc1PicType::B_TYPE, Vc1PicType::B_TYPE,
+                                                     Vc1PicType::BI_TYPE, Vc1PicType::BI_TYPE};
+        picType = firstField[bitReader.getBits(3)];
     }
     else
     {
-        switch (get_unary(bitReader, false, 4))
-        {
-        case 0:
-            pict_type = VC1PictType::P_TYPE;
-            break;
-        case 1:
-            pict_type = VC1PictType::B_TYPE;
-            break;
-        case 2:
-            pict_type = VC1PictType::I_TYPE;
-            break;
-        case 3:
-            pict_type = VC1PictType::BI_TYPE;
-            break;
-        case 4:
-            pict_type = VC1PictType::P_TYPE;  // skipped pic
-            break;
-        default:;
-        }
+        // Variable length code: 0 P, 10 B, 110 I, 1110 BI, 1111 skipped (taken as P).
+        static constexpr Vc1PicType byOnes[5] = {Vc1PicType::P_TYPE, Vc1PicType::B_TYPE, Vc1PicType::I_TYPE,
+                                                 Vc1PicType::BI_TYPE, Vc1PicType::P_TYPE};
+        int ones = 0;
+        while (ones < 4 && bitReader.getBit()) ++ones;
+        picType = byOnes[ones];
     }
 
-    if (sequenceHdr.tfcntrflag)
+    if (seq.tfcntrflag)
         bitReader.skipBits(8);  // TFCNTR
-    if (sequenceHdr.pulldown)
+
+    if (seq.pulldown)
     {
-        rptfrmBitPos = bitReader.getBitsCount();
-        if (!sequenceHdr.interlace || sequenceHdr.psf)
-        {
-            rptfrm = bitReader.getBits<uint8_t>(2);  // Repeat Frame Count (0 .. 3)
-        }
+        pulldownBitPos = bitReader.getBitsCount();
+        if (!seq.interlace || seq.psf)
+            rptfrm = static_cast<uint8_t>(bitReader.getBits(2));
         else
         {
-            tff = bitReader.getBit();  // TFF (top field first)
-            rff = bitReader.getBit();  // RFF (repeat first field)
+            tff = bitReader.getBit();
+            rff = bitReader.getBit();
         }
     }
-    return 0;
 }

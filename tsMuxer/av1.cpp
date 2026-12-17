@@ -586,6 +586,45 @@ std::vector<std::vector<uint8_t>> av1_extract_priv_data(const uint8_t* buff, con
     return result;
 }
 
+// ** THE STREAM'S OWN SEQUENCE HEADER IS NOT PUT BEHIND A COPY. ** The one av1C holds went in front of the first
+// block or sample also where that block carries a sequence header of its own, and the copy need not be the same:
+// the output began with two sequence headers that did not agree. The copy goes in front only where the block or
+// sample carries none; the other configuration OBUs (metadata) go in front as before.
+std::vector<uint8_t> av1_config_obus_for(const std::vector<std::vector<uint8_t>>& configObus, const uint8_t* sample,
+                                         const uint8_t* end)
+{
+    bool ownSeqHdr = false;
+    while (sample < end && !ownSeqHdr)
+    {
+        Av1ObuHeader hdr;
+        const int hdrLen = hdr.parse(sample, end);
+        if (hdrLen < 0)
+            break;
+        int lebLen = 0;
+        const int64_t payloadLen =
+            hdr.obu_has_size_field ? decodeLeb128(sample + hdrLen, end, lebLen) : end - (sample + hdrLen);
+        if (payloadLen < 0 || payloadLen > end - (sample + hdrLen + lebLen))
+            break;
+        // a sequence header that does not parse (a reserved profile) is none a reader can use: the copy stays
+        if (hdr.obu_type == Av1ObuType::SEQUENCE_HEADER && payloadLen > 0)
+        {
+            std::vector<uint8_t> escaped(static_cast<size_t>(payloadLen) * 2 + 16);
+            const uint8_t* const payload = sample + hdrLen + lebLen;
+            const int escapedLen =
+                av1_add_emulation_prevention(payload, payload + payloadLen, escaped.data(), escaped.size());
+            Av1SequenceHeader seqHdr;
+            ownSeqHdr = escapedLen > 0 && seqHdr.deserialize(escaped.data(), escapedLen) == 0;
+        }
+        sample += hdrLen + lebLen + payloadLen;
+    }
+    std::vector<uint8_t> out;
+    for (const auto& obu : configObus)
+        if (!ownSeqHdr || obu.size() < 4 ||
+            static_cast<Av1ObuType>((obu[3] >> 3) & 0x0f) != Av1ObuType::SEQUENCE_HEADER)
+            out.insert(out.end(), obu.begin(), obu.end());
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Emulation prevention (same algorithm as H.264/HEVC Annex-B)
 // ---------------------------------------------------------------------------
@@ -609,12 +648,12 @@ int av1_start_codes_to_low_overhead(const uint8_t* src, const uint8_t* end, std:
             return -1;
         }
 
-        uint8_t* const nextStartCode = NALUnit::findNALWithStartCode(curObu, dataEnd, true);
-
-        // Trailing zeros belong to the next start code, not to this OBU. Trimmed the same way the
-        // reader trims them, so the two agree about where an OBU ends.
-        uint8_t* obuPayloadEnd = nextStartCode;
-        while (obuPayloadEnd > curObu + hdrLen && obuPayloadEnd[-1] == 0) obuPayloadEnd--;
+        // ** THE ZERO BYTES IN FRONT OF A START CODE ARE THE OBU'S OWN. ** The start code of AV1 is 00 00 01 (the AV1
+        // carriage in a transport stream), and an OBU runs to it: an OBU whose payload ends in zero bytes keeps them.
+        // They were taken off as if they were part of a four byte start code, and a picture lost its last bytes, or
+        // got 03 for its last 00 where three zeros ended it. The reader cuts the OBUs at the same place.
+        uint8_t* const nextStartCode = NALUnit::findNALWithStartCode(curObu, dataEnd, false);
+        const uint8_t* const obuPayloadEnd = nextStartCode;
 
         const uint8_t* payload = curObu + hdrLen;
         const int payloadWithEPLen = static_cast<int>(obuPayloadEnd - payload);

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 
 #include "abstractStreamReader.h"
 #include "limits.h"
@@ -68,6 +69,15 @@ class MPEGStreamReader : public AbstractStreamReader
         setFPS(fps);
         m_fpsFromContainer = true;
     }
+    // Whether the source states that the container's rate is constant (METADemuxer rateIsConstant): asked once, and
+    // only where a demux would write that rate into a stream that states none
+    [[nodiscard]] bool containerRateConstant()
+    {
+        if (m_containerRateConstant < 0)
+            m_containerRateConstant = m_rateConstantSource && m_rateConstantSource() ? 1 : 0;
+        return m_containerRateConstant == 1;
+    }
+    void setRateConstantSource(std::function<bool()> source) { m_rateConstantSource = std::move(source); }
 
     // Where the rate comes from for a stream that names none, when no fps= and no container rate is given either: the
     // times of its packets in a transport stream. Asked only then, since it reads the file; without it, 25. It is told
@@ -130,6 +140,13 @@ class MPEGStreamReader : public AbstractStreamReader
     // less its decoding time): the first field of a later file not on the clock of the one before is shown that much
     // later against the last picture of the file before than their PES say (joinLeadAt)
     static constexpr int64_t LOSS_MARK_JOINED = INT64_C(1) << 59;
+    // atNs of a mark that gives the step of the source's picture times around a hole or a loss, as the demuxer
+    // measured it (PictureHoles): toNs is its length in ns (judgeMarkScale)
+    static constexpr int64_t LOSS_MARK_STEP = INT64_C(1) << 62;
+    // atNs of a mark where the clock of the stream goes on anew within one file (a discontinuity declared, or a jump of
+    // the times of more than 10 s, as of two recordings put one after the other byte by byte): the marks after it are
+    // on a clock of their own (otherClock). Two of the kinds above at once, which no other mark carries.
+    static constexpr int64_t LOSS_MARK_CLOCK = LOSS_MARK_STEP | LOSS_MARK_JOINED;
     // The longest step from one picture to the next a kept hole may make, in internal ticks: 0.7 s, as a transport
     // stream allows between two picture times; a Matroska output sets a longer one
     void setHoleBound(const int64_t ticks) { m_holeBound = ticks; }
@@ -155,8 +172,8 @@ class MPEGStreamReader : public AbstractStreamReader
         lostCount = m_outcomeLostCount;
         return outcome;
     }
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     /*
      * Colour description from the bitstream, as the coded values of ISO/IEC 23091-4. Returns
      * false when the stream does not signal one. Matroska output writes these into the Colour
@@ -225,6 +242,9 @@ class MPEGStreamReader : public AbstractStreamReader
     bool m_eof;
     double m_fps;
     bool m_fpsFromContainer = false;
+    std::function<bool()> m_rateConstantSource;
+    bool m_containerRateWritten = false;  // the rate of the container was written into the stream (updateFPS)
+    int m_containerRateConstant = -1;  // m_rateConstantSource asked: 1 constant, 0 not; -1 not asked yet
     double m_speedChangedFrom = 0;  // speedChangedFrom()
     int64_t m_pcrIncPerFrame;
     int64_t m_pcrIncPerField;
@@ -237,6 +257,7 @@ class MPEGStreamReader : public AbstractStreamReader
     // The block is handed over when the mux ends (METADemuxer::readClose): by the mux, so that a mux which stops
     // before the end of its sources (--cut-end) has its block, and a reader that only measures a file has none.
     void giveStreamReport();
+    [[nodiscard]] const StreamReport& streamReport() const { return m_report; }
 
    protected:
     const uint8_t* m_lastDecodedPos;
@@ -261,11 +282,22 @@ class MPEGStreamReader : public AbstractStreamReader
     // I or IRAP picture). Once for each picture, in their order. dts: its decoding time as the reader counts it (before
     // the depth); dtsMove, where given: a move of the decoding times alone, in whole frames, where the presentation
     // time is right and the decoding times stand early (the order count bridged the loss, the pictures lost were not
-    // counted)
+    // counted). readAfter, where given for an anchor picture of a stream with B pictures: the pictures read after it up
+    // to the next anchor picture, that one too; shownMove: a move of its presentation time alone, where the first
+    // picture after a clean hole of the decoding times is one of them, in whole frames (anchorHoleMove)
+    struct ReadAfter
+    {
+        int64_t byte;      // of the data given, where the picture begins
+        int64_t dtsAfter;  // how far its decoding time stands after this one's in the count
+    };
     [[nodiscard]] bool lossBefore(int64_t atByte) const;
-    int64_t lossMove(int64_t atByte, bool keyPicture, int64_t pts, int64_t dts, int64_t* dtsMove = nullptr);
+    int64_t lossMove(int64_t atByte, bool keyPicture, int64_t pts, int64_t dts, int64_t* dtsMove = nullptr,
+                     const std::vector<ReadAfter>* readAfter = nullptr, int64_t* shownMove = nullptr);
     // The second field of a frame begins at atByte: a PES time of it is no time of a frame (once, in their order)
     void lossField(int64_t atByte);
+    // The presentation time the picture read last is shown at: m_curPts, less the move of a clean hole where the
+    // picture was read after the clock moved there but is shown before the hole (lossMove)
+    [[nodiscard]] int64_t shownPts() const { return m_curPts - m_shownBack; }
     // the byte of the data given that pos in the buffer holds
     [[nodiscard]] int64_t byteOf(const uint8_t* pos) const { return m_bytesGiven - (m_bufEnd - pos); }
 
@@ -281,6 +313,39 @@ class MPEGStreamReader : public AbstractStreamReader
     };
     std::vector<LossMark> m_lossMarks;    // in the order of the data
     std::vector<LossMark> m_unevenMarks;  // LOSS_MARK_UNEVEN, in the order of the data
+    // What a time of the source lasts in the output: where fps= changes the speed of the video, its pictures are
+    // counted at that rate while the source's times step at the stream's own, so a span of them lasts speedChangedFrom
+    // / getFPS times as long counted (the times of the marks are scaled by it); 1 elsewhere
+    double m_markScale = 1.0;
+    void scaleMarks(double scale);
+    // ** fps= THAT NAMES THE STEP OF THE TIMES IS NO SPEED CHANGE FOR THEM. ** A stream whose header names another
+    // rate than its times step at (25 fps in the header, the times at 24) is put right by fps= of that step: its times
+    // last as long in the output as in the source, and a hole scaled by speedChangedFrom / getFPS was kept a picture
+    // too long per 24 of it at 24 for 25 (541 ms for 500). The step of the times the demuxer gives (LOSS_MARK_STEP)
+    // tells which: at fps= and not at the stream's own rate, the marks are not scaled; at any other, as before.
+    int64_t m_sourceStepNs = 0;  // the first step given (0: none)
+    bool m_scaleJudged = false;  // m_markScale was set against it
+    void judgeMarkScale();
+    // ** A PES THAT GIVES NO DECODING TIME MOVES NONE. ** A transport stream whose PES carry only the time each picture
+    // is shown (as some muxers write them) gives the marks that time as the decoding time too, and an anchor picture
+    // then stands after the B pictures read after it. The decoding times after a hole were moved by such marks, a B
+    // picture read after the picture moved at was no longer shown back at its own time, and two pictures came out at
+    // one time, with decoding times that did not rise (HEVC). The marks move the decoding times only once one of them
+    // gave a decoding time of its own (before the time it is shown, or the decoding time of a Video for Windows track);
+    // else the decoding times go on with the count, moved with the picture (lossMove).
+    bool m_marksDecode = false;
+    // ** NO HOLE IS KEPT WHERE fps= GIVES THE RATE OF A STREAM THAT NAMES NONE. ** (holeRateUnknown) A stream that
+    // gives no frame rate of its own (HEVC without timing in its VPS and SPS, AV1 without timing info) is timed at the
+    // rate fps= sets, and nothing says at which rate the source's times step: where fps= changes the speed, a time of
+    // the source does not last as long in the output (m_markScale stays 1), and a hole was kept a picture or more too
+    // long, the video late by it to the end. Such a hole is closed, as tsMuxeR 4.0.0 closed every hole, and a warning
+    // says so with no length (keepHole); the warning of an uneven stretch gives no length either (unevenMarks), and the
+    // picture after a loss is not moved to its own time either: it keeps its count, with the warning of a loss that
+    // cannot be measured (lossMove).
+    bool m_rateChecked = false;   // updateFPS ran
+    bool m_rateFromLine = false;  // the rate was set before that and not by the container: fps= of the line
+    bool m_ownRateNamed = false;  // the stream named a rate of its own
+    [[nodiscard]] bool holeRateUnknown() const { return m_rateFromLine && !m_ownRateNamed; }
     // the presentation times of the last pictures, by the byte of the data given where each begins (a second field:
     // INT64_MIN)
     struct PictureAt
@@ -299,7 +364,10 @@ class MPEGStreamReader : public AbstractStreamReader
     {
         return m_lossJoinByte > m_lastPictureByte && atByte >= m_lossJoinByte;
     }
-    int64_t m_lossJoinByte = -1;  // where the last later file of a join begins in the data given
+    // where the later file of a join that the reader is in or comes to next begins in the data given, and where the
+    // files after it begin (data given at once can hold the starts of several)
+    int64_t m_lossJoinByte = -1;
+    std::vector<int64_t> m_lossJoinAhead;
     // LOSS_MARK_JOINED: the byte of each such PES and its presentation time less its decoding time, internal ticks
     std::vector<std::pair<int64_t, int64_t>> m_joinLeads;
 
@@ -320,7 +388,16 @@ class MPEGStreamReader : public AbstractStreamReader
     bool m_lossBaseKnown = false;
     int64_t m_lossBase = 0;                 // the PES time less the presentation time of the pictures before the loss
     std::vector<int64_t> m_baseCandidates;  // the same of each picture before the loss, until its first after
-    int64_t m_lossBaseDts = 0;              // and of the decoding times
+    // the PES time of the first picture shown after the last clean hole taken up: a picture marked as one before a
+    // clean hole and shown before that time is one of that hole, read after its first picture after it, and gives the
+    // next hole or loss no measure (notBefore)
+    int64_t m_cleanShownAfter = INT64_MIN;
+    int64_t m_cleanAfterByte = -1;  // and the byte its PES begins at
+    [[nodiscard]] bool notBefore(const LossMark& mark) const;
+    // whether a mark is on another clock than the hole whose marks a walk began after (byte from)
+    [[nodiscard]] bool otherClock(int64_t from, const LossMark& mark, int64_t& decodedTo) const;
+    std::vector<int64_t> m_clockStarts;  // LOSS_MARK_CLOCK: the bytes where the clock goes on anew, in order
+    int64_t m_lossBaseDts = 0;  // and of the decoding times
     std::vector<int64_t> m_baseDtsCandidates;
     bool m_afterLoss = false;     // a loss lies behind, and no key picture came since
     bool m_lossDtsMoved = false;  // its decoding times were moved already (lossMove)
@@ -346,7 +423,34 @@ class MPEGStreamReader : public AbstractStreamReader
     int64_t m_holeBound = INTERNAL_PTS_FREQ * 7 / 10;
     // shownFrom: how much earlier than the picture moved at the first picture shown after the hole is shown
     int64_t keepHole(int64_t ahead, bool measured, int64_t pts, int64_t shownFrom = 0);
-    [[nodiscard]] int64_t holeShownFrom(const LossMark& after) const;
+    // the move keepHole makes where the count stands before the time of the source by ahead, measured; 0 for none
+    [[nodiscard]] int64_t holeMoveOf(int64_t ahead) const;
+    // a clean hole of the decoding times whose first picture after it is read after an anchor picture shown after it
+    // (anchorHoleMove): the byte of its mark after the hole, the move the anchor was shown later by, and the time it
+    // was shown at; -1 for none
+    int64_t m_decodingHoleAt = -1;
+    int64_t m_decodingHoleMove = 0;
+    int64_t m_decodingHoleShown = 0;
+    [[nodiscard]] int64_t anchorHoleMove(size_t from, int64_t atByte, int64_t dts,
+                                         const std::vector<ReadAfter>& readAfter);
+    // of the last clean hole the clock moved at (keepHole): the time of the source less the presentation time there,
+    // the move, and for how many pictures read after it one shown before the hole is looked for; the move taken off
+    // the picture read last (shownPts), the move its decoding time is given without (pictureDts), and the byte of the
+    // marks of the last picture that is given it so
+    static constexpr int HOLE_REACH = 16;
+    int64_t m_holeOffset = 0;
+    int64_t m_holeMove = 0;
+    int m_holeReach = 0;
+    int64_t m_shownBack = 0;
+    int64_t m_dtsBack = 0;
+    int64_t m_dtsHoldTo = -1;
+    // the byte of the marks of the last picture, of those whose marks begin at m_lossMarks[from] (as far as
+    // HOLE_REACH pictures, up to the marks of a loss or another hole), marked as one shown before a clean hole after
+    // which the source shows its first picture at shownAfter; -1 where none, or where the hole of the source is not
+    // as long as the move (lossMove)
+    [[nodiscard]] int64_t lastShownBefore(size_t from, int64_t shownAfter, int64_t move) const;
+    // (pictures, where given: how many pictures are shown from there up to the picture of the mark after)
+    [[nodiscard]] int64_t holeShownFrom(const LossMark& after, int64_t* pictures = nullptr) const;
     // the latest presentation time of the pictures read (not of a second field): a clean hole moves at a picture
     // shown after all of them, so that no picture after it is shown before one read before it (lossMove)
     int64_t m_shownMax = INT64_MIN;
@@ -366,6 +470,11 @@ class MPEGStreamReader : public AbstractStreamReader
 
    public:
     [[nodiscard]] int64_t getDeliveredFrames() const override { return m_totalFrameNum; }
+    // the pictures written: those read less those left out (by a cut, or before the first parameter sets)
+    [[nodiscard]] int64_t getWrittenFrames() const { return m_totalFrameNum - m_framesLeftOut; }
+    // Why a stream gave no picture where its parameter sets are missing (emptyTrackReason): each kind of set, and
+    // whether it is missing
+    static std::string missingSetsText(const char* codec, std::initializer_list<std::pair<const char*, bool>> sets);
     // The bytes of the units the reader went through, from the first start code on, and how many of them are in
     // units the codec cannot have (unusableUnit). Video of another codec has start codes too, and some of what
     // follows them passes for a parameter set or a picture: a track mostly of such units is not this codec.
@@ -422,6 +531,8 @@ class MPEGStreamReader : public AbstractStreamReader
     virtual bool interlacedForRate(void* curNalUnit) { return interlacedBy(curNalUnit); }
     // Whether an interlaced stream codes whole frames only, so that the time of each picture is that of a frame
     virtual bool codesFramesOnly(void* curNalUnit) { return false; }
+    // Whether the stream's header can say a rate, as updateStreamFps writes it there
+    [[nodiscard]] virtual bool carriesFps(double fps) const { return true; }
     // Whether the stream keeps a hole of the source's picture times (LOSS_MARK_CLEAN): not where the reader writes a
     // timing of its own at one rate into it
     [[nodiscard]] virtual bool keepsHoles() const { return true; }
@@ -432,6 +543,8 @@ class MPEGStreamReader : public AbstractStreamReader
     [[nodiscard]] bool isPartStart() const { return m_partStartSource && m_partStartSource(m_totalFrameNum); }
     double m_packetFps = -1.0;  // -1: not asked yet
     virtual void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) = 0;
+    // Writes the rate into a stream header that has none; false where the stream cannot carry it there
+    virtual bool addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) { return false; }
     virtual void updateStreamAR(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) {}
     void fillAspectBySAR(double sar);
     virtual bool isIFrame() = 0;

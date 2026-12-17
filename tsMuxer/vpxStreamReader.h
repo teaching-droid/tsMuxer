@@ -29,9 +29,14 @@ class VpxStreamReader final : public MPEGStreamReader
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override { return 0; }
     [[nodiscard]] bool needSPSForSplit() const override { return false; }
     int prepareDemuxPacket(uint8_t* data, int size, const uint8_t** outData) override;
+    // A demux: the frame count of the IVF file header, written once the frames are known
+    bool beforeFileCloseEvent(File& file) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     // From an IVF file, the bytes read from it: its headers are not in the frames that are counted otherwise
     int64_t getProcessedSize() override;
+    // A later file of a join: an IVF file begins with its own file header, and a frame the file before ended in is
+    // left out
+    void onJoinedFileStart() override;
 
     // An IVF file header: its codec (true for VP9), picture size and frame rate. False when data is not one.
     static bool readIvfHeader(const uint8_t* data, int size, bool& vp9, double& fps);
@@ -81,6 +86,9 @@ class VpxStreamReader final : public MPEGStreamReader
     uint32_t m_ivfDamagedSize = 0;      // a frame size no frame can have: the file is damaged from there
     int64_t m_ivfRead = 0;              // the bytes of an IVF file handed over so far
     int64_t m_ivfLeftOut = 0;           // the bytes of the file left out after that
+    bool m_ivfJoin = false;             // the next block begins a later file of a join, with its file header
+    int m_joinFile = 1;                 // the file of a join being read, from 1
+    int64_t m_ivfLeftOutBefore = 0;     // of the bytes left out, those of the files before the one being read
     // demux: an IVF file
     std::vector<uint8_t> m_demuxBuffer;
     bool m_ivfHeaderWritten = false;

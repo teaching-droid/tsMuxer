@@ -8,14 +8,14 @@
 static constexpr uint64_t MAX_PTS = 8589934592 - 1;
 static constexpr uint8_t PES_DATA_ALIGNMENT = 4;
 
-static int64_t get_pts(const uint8_t* p)
+// The 33-bit time held in 5 bytes: 3 bits in the first byte, then 15 bits in each of the two following byte pairs.
+// The prefix bits and the marker bits are not looked at.
+static int64_t readTimeField(const uint8_t* field)
 {
-    auto pts = static_cast<int64_t>((p[0] >> 1) & 0x07) << 30;
-    int val = p[1] << 8 | p[2];
-    pts |= (val >> 1) << 15;
-    val = p[3] << 8 | p[4];
-    pts |= val >> 1;
-    return pts;
+    const int64_t high = (field[0] >> 1) & 0x07;
+    const int64_t middle = ((field[1] << 8) | field[2]) >> 1;
+    const int64_t low = ((field[3] << 8) | field[4]) >> 1;
+    return (high << 30) | (middle << 15) | low;
 }
 
 static void set_pts_int(uint8_t* p, const int64_t pts, const int preffix)
@@ -159,8 +159,8 @@ struct PESPacket
         flagsLo = 0;
     }
 
-    int64_t getPts() { return get_pts(reinterpret_cast<uint8_t*>(this) + HEADER_SIZE); }
-    int64_t getDts() { return get_pts(reinterpret_cast<uint8_t*>(this) + HEADER_SIZE + PTS_SIZE); }
+    int64_t getPts() { return readTimeField(reinterpret_cast<uint8_t*>(this) + HEADER_SIZE); }
+    int64_t getDts() { return readTimeField(reinterpret_cast<uint8_t*>(this) + HEADER_SIZE + PTS_SIZE); }
 
     void setPts(const int64_t pts)
     {

@@ -66,11 +66,11 @@ class AbstractStreamReader : public BaseAbstractStreamReader
         m_bufEnd = m_buffer + dataLen;
     }
     virtual int getTmpBufferSize() { return MAX_AV_PACKET_SIZE; }
-    virtual int readPacket(AVPacket& avPacket) = 0;
-    virtual int flushPacket(AVPacket& avPacket) = 0;
+    virtual int readPacket(MediaPacket& avPacket) = 0;
+    virtual int flushPacket(MediaPacket& avPacket) = 0;
     virtual int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) { return 0; }
     [[nodiscard]] virtual int getStreamHDR() const { return 0; }
-    virtual void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) {}
+    virtual void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) {}
     virtual void setStreamIndex(const int index) { m_streamIndex = index; }
     [[nodiscard]] int getStreamIndex() const { return m_streamIndex; }
     // The source this reader was given, so a failure part way through a file can say WHICH file
@@ -99,6 +99,11 @@ class AbstractStreamReader : public BaseAbstractStreamReader
     // The track waited for the other streams of its file (its read answered DATA_DELAYED), and the next setBuffer
     // brings its first data behind that wait
     virtual void afterWait() {}
+    // The packet given last is a piece of a longer one, and more of it follows with the same times (a PGS segment over
+    // 32 KB): the muxers join the pieces to one PES, or one record of a demux, only while no packet of another track
+    // comes between them, and METADemuxer reads such a track on before any other. A reader that hands out the packets
+    // of a reader it holds answers as that one does.
+    [[nodiscard]] virtual bool morePiecesFollow() const { return false; }
     // The same, placed by the data: a later file of a join begins at byte atByte of the data given to the reader (a
     // join of transport streams or Matroska files, which their demuxer reads as one stream)
     virtual void addJoinStart(int64_t atByte) {}
@@ -109,7 +114,7 @@ class AbstractStreamReader : public BaseAbstractStreamReader
     virtual bool beforeFileCloseEvent(File& file) { return true; }
     virtual void onSplitEvent() {}
     virtual void setDemuxMode(const bool value) { m_demuxMode = value; }
-    virtual bool isPriorityData(AVPacket* packet) { return false; }
+    virtual bool isPriorityData(MediaPacket* packet) { return false; }
     [[nodiscard]] virtual bool needSPSForSplit() const { return false; }
     virtual bool isSecondary() { return m_secondary; }
     // Why a track of the right codec gave no frame at all, when the reader can tell (a stream that lacks a unit every

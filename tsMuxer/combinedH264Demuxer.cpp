@@ -137,6 +137,29 @@ void CombinedH264Demuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
 
 int CombinedH264Demuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize)
 {
+    std::map<int, int64_t> before;
+    for (const auto& [pid, data] : demuxedData) before[pid] = static_cast<int64_t>(data.size());
+    const int rez = demuxBlock(demuxedData, acceptedPIDs, discardSize);
+    for (const auto& [pid, data] : demuxedData)
+    {
+        m_handedBytes[pid] += static_cast<int64_t>(data.size()) - before[pid];
+        m_dataHanded = m_dataHanded || m_handedBytes[pid] > 0;
+    }
+    return rez;
+}
+
+std::vector<int64_t> CombinedH264Demuxer::takeJoinStarts(const int pid)
+{
+    const auto found = m_joinStartBytes.find(pid);
+    if (found == m_joinStartBytes.end())
+        return {};
+    std::vector<int64_t> result;
+    result.swap(found->second);
+    return result;
+}
+
+int CombinedH264Demuxer::demuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize)
+{
     if (m_firstDemuxCall)
     {
         fillPids(acceptedPIDs, 0);
@@ -154,6 +177,11 @@ int CombinedH264Demuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet
         m_lastReadRez = readRez;
         return BufferedFileReader::DATA_NOT_READY;
     }
+    // a later file of a join begins here in the data of both views
+    if (isFirstBlock && readedBytes > 0 && (m_dataHanded || m_tmpBuffer.size() > 0))
+        for (const int pid : {m_avcStreamIndex, m_mvcStreamIndex})
+            if (pid >= 0)
+                m_joinStartBytes[pid].push_back(m_handedBytes[pid]);
 
     if (readedBytes + m_tmpBuffer.size() == 0 || (readedBytes == 0 && m_lastReadRez == BufferedReader::DATA_EOF))
     {
@@ -249,7 +277,7 @@ void CombinedH264Demuxer::setFileIterator(FileNameIterator* itr)
 
 CombinedH264Filter::CombinedH264Filter(const int demuxedPID) : SubTrackFilter(demuxedPID) {}
 
-int CombinedH264Filter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket)
+int CombinedH264Filter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket)
 {
     if (m_firstDemuxCall)
     {
@@ -257,8 +285,8 @@ int CombinedH264Filter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acce
         m_firstDemuxCall = false;
     }
 
-    uint8_t* curNal = avPacket.data;
-    uint8_t* dataEnd = avPacket.data + avPacket.size;
+    uint8_t* curNal = avPacket.payload;
+    uint8_t* dataEnd = avPacket.payload + avPacket.payloadSize;
     uint8_t* nextNal = NALUnit::findNALWithStartCode(curNal + 3, dataEnd, true);
     int64_t discardSize = 0;
 
@@ -286,5 +314,5 @@ int CombinedH264Filter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acce
         nextNal = NALUnit::findNALWithStartCode(curNal + 3, dataEnd, true);
     }
 
-    return avPacket.size - static_cast<int>(discardSize);
+    return avPacket.payloadSize - static_cast<int>(discardSize);
 }

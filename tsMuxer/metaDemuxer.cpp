@@ -44,6 +44,7 @@ static bool isKnownTrackParam(const std::string& name);
 #include "h264StreamReader.h"
 #include "hevcDolbyVisionFilter.h"
 #include "hevcStreamReader.h"
+#include "igStreamReader.h"
 #include "lpcmStreamReader.h"
 #include "matroskaDemuxer.h"
 #include "mkvCopyStreamReader.h"
@@ -63,6 +64,7 @@ static bool isKnownTrackParam(const std::string& name);
 #include "trueHDAC3MergeReader.h"
 #include "tsDemuxer.h"
 #include "tsMuxer.h"
+#include "utf8Converter.h"
 #include "vc1StreamReader.h"
 #include "videoCopyStreamReader.h"
 #include "vodCoreException.h"
@@ -71,6 +73,7 @@ static bool isKnownTrackParam(const std::string& name);
 #include "vpxStreamReader.h"
 #include "vvcStreamReader.h"
 #include "wavpackStreamReader.h"
+#include "wvttCopy.h"
 
 extern "C"
 {
@@ -90,6 +93,16 @@ static std::filesystem::path pathOfName(const std::string& name)
     return {toWide(name).data()};
 #else
     return {std::u8string(name.begin(), name.end())};
+#endif
+}
+
+// The path a file is opened by: on Windows a long one takes the form Windows reads at any length (windowsPath)
+static std::filesystem::path pathOfFile(const std::string& name)
+{
+#ifdef _WIN32
+    return pathOfName(windowsPath(name));
+#else
+    return pathOfName(name);
 #endif
 }
 
@@ -688,6 +701,38 @@ static std::array<unsigned, 6> keptHdr10()
     return out;
 }
 
+namespace
+{
+// A file opened only to be looked at, quietly, for as long as this lives: the lines of the look and the marks it
+// leaves (sLastMsg, V3_flags, the HDR10 values) are of no concern to the job, which reads the file itself and says what
+// it has to then. traceWarnings::silent keeps a warning given once a file for that read.
+struct QuietLook
+{
+    struct NullBuffer final : std::streambuf
+    {
+        int overflow(const int c) override { return traits_type::not_eof(c); }
+    } null;
+    std::streambuf* out = std::cout.rdbuf(&null);
+    std::streambuf* err = std::cerr.rdbuf(&null);
+    const bool lastMsg = sLastMsg;
+    const int flags = V3_flags;
+    const std::array<unsigned, 6> hdr10 = keptHdr10();
+    const bool wasSilent = traceWarnings::silent;
+    QuietLook() { traceWarnings::silent = true; }
+    QuietLook(const QuietLook&) = delete;
+    QuietLook& operator=(const QuietLook&) = delete;
+    ~QuietLook()
+    {
+        std::cout.rdbuf(out);
+        std::cerr.rdbuf(err);
+        sLastMsg = lastMsg;
+        V3_flags = flags;
+        std::copy(hdr10.begin(), hdr10.end(), HDR10_metadata);
+        traceWarnings::silent = wasSilent;
+    }
+};
+}  // namespace
+
 // What one track of a container may hold waiting to be muxed. It was 192 MiB, below the 256 MiB a video reader takes a
 // picture up to (MAX_TMP_BUFFER_SIZE): a 250 MiB picture from Matroska was refused here, with a message about
 // the frame rate. The room above 256 MiB is for the data of the track that follows such a picture.
@@ -1131,14 +1176,20 @@ int64_t METADemuxer::getDemuxedSize()
     return rez + m_containerReader.getDiscardedSize();
 }
 
-int METADemuxer::readPacket(AVPacket& avPacket)
+void METADemuxer::packetLeftOut(const MediaPacket& packet)
+{
+    if (auto* srt = dynamic_cast<SRTStreamReader*>(packet.producer); srt != nullptr && packet.payloadSize > 0)
+        srt->recordLeftOut(packet);
+}
+
+int METADemuxer::readPacket(MediaPacket& avPacket)
 
 {
-    avPacket.stream_index = 0;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
+    avPacket.trackNo = 0;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
     avPacket.addedBytes = 0;
-    avPacket.codec = nullptr;
+    avPacket.producer = nullptr;
     m_lastReadRez = 0;
     int delayedReadOn = 0;  // how often a held back stream was read on in this call (below)
     while (true)
@@ -1206,6 +1257,27 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                         cReader->resetDelayedMark();
                 }
         }
+        // ** THE PIECES OF A PACKET STAY TOGETHER. ** A reader hands a packet over MAX_AV_PACKET_SIZE out in pieces
+        // with the same times (a PGS segment over 32 KB), and the muxers join them to one PES, or one record of a
+        // demux, only while no packet of another track comes between them. A track of a container that had waited
+        // for its data (DATA_DELAYED) and got it between two pieces had not been up for its time, and was taken
+        // between them where that time was not later than theirs: the segment was split over two PES with the other
+        // track's PES between them, the second beginning inside the segment's data, and a demuxed .sup got a second
+        // header inside the segment. A stream whose reader says more of its packet follows (morePiecesFollow) is
+        // taken first now. Every stream was read above as before: only the choice changes, and a packet held back
+        // after a gap (m_held) waits as it did.
+        if (!m_flushDataMode)
+            for (int i = 0; i < static_cast<int>(m_codecInfo.size()); i++)
+            {
+                const StreamInfo& si = m_codecInfo[i];
+                if (!si.m_held && si.lastReadRez != BufferedFileReader::DATA_DELAYED &&
+                    si.lastReadRez != BufferedFileReader::DATA_EOF2 && si.m_streamReader->morePiecesFollow())
+                {
+                    minDtsIndex = i;
+                    minDts = si.m_lastDTS;
+                    break;
+                }
+            }
         if (minDtsIndex != -1)
         {
             m_muxPos = (std::max)(m_muxPos, minDts);
@@ -1216,8 +1288,8 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                 avPacket = chosen.m_heldPacket;
                 chosen.m_held = false;
                 chosen.m_lastDTS =
-                    avPacket.dts +
-                    (avPacket.codecID == CODEC_S_SRT || avPacket.codecID == CODEC_S_MKVCOPY ? 0 : avPacket.duration);
+                    avPacket.decodeTime +
+                    (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY ? 0 : avPacket.shownDuration);
                 if (!m_quiet)
                     updateReport(true);
                 return 0;
@@ -1233,10 +1305,10 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                     // the timeshift added, and the timeshift was added again below. With timeshift=5000ms 57 of 95
                     // subtitles of a disc came up to 10 s after they were due. A reader that does say keeps its
                     // own word; one that does not leaves its stream where it stood.
-                    avPacket.data = nullptr;
-                    avPacket.size = 0;
-                    avPacket.duration = 0;
-                    avPacket.dts = avPacket.pts =
+                    avPacket.payload = nullptr;
+                    avPacket.payloadSize = 0;
+                    avPacket.shownDuration = 0;
+                    avPacket.decodeTime = avPacket.presentTime =
                         m_codecInfo[minDtsIndex].m_lastDTS - m_codecInfo[minDtsIndex].m_timeShift;
                     const int res = m_codecInfo[minDtsIndex].m_streamReader->readPacket(avPacket);
                     m_codecInfo[minDtsIndex].m_lastAVRez = res;
@@ -1285,14 +1357,14 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                 }
                 // add time shift from external sync source
                 // add static time shift
-                avPacket.dts += m_codecInfo[minDtsIndex].m_timeShift;
-                avPacket.pts += m_codecInfo[minDtsIndex].m_timeShift;
+                avPacket.decodeTime += m_codecInfo[minDtsIndex].m_timeShift;
+                avPacket.presentTime += m_codecInfo[minDtsIndex].m_timeShift;
                 // A text subtitle's duration is how long it stays on screen, not how long until the
                 // next one, which can start sooner and even overlap it. Timed by its end, an overlapping
                 // subtitle was read after the other tracks had passed its start.
                 m_codecInfo[minDtsIndex].m_lastDTS =
-                    avPacket.dts +
-                    (avPacket.codecID == CODEC_S_SRT || avPacket.codecID == CODEC_S_MKVCOPY ? 0 : avPacket.duration);
+                    avPacket.decodeTime +
+                    (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY ? 0 : avPacket.shownDuration);
                 // ** THE SOUND AFTER THE GAP OF A JOIN WAITS FOR ITS TIME. ** A stream is chosen by where its last
                 // packet ends, and where a join put a gap in its times (takeTimeGaps), its next packet comes the gap
                 // later than that. It was handed on at once, ahead of the video before it, and a transport stream
@@ -1305,16 +1377,16 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                 // before the stream's first data the gap is measured from the stream's own start (a gap at the start
                 // of a cut part's sound): a first read that asked for more data set its time to the gap already
                 const bool firstData = !chosen.m_dataOut;
-                if (avPacket.size > 0)
+                if (avPacket.payloadSize > 0)
                     chosen.m_dataOut = true;
                 // the same for the packet after a move of the clock by PES marks, which needs no measure
-                const bool afterMark = chosen.m_markGap > 0 && !chosen.m_flushed && avPacket.size > 0;
+                const bool afterMark = chosen.m_markGap > 0 && !chosen.m_flushed && avPacket.payloadSize > 0;
                 if (afterMark)
                     chosen.m_markGap = 0;
                 // (the gap of a join belongs to a later packet than the one after a move)
                 const bool afterJoinGap =
-                    !afterMark && !chosen.m_joinGaps.empty() && !chosen.m_flushed && avPacket.size > 0 &&
-                    avPacket.dts - (firstData ? chosen.m_timeShift : endBefore) >= chosen.m_joinGaps.front() / 2;
+                    !afterMark && !chosen.m_joinGaps.empty() && !chosen.m_flushed && avPacket.payloadSize > 0 &&
+                    avPacket.decodeTime - (firstData ? chosen.m_timeShift : endBefore) >= chosen.m_joinGaps.front() / 2;
                 if (afterJoinGap || afterMark)
                 {
                     if (afterJoinGap)
@@ -1323,13 +1395,13 @@ int METADemuxer::readPacket(AVPacket& avPacket)
                     for (int i = 0; i < static_cast<int>(m_codecInfo.size()); i++)
                         if (i != minDtsIndex && !m_codecInfo[i].m_flushed &&
                             m_codecInfo[i].lastReadRez != BufferedFileReader::DATA_EOF2 &&
-                            m_codecInfo[i].m_lastDTS < avPacket.dts)
+                            m_codecInfo[i].m_lastDTS < avPacket.decodeTime)
                             othersBehind = true;
                     if (othersBehind)
                     {
                         chosen.m_heldPacket = avPacket;
                         chosen.m_held = true;
-                        chosen.m_lastDTS = avPacket.dts;
+                        chosen.m_lastDTS = avPacket.decodeTime;
                         continue;
                     }
                 }
@@ -1865,7 +1937,7 @@ int64_t METADemuxer::esVideoLengthNs(const std::string& codec, const std::map<st
     std::vector<uint8_t> buffer(MAX_AV_PACKET_SIZE + BLOCK);
     int64_t first = INT64_MAX, last = INT64_MIN;
     bool eof = false;
-    AVPacket packet;
+    MediaPacket packet;
     try
     {
         for (;;)
@@ -1877,10 +1949,10 @@ int64_t METADemuxer::esVideoLengthNs(const std::string& codec, const std::map<st
                 {
                     // the last picture, which the reader holds until the end of the stream, as the mux flushes it
                     reader->flushPacket(packet);
-                    if (packet.size > 0 && packet.pts != AV_NOPTS_VALUE_INTERNAL)
+                    if (packet.payloadSize > 0 && packet.presentTime != TIME_UNSET)
                     {
-                        first = (std::min)(first, packet.pts);
-                        last = (std::max)(last, packet.pts);
+                        first = (std::min)(first, packet.presentTime);
+                        last = (std::max)(last, packet.presentTime);
                     }
                     break;
                 }
@@ -1891,10 +1963,10 @@ int64_t METADemuxer::esVideoLengthNs(const std::string& codec, const std::map<st
             }
             if (rez != 0)
                 break;
-            if (packet.size > 0 && packet.pts != AV_NOPTS_VALUE_INTERNAL)
+            if (packet.payloadSize > 0 && packet.presentTime != TIME_UNSET)
             {
-                first = (std::min)(first, packet.pts);
-                last = (std::max)(last, packet.pts);
+                first = (std::min)(first, packet.presentTime);
+                last = (std::max)(last, packet.presentTime);
             }
         }
     }
@@ -1938,32 +2010,55 @@ void METADemuxer::placeJoinedSubtitles()
     {
         auto* srt = dynamic_cast<SRTStreamReader*>(sub.m_streamReader);
         auto* pgs = dynamic_cast<PGSStreamReader*>(sub.m_streamReader);
-        if (!srt && !pgs)
+        const bool copied = dynamic_cast<MatroskaCopyStreamReader*>(sub.m_streamReader) != nullptr;
+        if (!srt && !pgs && !copied)
             continue;
         const std::vector<std::string> subFiles = splitQuotedStr(sub.m_fullStreamName.c_str(), '+');
         if (subFiles.size() < 2)
             continue;
         // A join of Matroska files without video (subtitles only, as save-srt or a demux leaves them) is read by a
         // demuxer of its own, which placed each file where the subtitles of the one before end: the second file's
-        // subtitles came seconds early. It takes the same starts. Other containers move their subtitles themselves.
+        // subtitles came seconds early. It takes the same starts. A join of MP4 or MOV files without video or sound
+        // (WebVTT or tx3g alone) gave every later file its own times, at the start among those of the first: it takes
+        // them too. Its text with sound follows the sound of its files. Other containers move their subtitles
+        // themselves.
         MatroskaDemuxer* mkvJoin = nullptr;
+        MovDemuxer* movJoin = nullptr;
         if (dynamic_cast<ContainerToReaderWrapper*>(sub.m_dataReader))
         {
             const auto it = m_containerReader.m_demuxers.find(sub.m_streamName);
-            mkvJoin = it != m_containerReader.m_demuxers.end() ? dynamic_cast<MatroskaDemuxer*>(it->second.m_demuxer)
-                                                               : nullptr;
-            int64_t start = 0, end = 0;
-            if (!mkvJoin)
+            if (it == m_containerReader.m_demuxers.end())
                 continue;
-            MatroskaDemuxer first(m_readManager);
-            first.openFile(unquoteStr(trimStr(subFiles[0])));
-            if (first.getVideoSpanNano(start, end))
-                continue;  // a file with video: the join follows its own video
+            mkvJoin = dynamic_cast<MatroskaDemuxer*>(it->second.m_demuxer);
+            movJoin = dynamic_cast<MovDemuxer*>(it->second.m_demuxer);
+            if (mkvJoin && !copied)
+            {
+                int64_t start = 0, end = 0;
+                MatroskaDemuxer first(m_readManager);
+                first.openFile(unquoteStr(trimStr(subFiles[0])));
+                if (first.getVideoSpanNano(start, end))
+                    continue;  // a file with video: the join follows its own video
+            }
+            else if (movJoin)
+            {
+                const QuietLook quiet;  // the job reads the file itself, and says what it has to of it then
+                MovDemuxer first(m_readManager);
+                first.openFile(unquoteStr(trimStr(subFiles[0])));
+                if (first.videoLengthNs() > 0 || first.hasSound())
+                    continue;  // a file with video or sound: the join follows its own
+            }
+            else
+                continue;
         }
+        else if (copied)
+            continue;
+        bool anyVideo = false;
+        bool placed = false;
         for (const StreamInfo& video : m_codecInfo)
         {
             if (video.m_codec.empty() || video.m_codec[0] != 'V')
                 continue;
+            anyVideo = true;
             const std::vector<std::string> files = splitQuotedStr(video.m_fullStreamName.c_str(), '+');
             if (files.size() != subFiles.size())
                 continue;
@@ -2043,6 +2138,8 @@ void METADemuxer::placeJoinedSubtitles()
             {
                 if (mkvJoin)
                     mkvJoin->setJoinStarts(starts);
+                else if (movJoin)
+                    movJoin->setJoinStarts(starts);
                 else if (srt)
                     srt->setJoinStarts(starts);
                 else
@@ -2054,8 +2151,25 @@ void METADemuxer::placeJoinedSubtitles()
                        "Subtitles joined from " << subFiles.size()
                                                 << " files: each file starts where the video file at its place in "
                                                    "the join starts.");
+                placed = true;
             }
             break;
+        }
+        // A join of MP4 or MOV files of text alone that no video file places: each file starts where the text track of
+        // the file before it ends (MovDemuxer::accountJoinPart)
+        if (movJoin && !placed)
+        {
+            if (!anyVideo)
+                LTRACE(LT_INFO, 2,
+                       "Subtitles joined from " << subFiles.size()
+                                                << " files: each file starts where the text track of the file before "
+                                                   "it ends.");
+            else
+                LTRACE(LT_WARN, 2,
+                       "Warning: subtitles joined from "
+                           << subFiles.size()
+                           << " files: no video of the job is joined from as many files whose lengths can be read, "
+                              "so each file starts where the text track of the file before it ends.");
         }
     }
 }
@@ -2509,10 +2623,14 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
         return refuse(
             "a track of a join of files is not converted, as ffmpeg reads one file. Mux the join into "
             "one Matroska file first, and convert the track of that file.");
+    // a name that is no file is refused before its tracks are read
+    if (std::error_code ec;
+        !discImage::isInside(file) && !std::filesystem::exists(pathOfFile(nameAlias::resolve(file)), ec) && !ec)
+        return refuse("there is no such file.");
     if (ext == "mpls" || ext == "mpl" || ext == "iso" || addParams.count("dvd-title") || addParams.count("angle") ||
         addParams.count("subTrack") || addParams.count("subClip") || addParams.count("merge-ac3-file") ||
-        addParams.count("merge-ac3-track") || std::filesystem::is_directory(pathOfName(file)) ||
-        !std::filesystem::is_regular_file(pathOfName(file)))
+        addParams.count("merge-ac3-track") || std::filesystem::is_directory(pathOfFile(file)) ||
+        !std::filesystem::is_regular_file(pathOfFile(file)))
         return refuse(
             "a track of a playlist, a disc or a disc title is not converted, as ffmpeg reads one file. Mux "
             "it into one Matroska file first, and convert the track of that file.");
@@ -2841,6 +2959,7 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
             LTRACE(LT_INFO, 2,
                    trackText << " (" << codec.substr(2) << ") is converted to " << audioConvert::describe(s, source)
                              << " by " << ffmpeg << ". This takes as long as reading the track.");
+        readFiles::note(file);  // ffmpeg reads it, and the line then names the file it makes
         string made;
         bool aligned = false;
         if (const string why = audioConvert::run(ffmpeg, source, s, made, aligned); !why.empty())
@@ -2856,6 +2975,9 @@ bool METADemuxer::convertLine(const string& codec, const string& lineStreamName,
             THROW(ERR_SOURCE,
                   trackText << " could not be converted to " << audioConvert::describe(s, source) << ": " << why << ".")
         }
+        const string sourceName = nameAlias::resolve(file);
+        audioConvert::setDemuxName(made, sourceName, track);
+        nameAlias::addShown(made, sourceName);
         map<string, string> p = lineParams;
         p.erase("timeshift");
         if (shiftGiven)
@@ -2914,6 +3036,93 @@ static bool startsAsXml(const std::string& fileName)
         return len - at >= n && memcmp(head + at, text, n) == 0;
     };
     return startsWith("<?xml") || startsWith("<BDN");
+}
+
+// An .mnu file that begins with an IG record
+static bool isIgFile(const std::string& fileName)
+{
+    File file;
+    if (strToLowerCase(extractFileExt(fileName)) != "mnu" ||
+        !file.open(fileName.c_str(), File::ofRead | File::ofOpenExisting))
+        return false;
+    uint8_t head[64]{};
+    const int len = file.read(head, sizeof(head));
+    return IGStreamReader::checkStream(head, len).codecInfo.codecID != 0;
+}
+
+// What an S_HDMV/IGS line cannot have: another kind of file, a join, and the parameters of other kinds of tracks
+static void checkIgLine(const std::vector<std::string>& fileList, const std::map<std::string, std::string>& addParams)
+{
+    for (const std::string& name : fileList)
+        if (const std::string file = unquoteStr(trimStr(name)); strToLowerCase(extractFileExt(file)) != "mnu")
+            THROW(ERR_USAGE, file << " cannot be read on an S_HDMV/IGS line: an IG stream is read from an .mnu file. "
+                                     "Nothing was written.")
+    if (fileList.size() > 1)
+        THROW(ERR_USAGE, "IG files (.mnu) cannot be joined. Give each one a line of its own. Nothing was written.")
+    static const std::set<std::string> taken = {"lang", "timeshift", "track-name"};
+    for (const auto& [name, value] : addParams)
+        if (isKnownTrackParam(name) && taken.count(name) == 0)
+            THROW(ERR_USAGE, name << " cannot be used on an S_HDMV/IGS line. It takes lang= and timeshift=. "
+                                     "Nothing was written.")
+}
+
+// Whether the source states that the pictures of a video track last the same: every step it gives is the length of a
+// picture or a whole number of them (pictures left out), each to within the source's tick. With edgesFree, the
+// first and the last picture of the track are not counted. false where the source gives no steps.
+static bool rateIsConstant(AbstractDemuxer& demuxer, const int pid)
+{
+    AbstractDemuxer::TrackSteps steps;
+    if (pid > 0 && !demuxer.getTrackSteps(static_cast<uint32_t>(pid), steps))
+    {
+        if (steps.tooLargeToCheck)
+            LTRACE(LT_INFO, 2,
+                   "No frame rate was written: no index of this track was found to check the rate quickly. Give fps= "
+                   "to set it"
+                       << (StreamReport::wanted ? "." : ", or run --scan to measure it."));
+        return false;
+    }
+    // a tick of half a frame or more cannot tell a picture from the next
+    if (pid <= 0 || steps.frame <= 0 ||
+        steps.tolerance < 0 || steps.tolerance >= steps.frame / 2 + steps.frame % 2 || steps.parts.empty())
+        return false;
+    // a length of a whole number of frames (k at least minFrames), to within the tolerance
+    const auto fits = [&](const int64_t length, const int64_t minFrames)
+    {
+        if (length < 0 || length > INT64_MAX - steps.frame)
+            return false;
+        const int64_t k = std::max<int64_t>(minFrames, (length + steps.frame / 2) / steps.frame);
+        if (k > INT64_MAX / steps.frame)
+            return false;
+        return std::llabs(length - k * steps.frame) <= steps.tolerance;
+    };
+    int64_t counted = 0;
+    for (size_t p = 0; p < steps.parts.size(); ++p)
+    {
+        const auto& runs = steps.parts[p];
+        int64_t span = 0;  // the length of the part, which must also be whole frames: no drift over its steps
+        for (size_t r = 0; r < runs.size(); ++r)
+        {
+            int64_t count = runs[r].first;
+            if (steps.edgesFree && p == 0 && r == 0)
+                count--;  // the first picture
+            if (steps.edgesFree && p + 1 == steps.parts.size() && r + 1 == runs.size())
+                count--;  // the last picture
+            if (count <= 0)
+                continue;
+            if (!fits(runs[r].second, 1))
+                return false;
+            if (runs[r].second > 0 && count > (INT64_MAX - span) / runs[r].second)
+                return false;
+            span += count * runs[r].second;
+            counted += count;
+        }
+        if (!fits(span, 0))
+            return false;
+    }
+    for (const int64_t t : steps.grid)
+        if (t < steps.grid.front() || !fits(t - steps.grid.front(), 0))
+            return false;
+    return counted >= 8;
 }
 
 int METADemuxer::addStream(const string& codecName, const string& lineStreamName, const map<string, string>& addParams)
@@ -3493,10 +3702,23 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // ** A BDN XML FILE ON A PGS LINE IS REFUSED. ** It was read as PGS, nothing in it was found, and the track was
     // written empty, with a warning only, and the job ended as a success.
     if (codec == "S_HDMV/PGS")
+    {
         for (const std::string& name : fileList)
-            if (const std::string file = unquoteStr(trimStr(name)); startsAsXml(file))
+            if (const std::string file = unquoteStr(trimStr(name)); isIgFile(file))
+                THROW(ERR_USAGE, file << " holds an IG stream, not PGS subtitles. It is read on an S_HDMV/IGS line. "
+                                         "Nothing was written.")
+            else if (startsAsXml(file))
                 THROW(ERR_USAGE, file << " on the S_HDMV/PGS line is an XML file, as a BDN XML file is, not a .sup "
                                          "file. BDN XML input is not supported. Nothing was written.")
+    }
+
+    // An IG file is checked as a whole before anything is written
+    IGStreamReader::FileTimes igTimes;
+    if (codec == "S_HDMV/IGS" && !fileList.empty())
+    {
+        checkIgLine(fileList, addParams);
+        igTimes = IGStreamReader::checkFile(unquoteStr(trimStr(fileList[0])));
+    }
 
     // ** EVERY FILE OF A JOIN IS TESTED FOR ENCRYPTION. ** A reader tests the file it opens (checkEncryptedInput),
     // and the files after the first of a join, or the later clips of a playlist, are read without opening them: an
@@ -4069,8 +4291,119 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                     auto* copyReader = new MatroskaCopyStreamReader(id, std::move(src.codecPrivate),
                                                                     std::move(src.addMappings), src.maxBlockAddId);
                     copyReader->setTextFileOutput(!m_matroskaOutput);
+                    copyReader->setSourceName("track " + std::to_string(pid) + " of " + unquoteStr(fileList[0]) +
+                                              (fileList.size() > 1 ? " and the files joined to it" : ""));
                     codecReader = copyReader;
                 }
+            }
+        }
+        // WebVTT of an MP4 file (wvtt) the same way (WvttCueMerger): S_TEXT/WEBVTT, with the header of its vttC box as
+        // CodecPrivate and each cue with its settings, identifier and comments, or D_WEBVTT/SUBTITLES in WebM, each cue
+        // with its identifier and settings, without the comments and without CodecPrivate (WebM's rules keep WebVTT out
+        // of CodecPrivate)
+        else if (codec == "S_TEXT/UTF8" && addParams.count("keep-text"))
+        {
+            // ** A JOIN IS KEPT AS WEBVTT WHERE EVERY FILE OF IT HOLDS WEBVTT. ** A track has one form: a join of a
+            // WebVTT file and a tx3g file was taken as WebVTT by its first file, the tx3g file then came as SRT text
+            // where records were looked for, and the job failed. Such a join goes as SRT text, as it did before WebVTT
+            // was kept in its own form; the cue settings, identifiers and comments of the WebVTT files are lost. Every
+            // file of the join is looked at, so the warning comes whichever of them is first.
+            // ** A TRACK KEPT AS WEBVTT IS HELD IN MEMORY **, every cue of it, so a track with more samples or cues
+            // than that holds (MovDemuxer::wvttCopyOverLimit) goes as SRT text, with a warning.
+            std::vector<uint8_t> header;
+            std::string vttFile;    // the first file whose track is WebVTT
+            std::string otherFile;  // the first file whose track is not
+            std::string overLimit;  // the first WebVTT file whose track does not fit in memory, and why
+            bool missing = false;   // a file of the join has no such track
+            for (const std::string& entry : fileList)
+            {
+                const std::string file = unquoteStr(trimStr(entry));
+                const std::string ext = strToUpperCase(extractFileExt(file));
+                bool vtt = false;
+                if (ext == "MP4" || ext == "MOV" || ext == "M4V" || ext == "M4A")
+                {
+                    const QuietLook quiet;  // the job reads the file itself, and says what it has to of it then
+                    MovDemuxer part(m_readManager);
+                    part.openFile(entry);
+                    // a file without the track: the join is refused for it further on, as before WebVTT was
+                    // kept, and nothing is said of the form of the track (it was called one whose track is not
+                    // WebVTT, its subtitles kept as SRT text, or another file's track was said to be copied,
+                    // before nothing was written)
+                    std::map<int32_t, TrackInfo> partTracks;
+                    part.getTrackList(partTracks);
+                    if (!partTracks.empty() && partTracks.count(pid) == 0)
+                    {
+                        missing = true;
+                        break;
+                    }
+                    std::vector<uint8_t> partHeader;
+                    vtt = part.wvttCopySource(pid, partHeader);
+                    if (vtt && vttFile.empty())
+                    {
+                        vttFile = file;
+                        header = std::move(partHeader);
+                    }
+                    if (vtt && overLimit.empty())
+                        if (const std::string why = part.wvttCopyOverLimit(pid); !why.empty())
+                            overLimit = "track " + std::to_string(pid) + " of " + file + " is WebVTT and " + why;
+                }
+                if (!vtt && otherFile.empty())
+                    otherFile = file;
+            }
+            bool copied = !missing && !vttFile.empty();
+            if (copied && !otherFile.empty())
+            {
+                LTRACE(LT_WARN, 2,
+                       "Warning: track " << pid << " of " << vttFile << " is WebVTT, and track " << pid << " of "
+                                         << otherFile
+                                         << " is not. The track of a join has one form, so its subtitles are kept as "
+                                            "SRT text.");
+                copied = false;
+            }
+            else if (copied && !overLimit.empty())
+            {
+                LTRACE(LT_WARN, 2,
+                       "Warning: " << overLimit << ", more than keep-text keeps in memory as WebVTT. "
+                                   << (fileList.size() > 1 ? "The track of a join has one form, so the subtitles of "
+                                                             "all its files are kept as SRT text"
+                                                           : "Its subtitles are kept as SRT text")
+                                   << ", without their cue settings, identifiers and comments.");
+                copied = false;
+            }
+            if (copied)
+            {
+                const std::string id = m_matroskaOutput == 2 ? "D_WEBVTT/SUBTITLES" : "S_TEXT/WEBVTT";
+                LTRACE(LT_INFO, 2,
+                       "Track " << pid << " of " << unquoteStr(fileList[0]) << " is WebVTT"
+                                << (m_matroskaOutput ? ", and is copied into the output as " + id + "."
+                                                     : ", and is written in that form."));
+                if (m_matroskaOutput == 2)
+                    header.clear();
+                // the header is written as the CodecPrivate or the head of the .vtt file: bytes in it that are not
+                // valid UTF-8 are written as U+FFFD, as those of the cues are (WvttCueMerger)
+                std::string headerText(header.begin(), header.end());
+                if (UtfConverter::makeValidUtf8(headerText))
+                {
+                    LTRACE(LT_WARN, 2,
+                           "Warning: track "
+                               << pid << " of " << vttFile
+                               << ": its WebVTT header holds bytes that are not valid UTF-8, written as "
+                                  "the replacement character U+FFFD. Save the file as UTF-8 to keep every "
+                                  "character.");
+                    header.assign(headerText.begin(), headerText.end());
+                }
+                // and one that a reader would not take as WebVTT, or would take a cue from that the track does not
+                // have, is made valid, with a warning (WvttCueMerger::validHeader)
+                const std::vector<std::string> faults = WvttCueMerger::validHeader(headerText);
+                for (const std::string& fault : faults)
+                    LTRACE(LT_WARN, 2, "Warning: track " << pid << " of " << vttFile << ": " << fault);
+                if (!faults.empty())
+                    header.assign(headerText.begin(), headerText.end());
+                auto* copyReader =
+                    new MatroskaCopyStreamReader(id, std::move(header), {}, m_matroskaOutput == 2 ? 0 : 1);
+                copyReader->setTextFileOutput(!m_matroskaOutput);
+                copyReader->setEndsAtCut(true);
+                codecReader = copyReader;
             }
         }
     }
@@ -4272,7 +4605,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                             static_cast<uint16_t>(videoWidth), static_cast<uint16_t>(videoHeight), drawing.fps);
                     // A fonts-dir that is not there, as a mistyped name, was passed over without a word
                     if (std::error_code ec;
-                        !drawing.fontsDir.empty() && !std::filesystem::is_directory(pathOfName(drawing.fontsDir), ec))
+                        !drawing.fontsDir.empty() && !std::filesystem::is_directory(pathOfFile(drawing.fontsDir), ec))
                         LTRACE(LT_WARN, 2,
                                "Warning: fonts-dir names " << drawing.fontsDir
                                                            << ", which is not a folder. The track is drawn with the "
@@ -4324,7 +4657,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     codecReader->setTimeOffset(m_timeOffset);
 
     if (m_codecInfo.empty())
-        codecReader->m_flags |= AVPacket::PCR_STREAM;
+        codecReader->m_flags |= MediaPacket::PCR_STREAM;
 
     AbstractReader* dataReader;
     string tmpname = strToLowerCase(fileList[0]);
@@ -4528,6 +4861,15 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 if (containerFps > 0.0)
                     mpegReader->setContainerFPS(containerFps);
             }
+            // Whether that rate is constant: asked from the demuxer of the file only when the reader would write it
+            // into a demuxed stream that states no rate
+            mpegReader->setRateConstantSource(
+                [this, file = fileList[0], pid]
+                {
+                    const auto it = m_containerReader.m_demuxers.find(file);
+                    return it != m_containerReader.m_demuxers.end() && it->second.m_demuxer &&
+                           rateIsConstant(*it->second.m_demuxer, pid);
+                });
             // For a stream that turns out to name no rate either: the times of its packets, asked from the demuxer of
             // the file when it is needed, not before
             const int packetPid = SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid;
@@ -4540,6 +4882,14 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                                : 0.0;
                 });
         }
+    }
+    // fps= of the line: the rate the reader times the pictures at, for the demuxer (setLineFps)
+    else if (const auto* mpegReader = dynamic_cast<MPEGStreamReader*>(codecReader);
+             mpegReader && mpegReader->getFPS() > 0.0 && dataReader == &m_containerReader)
+    {
+        if (const auto demuxerIt = m_containerReader.m_demuxers.find(fileList[0]);
+            demuxerIt != m_containerReader.m_demuxers.end() && demuxerIt->second.m_demuxer)
+            demuxerIt->second.m_demuxer->setLineFps(pid, mpegReader->getFPS());
     }
 
     // fields for SS PG stream
@@ -4559,6 +4909,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         if (strEndWith(tmpname, ".sup"))
             pgStream->setSrcContainerType(AbstractStreamReader::ContainerType::ctSUP);
     }
+    if (auto* igStream = dynamic_cast<IGStreamReader*>(codecReader))
+        igStream->setFileTimes(igTimes);
     //
 
     auto itr = addParams.find("timeshift");
@@ -4614,8 +4966,9 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // pictures into a file of their own put the word in the name, so that is where it comes
     // from, exactly as the language and the delay do.
     //
-    // An explicit default= always wins, because that is the user saying it outright.
-    if (!codec.empty() && codec[0] == 'S' && addParams.find("default") == addParams.end() && !fileList.empty() &&
+    // An explicit default= always wins, because that is the user saying it outright. An IG track is no subtitle.
+    const bool subtitleLine = !codec.empty() && codec[0] == 'S' && codec != "S_HDMV/IGS";
+    if (subtitleLine && addParams.find("default") == addParams.end() && !fileList.empty() &&
         isForcedSubtitleName(fileList[0]))
     {
         streamInfo.m_addParams["default"] = "forced";
@@ -4627,7 +4980,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // With default= given, the name still says what the track is: a Matroska output marks it forced (FlagForced)
     // unless forced= says otherwise. The window writes default=all for the subtitle chosen as the default one, and
     // a forced file chosen so lost its flag.
-    else if (!codec.empty() && codec[0] == 'S' && addParams.find("forced") == addParams.end() && !fileList.empty() &&
+    else if (subtitleLine && addParams.find("forced") == addParams.end() && !fileList.empty() &&
              isForcedSubtitleName(fileList[0]))
         streamInfo.m_addParams["forced"] = "";
 
@@ -4805,13 +5158,13 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 // tracks of the file are AC-3.
                 if (const auto id = trackIt->second.m_srcParams.find("srccodecid");
                     codecName == "A_AC3" && id != trackIt->second.m_srcParams.end() &&
-                    id->second == MATROSKA_CODEC_ID_AUDIO_TRUEHD)
+                    id->second == kCodecA_TRUEHD)
                 {
                     std::string ac3;
                     for (const auto& [other, info] : trackList)
                         if (const auto oid = info.m_srcParams.find("srccodecid");
                             oid != info.m_srcParams.end() &&
-                            (oid->second == MATROSKA_CODEC_ID_AUDIO_AC3 || oid->second == MATROSKA_CODEC_ID_AUDIO_EAC3))
+                            (oid->second == kCodecA_AC3 || oid->second == kCodecA_EAC3))
                             ac3 += (ac3.empty() ? "" : ", ") + std::to_string(other);
                     if (const auto last = ac3.rfind(", "); last != std::string::npos)
                         ac3.replace(last, 2, " and ");
@@ -5241,7 +5594,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 streamInfo.m_addParams["srcstartms"] = int64ToStr((ns + (ns > 0 ? 500000 : -500000)) / 1000000);
                 streamInfo.m_timeShift += ticks;
                 if (streamInfo.m_timeShift > 0)
-                    streamInfo.m_lastDTS = FFMAX(streamInfo.m_lastDTS, streamInfo.m_timeShift);
+                    streamInfo.m_lastDTS = largerOf(streamInfo.m_lastDTS, streamInfo.m_timeShift);
                 const auto msText = [](const int64_t t)
                 { return doubleToStr(static_cast<double>(t > 0 ? t : -t) / 90.0, 3) + " ms"; };
                 if (!startVideoFile.empty())
@@ -5283,7 +5636,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         streamInfo.m_addParams.find("srcvideolead") == streamInfo.m_addParams.end() &&
         (tsStartKnown || streamInfo.m_addParams.find("srcstartknown") != streamInfo.m_addParams.end()))
         streamInfo.m_addParams["srcstartms"] = "0";
-    // A cut file's video keeps the pictures before the cut (srcvideolead, see MovDemuxer::mov_read_moov), so the sound
+    // A cut file's video keeps the pictures before the cut (srcvideolead, see MovDemuxer::readMoov), so the sound
     // is moved back by its edit list start less that pre-roll. A Matroska output of AAC says the edit list start as
     // CodecDelay, and one of Opus says the pre-skip of its OpusHead (srcopusskip): only the rest is moved.
     if (!codec.empty() && codec[0] == 'A')
@@ -6953,11 +7306,11 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
                                                      << ", which is not UTF-8. Its letters may come out wrong.");
                 }
                 const std::string& id = trackRez.codecId;
-                if (id == MATROSKA_CODEC_ID_TEXT_ASS)
+                if (id == kCodecS_TEXT_ASS)
                     trackRez.streamDescr = "ASS text subtitles";
-                else if (id == MATROSKA_CODEC_ID_TEXT_SSA)
+                else if (id == kCodecS_TEXT_SSA)
                     trackRez.streamDescr = "SSA text subtitles";
-                else if (id == MATROSKA_CODEC_ID_TEXT_WEBVTT || isWebmVttText(id))
+                else if (id == kCodecS_TEXT_WEBVTT || isWebmVttText(id))
                     trackRez.streamDescr = "WebVTT text subtitles";
             }
             if (clpiParsed)
@@ -7119,7 +7472,13 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
             }
         }
         const bool wavDtsBursts = packedDts.codecInfo.codecID == CODEC_A_DTS;
-        if (wavDtsBursts)
+        // An .mnu file that begins with an IG record; any other .mnu file is detected by its data, as files of other
+        // names are
+        const CheckStreamRez ig =
+            fileExt == "mnu" ? IGStreamReader::checkStream(tmpBuffer.get(), len) : CheckStreamRez();
+        if (ig.codecInfo.codecID)
+            trackRez = ig;
+        else if (wavDtsBursts)
         {
             trackRez = packedDts;
             trackRez.streamDescr += std::string(" ") + BurstUnpacker::LISTED_IN_WAV;
@@ -8011,6 +8370,8 @@ AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const ma
         if (itr != addParams.end())
             dynamic_cast<AC3StreamReader*>(rez)->setDownconvertToAC3(true);
     }
+    else if (codecName == "S_HDMV/IGS")
+        rez = new IGStreamReader();
     else if (codecName == "S_HDMV/PGS")
     {
         rez = new PGSStreamReader();
@@ -8367,7 +8728,7 @@ bool sameClipFile(const string& a, const string& b)
     // the same file by another spelling: a link, or on Windows the other case of its letters (not inside a disc image,
     // whose names the file system does not know)
     std::error_code same;
-    return std::filesystem::equivalent(pa, pb, same) && !same;
+    return std::filesystem::equivalent(pathOfFile(textOfPath(pa)), pathOfFile(textOfPath(pb)), same) && !same;
 }
 
 // A play item that goes on in the same clip where the one before it ends, or inside its last group of pictures
@@ -8986,6 +9347,7 @@ int StreamInfo::read()
                 for (const int64_t ms : wrapper->takeTouchingCues(m_readerID)) srt->addTouchingCue(ms);
                 for (const auto& [ms, nextMs] : wrapper->takeNextCueStarts(m_readerID))
                     srt->addNextCueStart(ms, nextMs);
+                for (const int64_t ms : wrapper->takeJoints(m_readerID)) srt->addJoint(ms);
             }
         }
         // The file reader begins each later file of a join ("a.264"+"b.264") with a block of its own
@@ -9013,7 +9375,7 @@ int StreamInfo::read()
                 if (start > 0)
                 {
                     m_timeShift += start;
-                    m_lastDTS = FFMAX(m_lastDTS, m_timeShift);
+                    m_lastDTS = largerOf(m_lastDTS, m_timeShift);
                 }
             }
         }
@@ -9073,7 +9435,7 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
         demuxerData.lastReadCnt[pid] = 0;
     }
 
-    readCnt = static_cast<uint32_t>((FFMIN(streamData.size(), nFileBlockSize) - m_readBuffOffset));
+    readCnt = static_cast<uint32_t>((smallerOf(streamData.size(), nFileBlockSize) - m_readBuffOffset));
     const DemuxerReadPolicy policy = demuxerData.m_pids[pid];
     // ** A SUBTITLE DUE BEFORE ITS PLACE IN THE FILE IS READ AHEAD FOR. ** The packets of a sparse track are taken
     // as the file is read for the other tracks, so with a negative timeshift each came as late as the shift: every
@@ -9126,7 +9488,7 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
     uint32_t buffered = 0;  // what handOut would give without holding back
     const auto handOut = [&]()
     {
-        const auto count = static_cast<uint32_t>((FFMIN(streamData.size(), nFileBlockSize) - m_readBuffOffset));
+        const auto count = static_cast<uint32_t>((smallerOf(streamData.size(), nFileBlockSize) - m_readBuffOffset));
         buffered = count;
         const int64_t tail = demuxerData.m_demuxer->heldTail(pid);
         if (tail <= 0 || count == 0 || demuxerData.m_demuxer->getLastReadRez() == DATA_EOF || othersHeld())
@@ -9275,6 +9637,16 @@ std::vector<std::pair<int64_t, int64_t>> ContainerToReaderWrapper::takeNextCueSt
     return ri.m_demuxerData.m_demuxer->takeNextCueStarts(ri.m_pid);
 }
 
+std::vector<int64_t> ContainerToReaderWrapper::takeJoints(const uint32_t readerID)
+{
+    const auto it = m_readerInfo.find(readerID);
+    if (it == m_readerInfo.end())
+        return {};
+    const ReaderInfo& ri = it->second;
+    auto* mov = dynamic_cast<MovDemuxer*>(ri.m_demuxerData.m_demuxer);
+    return mov ? mov->takeJoints(ri.m_pid) : std::vector<int64_t>{};
+}
+
 std::vector<int64_t> ContainerToReaderWrapper::takeJoinStarts(const uint32_t readerID)
 {
     const auto it = m_readerInfo.find(readerID);
@@ -9394,6 +9766,10 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
         }
     }
 
+    // the times the frame rate is judged by (MuxerManager::warnFrameRate, and a scan)
+    if (codecInfo != nullptr && !codecInfo->programName.empty() && codecInfo->programName[0] == 'V')
+        demuxer->keepSourceTimes(SubTrackFilter::isSubTrack(pid) ? pid >> 16 : pid);
+
     if (SubTrackFilter::isSubTrack(pid))
     {
         // of a transport stream only an HEVC track: its filter puts the pieces a transport stream comes in together
@@ -9454,6 +9830,9 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
             ps->setRawSubPictures(pid);  // DVD subtitles into a Matroska output
         else if (auto* ts = dynamic_cast<TSDemuxer*>(demuxer))
             ts->setRawTextSt(pid);  // TextST into a Matroska output
+        // WebVTT of an MP4 file; the reader is named after "Matroska " and the CodecID
+        else if (auto* mov = dynamic_cast<MovDemuxer*>(demuxer))
+            mov->setWvttCopy(pid, isWebmVttText(codecInfo->displayName.substr(9)));
     }
     if (const auto shift = m_textStShift.find({streamName, pid}); shift != m_textStShift.end())
         if (tsDemuxer)

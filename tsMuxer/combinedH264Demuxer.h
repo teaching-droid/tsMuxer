@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "abstractDemuxer.h"
 #include "abstractReader.h"
@@ -54,15 +55,22 @@ class CombinedH264Demuxer final : public AbstractDemuxer, public CombinedH264Rea
     void getTrackList(std::map<int32_t, TrackInfo>& trackList) override;
     int getLastReadRez() override { return m_lastReadRez; }
     void setFileIterator(FileNameIterator* itr) override;
+    std::vector<int64_t> takeJoinStarts(int pid) override;
 
     [[nodiscard]] bool isPidFilterSupported() const override { return true; }
 
    private:
+    int demuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize);
+
     const BufferedReaderManager& m_readManager;
     AbstractReader* m_bufferedReader;
     int m_readerID;
     int m_lastReadRez;
     int64_t m_dataProcessed;
+    // the bytes handed on of each track, and where in them each later file of a join begins (takeJoinStarts)
+    std::map<int, int64_t> m_handedBytes;
+    std::map<int, std::vector<int64_t>> m_joinStartBytes;
+    bool m_dataHanded = false;
 };
 
 class CombinedH264Filter final : public SubTrackFilter, public CombinedH264Reader
@@ -70,7 +78,7 @@ class CombinedH264Filter final : public SubTrackFilter, public CombinedH264Reade
    public:
     CombinedH264Filter(int demuxedPID);
     ~CombinedH264Filter() override = default;
-    int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket) override;
+    int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket) override;
 };
 
 #endif

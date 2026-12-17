@@ -74,13 +74,13 @@ static bool isInfoFrame(const uint8_t* frame, const int size)
 // its time; in a join, again at the start of each later file. It is left out, and the next frame takes its time. A
 // demux keeps it, as the file it writes is an MP3 file again. Matroska is given the first one (keepInfoFrames), whose
 // encoder delay and padding it keeps, and leaves it out itself; the one of a later file of a join was muxed as sound.
-int MpegAudioStreamReader::readPacket(AVPacket& avPacket)
+int MpegAudioStreamReader::readPacket(MediaPacket& avPacket)
 {
     while (true)
     {
         const int rez = SimplePacketizerReader::readPacket(avPacket);
-        if (rez != 0 || m_demuxMode || (m_keepInfoFrames && m_frameNum == 1) || avPacket.data == nullptr ||
-            !isInfoFrame(avPacket.data, avPacket.size))
+        if (rez != 0 || m_demuxMode || (m_keepInfoFrames && m_frameNum == 1) || avPacket.payload == nullptr ||
+            !isInfoFrame(avPacket.payload, avPacket.payloadSize))
             return rez;
         LTRACE(LT_INFO, 2,
                getCodecInfo().displayName << " stream (track " << m_streamIndex

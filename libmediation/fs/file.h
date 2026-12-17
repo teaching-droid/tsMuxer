@@ -230,6 +230,7 @@ class File : public AbstractOutputStream
     void* m_impl;
     std::string m_name;
     mutable int64_t m_pos;
+    mutable bool m_noted = false;  // this file is noted as read (readFiles)
     ImageView* m_view = nullptr;
     DryView* m_dry = nullptr;
 };

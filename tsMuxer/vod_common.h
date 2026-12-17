@@ -67,8 +67,10 @@ class Process
 
 #endif
 
-#define FFMAX(a, b) ((a) > (b) ? (a) : (b))
-#define FFMIN(a, b) ((a) > (b) ? (b) : (a))
+// The larger and the smaller of two values. On equal values (and when the comparison is false for any other reason)
+// largerOf gives b and smallerOf gives a. Both operands are compared and returned with the usual conversions of ?:.
+#define largerOf(a, b) (((a) > (b)) ? (a) : (b))
+#define smallerOf(a, b) (((a) > (b)) ? (b) : (a))
 #define bswap_32(x) my_ntohl(x)
 
 static constexpr unsigned DETECT_STREAM_BUFFER_SIZE = 1024 * 1024 * 64;
@@ -92,10 +94,13 @@ constexpr unsigned PCR_FREQUENCY = 90000;
 static constexpr int64_t INTERNAL_PTS_FREQ = 196 * 27000000ll;
 static constexpr int64_t INT_FREQ_TO_TS_FREQ = INTERNAL_PTS_FREQ / PCR_FREQUENCY;
 static constexpr int64_t INTERNAL_PTS_PER_MS = INTERNAL_PTS_FREQ / 1000;
+// The latest time a subtitle may end, in ms. The internal clock holds INT64_MAX / INTERNAL_PTS_FREQ seconds, about
+// 484 136 hours, and a later time runs over it; 1000 hours of that are left for a timeshift= of the track.
+static constexpr int64_t LATEST_SUBTITLE_MS = (INT64_MAX / INTERNAL_PTS_FREQ - 1000 * 3600) * 1000;
 
 // "this packet has no timestamp". It was private to the Matroska reader; it is here because a
 // filter downstream now has to be able to tell an absent timestamp from a real one.
-static constexpr int64_t AV_NOPTS_VALUE_INTERNAL = 0x8000000000000000LL;
+static constexpr int64_t TIME_UNSET = 0x8000000000000000LL;
 
 static constexpr uint32_t GOP_BUFFER_SIZE = 2 * 1024 * 1024;  // 512*1024;
 

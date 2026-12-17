@@ -100,6 +100,39 @@ int NALUnit::calcNalLenInBits(const uint8_t* nalBuffer, const uint8_t* end)
     return 0;
 }
 
+std::vector<uint8_t> NALUnit::spliceBits(const uint8_t* nalBuffer, const int nalBufferLen, const int bitPos,
+                                         const int skipBits, const std::vector<std::pair<int, unsigned>>& fields)
+{
+    std::vector<uint8_t> out;
+    if (nalBufferLen <= 0 || nalBuffer[nalBufferLen - 1] == 0)
+        return out;
+    const int totalBits = calcNalLenInBits(nalBuffer, nalBuffer + nalBufferLen);
+    if (bitPos < 0 || skipBits < 0 || bitPos + skipBits > totalBits)
+        return out;
+    int addedBits = 0;
+    for (const auto& field : fields) addedBits += field.first;
+    out.resize(static_cast<size_t>(nalBufferLen) + addedBits / 8 + 16);
+    BitStreamReader reader{};
+    reader.setBuffer(const_cast<uint8_t*>(nalBuffer), nalBuffer + nalBufferLen);
+    BitStreamWriter writer{};
+    writer.setBuffer(out.data(), out.data() + out.size());
+    const auto copyBits = [&](int count)
+    {
+        for (; count >= 32; count -= 32) writer.putBits(32, reader.getBits(32));
+        if (count > 0)
+            writer.putBits(count, reader.getBits(count));
+    };
+    copyBits(bitPos);
+    if (skipBits > 0)
+        reader.skipBits(skipBits);
+    for (const auto& [bits, value] : fields) writer.putBits(bits, value);
+    copyBits(totalBits - bitPos - skipBits);
+    write_rbsp_trailing_bits(writer);
+    writer.flushBits();
+    out.resize(writer.getBitsCount() / 8);
+    return out;
+}
+
 void NALUnit::write_byte_align_bits(BitStreamWriter& writer)
 {
     const unsigned rest = 8 - (writer.getBitsCount() & 7);
@@ -735,10 +768,11 @@ int SPSUnit::deserializeVuiParameters()
         // That is true for most real streams (e.g. 4 > 2), which would make this return 1 and cause
         // the whole H.264 track to be dropped. MSVC happens to read left first; GCC and Clang, which
         // build the Linux and macOS releases, commonly do not.
-        const unsigned num_reorder_frames = extractUEGolombCode();
+        const unsigned reorder_frames = extractUEGolombCode();
         const unsigned max_dec_frame_buffering = extractUEGolombCode();
-        if (num_reorder_frames > max_dec_frame_buffering)
+        if (reorder_frames > max_dec_frame_buffering)
             return 1;
+        num_reorder_frames = static_cast<int>(reorder_frames);
     }
     return 0;
 }
@@ -1040,6 +1074,38 @@ void SPSUnit::setFps(const double fps)
     }
 }
 
+bool SPSUnit::addTimingInfo(const double fps)
+{
+    if (timing_info_present_flag || fps <= 0.0 || !m_nalBuffer)
+        return false;
+    // the units setFps writes
+    const auto scale = static_cast<unsigned>(lround(fps) * 1000000);
+    const auto tick = static_cast<unsigned>(lround(scale / fps));
+    std::vector<std::pair<int, unsigned>> fields;
+    int bitPos;
+    if (vui_parameters_present_flag)
+    {
+        // timing_info_present_flag is the bit in front of the HRD flags
+        bitPos = hrdParamsBitPos - 1;
+        fields = {{1, 1}, {32, tick}, {32, scale * 2}, {1, 1}};
+    }
+    else
+    {
+        // a VUI with the timing only: no aspect ratio, overscan, video signal or chroma location info before it, no
+        // HRD, picture structure or bitstream restriction after it
+        bitPos = vui_parameters_bit_pos;
+        fields = {{1, 1}, {4, 0}, {1, 1}, {32, tick}, {32, scale * 2}, {1, 1}, {4, 0}};
+    }
+    const std::vector<uint8_t> data = spliceBits(m_nalBuffer, static_cast<int>(m_nalBufferLen), bitPos, 1, fields);
+    if (data.empty())
+        return false;
+    delete[] m_nalBuffer;
+    m_nalBuffer = new uint8_t[data.size()];
+    memcpy(m_nalBuffer, data.data(), data.size());
+    m_nalBufferLen = static_cast<unsigned>(data.size());
+    return deserialize() == 0 && timing_info_present_flag;
+}
+
 std::string SPSUnit::getStreamDescr() const
 {
     std::ostringstream rez;
@@ -1302,7 +1368,11 @@ bool SliceUnit::readFieldHeader(uint8_t* rbsp, const uint8_t* end,
         if (sps == nullptr)
             return false;
         if (sps->separate_colour_plane_flag)
-            reader.skipBits(2);  // colour_plane_id
+        {
+            head.plane = reader.getBits(2);
+            if (head.plane != 0)
+                return true;
+        }
         head.frameNum = reader.getBits(sps->log2_max_frame_num);
         if (!sps->frame_mbs_only_flag)
         {

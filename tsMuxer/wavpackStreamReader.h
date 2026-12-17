@@ -25,8 +25,8 @@ class WavpackStreamReader final : public SimplePacketizerReader
 
     int getFreq() override { return m_sampleRate; }
     // A demux writes a .wv file: each frame back into WavPack blocks with their 32 byte headers
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     uint8_t getChannels() override { return m_channels; }
     [[nodiscard]] int getBitDepth() const { return m_bitDepth; }
     // The 2 byte version, as Matroska's CodecPrivate holds it
@@ -43,7 +43,7 @@ class WavpackStreamReader final : public SimplePacketizerReader
 
    private:
     bool setPrivate(const uint8_t* data, int size);
-    void toWvBlocks(AVPacket& avPacket);
+    void toWvBlocks(MediaPacket& avPacket);
     std::vector<uint8_t> m_codecPrivate;
     int m_sampleRate = 0;
     uint8_t m_channels = 0;

@@ -56,7 +56,7 @@ class MatroskaMuxer final : public AbstractMuxer
 
     void intAddStream(const std::string& streamName, const std::string& codecName, int streamIndex,
                       const std::map<std::string, std::string>& params, AbstractStreamReader* codecReader) override;
-    bool muxPacket(AVPacket& avPacket) override;
+    bool muxPacket(MediaPacket& avPacket) override;
     bool doFlush() override;
     bool close() override;
     void openDstFile() override;
@@ -209,7 +209,7 @@ class MatroskaMuxer final : public AbstractMuxer
         // does not reproduce the source is worse than no rule.
         std::map<int, int> startCodeByType;
         bool startCodeMixed;
-        // Where the pending frame holds units tsMuxeR wrote itself (AVPacket::addedBytes): offset and length. Their
+        // Where the pending frame holds units tsMuxeR wrote itself (MediaPacket::addedBytes): offset and length. Their
         // framing is tsMuxeR's, not the source's, and is left out of the record above.
         std::vector<std::pair<int, int>> pendingAdded;
 
@@ -432,7 +432,7 @@ class MatroskaMuxer final : public AbstractMuxer
     // starts late; a PGS track without forced pictures, or of forced pictures alone, gets none.
     std::map<int, PgsForcedTrack> m_forcedPgs;  // by the stream index of the whole track
     static constexpr int64_t FORCED_TRACK_RESERVE = 1024;
-    void feedForcedPgs(MkvTrackInfo& track, const AVPacket& avPacket);
+    void feedForcedPgs(MkvTrackInfo& track, const MediaPacket& avPacket);
     void writeForcedPgs(int sourceStream, std::deque<PgsForcedFilter::Segment>& segments);
     void finishForcedPgs();
     // The same for the forced units of a DVD subtitle track kept as it is (S_VOBSUB, VobSubForcedTrack in
@@ -633,7 +633,7 @@ class MatroskaMuxer final : public AbstractMuxer
     bool m_foldsFinished = false;
 
     // Internal mux logic (called after header is written)
-    bool muxPacketInternal(AVPacket& avPacket);
+    bool muxPacketInternal(MediaPacket& avPacket);
 
     // Convert frame data from internal start-code format to MKV format.
     // For AV1: start-code OBUs -> low-overhead OBUs (obu_has_size_field + LEB128)

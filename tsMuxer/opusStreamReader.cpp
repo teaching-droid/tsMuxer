@@ -407,13 +407,13 @@ int OpusStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
 // picture: 19.5 ms after the first joint of two files of a usual encoder. Whole packets are left out at each joint, the
 // last of the file before, as long as that brings the sound nearer to its picture, so that it stays within half a
 // packet of it however many files are joined. The packets of the next file follow on without a gap.
-int OpusStreamReader::flushPacket(AVPacket& avPacket)
+int OpusStreamReader::flushPacket(MediaPacket& avPacket)
 {
     // the packet kept back by decodeFrame is the last of the stream
     m_flushing = true;
     const int rez = SimplePacketizerReader::flushPacket(avPacket);
     m_flushing = false;
-    if (avPacket.size > 0)
+    if (avPacket.payloadSize > 0)
         timeForTs(avPacket);
     return rez;
 }
@@ -426,36 +426,36 @@ int OpusStreamReader::flushPacket(AVPacket& avPacket)
 // with a pre-skip of 312 samples is 13.5 ms after the first, not 20. It was written 20 ms after it, and with it every
 // later one: the sound of the whole track was played 6.5 ms late against its picture. The time of a packet is now less
 // by what the access units before it trim.
-void OpusStreamReader::timeForTs(AVPacket& avPacket)
+void OpusStreamReader::timeForTs(MediaPacket& avPacket)
 {
     if (!m_tsTiming)
         return;
     if (m_timedTrimLeft < 0)
         m_timedTrimLeft = m_preSkip;
     const auto before = static_cast<int64_t>(static_cast<double>(m_timedTrim) / 48000.0 * INTERNAL_PTS_FREQ + 0.5);
-    avPacket.pts -= before;
-    avPacket.dts -= before;
+    avPacket.presentTime -= before;
+    avPacket.decodeTime -= before;
     // as writeAdditionData trims them
-    const int samples = (std::min)(parseFrameSamples(avPacket.data, avPacket.size), 0x1FFF);
+    const int samples = (std::min)(parseFrameSamples(avPacket.payload, avPacket.payloadSize), 0x1FFF);
     const int trim = (std::min)(m_timedTrimLeft, samples);
     m_timedTrimLeft -= trim;
     m_timedTrim += trim;
 }
 
-int OpusStreamReader::readPacket(AVPacket& avPacket)
+int OpusStreamReader::readPacket(MediaPacket& avPacket)
 {
     const int rez = readJoinedPacket(avPacket);
-    if (rez == 0 && avPacket.size > 0)
+    if (rez == 0 && avPacket.payloadSize > 0)
         timeForTs(avPacket);
     return rez;
 }
 
-int OpusStreamReader::readJoinedPacket(AVPacket& avPacket)
+int OpusStreamReader::readJoinedPacket(MediaPacket& avPacket)
 {
     while (true)
     {
         const int rez = SimplePacketizerReader::readPacket(avPacket);
-        if (rez != 0 || avPacket.size <= 0 || m_nextPreSkip < 0)
+        if (rez != 0 || avPacket.payloadSize <= 0 || m_nextPreSkip < 0)
             return rez;
         const int64_t pad = (m_joinEndPadNs[m_joinFile] * 48000 + 500000000) / 1000000000;
         // A gap the source asks for at this joint puts the next file where its picture is, by the frames the source
@@ -610,7 +610,7 @@ int OpusStreamReader::writeOggPageHeader(uint8_t* dst, uint8_t* dstEnd, const in
     // Note: CRC cannot be computed here because the payload hasn't been
     // written yet.  We store the header size so the caller can patch it later.
     // Actually: the CRC needs to be correct for valid OGG.  Since we know
-    // the payload (it's in the current AVPacket), compute over both parts.
+    // the payload (it's in the current MediaPacket), compute over both parts.
     // We leave the CRC as 0 for now and patch it in writeAdditionData()
     // where we have access to both the header and the payload.
 
@@ -645,7 +645,7 @@ bool OpusStreamReader::beforeFileCloseEvent(File& file)
     return file.write(p, m_lastPageHeader) == m_lastPageHeader;
 }
 
-int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                         PriorityDataInfo* priorityData)
 {
     if (!m_demuxMode)
@@ -674,7 +674,7 @@ int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
 
         // Maximum header size: 2 (control header) + ceil(frameSize/255) + 1 (payload length)
         // For a 61440-byte maximum Opus packet: 2 + 241 + 1 = 244 bytes.
-        const int frameSize = avPacket.size;
+        const int frameSize = avPacket.payloadSize;
         if (frameSize <= 0)
             return 0;
 
@@ -690,7 +690,7 @@ int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
             payloadLenFieldSize++;  // final non-0xFF byte
         }
 
-        const int samples = (std::min)(parseFrameSamples(avPacket.data, avPacket.size), 0x1FFF);
+        const int samples = (std::min)(parseFrameSamples(avPacket.payload, avPacket.payloadSize), 0x1FFF);
         if (m_startTrimLeft < 0)
             m_startTrimLeft = m_preSkip;
         const int startTrim = (std::min)(m_startTrimLeft, samples);
@@ -774,16 +774,16 @@ int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
     }
 
     // ---- Audio page header for the current packet ----
-    // The raw Opus packet data (avPacket.data / avPacket.size) will be
+    // The raw Opus packet data (avPacket.payload / avPacket.payloadSize) will be
     // appended by the muxer right after what we write here.  Together
     // they form a complete OGG page.
-    if (avPacket.data != nullptr && avPacket.size > 0)
+    if (avPacket.payload != nullptr && avPacket.payloadSize > 0)
     {
         // Determine frame samples for granule position
-        const int samples = parseFrameSamples(avPacket.data, avPacket.size);
+        const int samples = parseFrameSamples(avPacket.payload, avPacket.payloadSize);
         m_granulePos += samples;
 
-        const int payloadSize = avPacket.size;
+        const int payloadSize = avPacket.payloadSize;
         const int numSegments = payloadSize / 255 + 1;
         const int headerSize = 27 + numSegments;
 
@@ -823,8 +823,8 @@ int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
         }
         *p++ = static_cast<uint8_t>(remaining);
 
-        // Compute CRC over header + payload (payload is in avPacket.data)
-        const uint32_t crc = oggCrc32_two(pageStart, headerSize, avPacket.data, payloadSize);
+        // Compute CRC over header + payload (payload is in avPacket.payload)
+        const uint32_t crc = oggCrc32_two(pageStart, headerSize, avPacket.payload, payloadSize);
         crcPos[0] = static_cast<uint8_t>(crc & 0xFF);
         crcPos[1] = static_cast<uint8_t>((crc >> 8) & 0xFF);
         crcPos[2] = static_cast<uint8_t>((crc >> 16) & 0xFF);
@@ -832,7 +832,7 @@ int OpusStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
 
         m_oggPageSeqNo++;
         m_lastPage.assign(pageStart, pageStart + headerSize);
-        m_lastPage.insert(m_lastPage.end(), avPacket.data, avPacket.data + payloadSize);
+        m_lastPage.insert(m_lastPage.end(), avPacket.payload, avPacket.payload + payloadSize);
         m_lastPageHeader = headerSize;
         dst += headerSize;
     }

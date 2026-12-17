@@ -44,8 +44,8 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     void fillDiscoveryData(StreamDiscoveryData& data) override;
     CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
                                int containerStreamIndex) override;
-    bool isPriorityData(AVPacket* packet) override;
-    bool isIFrame(AVPacket* packet) override { return isPriorityData(packet); }
+    bool isPriorityData(MediaPacket* packet) override;
+    bool isIFrame(MediaPacket* packet) override { return isPriorityData(packet); }
     bool isSecondary() override;
     void addTimeGap(int64_t atNs, int64_t gapNs) override;
     // TrueHD with its core times its units by samples (readPacketTHD): the gap, as before; AC-3 alone by its data.
@@ -91,6 +91,10 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
    private:
     BurstUnpacker m_packed{BurstUnpacker::Codec::ac3};
     int m_readDepth = 0;  // readPacket inside readPacket: the base reader reads on through it
+    // the last block came, and its chain of tags is not cut off yet (readPacket)
+    bool m_cutTagsPending = false;
+    // The last major sync the walk over the units passed (unitLength)
+    mutable MLPCodec m_walkSync;
     // Find the lossless substream on THIS reader. Only runs for a track the discovery phase already
     // identified as TrueHD, and only once.
     void probeTrueHD();
@@ -106,7 +110,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     bool m_atscEac3Type = false;  // see setAtscEac3Type
     // E-AC-3 without an AC-3 core: the timestamp of the last independent frame, which the
     // dependent frames after it belong to
-    void stampDependentFrame(AVPacket& avPacket);
+    void stampDependentFrame(MediaPacket& avPacket);
     int64_t m_lastIndependentPts = -1;
     int64_t m_lastStampedPts = -1;   // the time of the frame stamped last
     unsigned m_dependentsSince = 0;  // the dependent substreams (one bit each) since the last independent frame
@@ -116,14 +120,9 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
 
    protected:
     int getHeaderLen() override { return AC3Codec::getHeaderLen(); }
-    int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override
-    {
-        skipBeforeBytes = 0;
-        const int len = AC3Codec::decodeFrame(buff, end, skipBytes);
-        if (m_frameDamaged)
-            noteDamagedFrame(m_readBytes - (m_bufEnd - buff));
-        return len;
-    }
+    int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
+    [[nodiscard]] int64_t unitLength(const uint8_t* p, const uint8_t* end) const override;
+    void unitWalkStart() const override { m_walkSync = MLPCodec(); }
     // A frame that failed its check sum and is kept (AC3Codec::keepDamagedFrame), at the place at in the data of the
     // track: a warning for the first, a line for each after it, as for a frame left out. A frame is decoded more than
     // once (at a sync and again to send it, and again after more data came), so it is counted by its place.
@@ -141,11 +140,11 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     {
         return AC3Codec::describeAt(frame, end);
     }
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
 
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
-    int readPacketTHD(AVPacket& avPacket);
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
+    int readPacketTHD(MediaPacket& avPacket);
 
     [[nodiscard]] bool needMPLSCorrection() const override;
 

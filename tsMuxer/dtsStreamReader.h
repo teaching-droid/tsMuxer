@@ -67,8 +67,8 @@ class DTSStreamReader final : public SimplePacketizerReader
     uint8_t getChannels() override { return hd_pi_channels ? hd_pi_channels : pi_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
-    bool isPriorityData(AVPacket* packet) override;
-    bool isIFrame(AVPacket* packet) override { return isPriorityData(packet); }
+    bool isPriorityData(MediaPacket* packet) override;
+    bool isIFrame(MediaPacket* packet) override { return isPriorityData(packet); }
     void setTestMode(const bool value) override { m_testMode = value; }
     bool isSecondary() override;
     // The bit depth of the DTS-HD extension, 0 without one.
@@ -96,7 +96,7 @@ class DTSStreamReader final : public SimplePacketizerReader
     // the marks in a container's PCM that holds bursts are placed on the frames first (BurstUnpacker::holdJump)
     void addTimeJump(int64_t atByte, int64_t toNs, int64_t atNs, int64_t gapNs) override;
     // frames taken out of bursts come at the time of the samples their burst begins at (BurstUnpacker::afterRead)
-    int readPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
     // the first blocks of the track are kept back until its form is told: it has no frame to show yet
     [[nodiscard]] bool awaitsForm() const { return m_packed.waits(); }
     // no frame of such sound reaches from one file of a join into the next
@@ -136,8 +136,8 @@ class DTSStreamReader final : public SimplePacketizerReader
     }
 
     const std::string getStreamInfo() override;
-    bool needSkipFrame(AVPacket& packet) override;
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
+    bool needSkipFrame(MediaPacket& packet) override;
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
 
    private:
     DTSHD_SUBTYPE m_hdType;

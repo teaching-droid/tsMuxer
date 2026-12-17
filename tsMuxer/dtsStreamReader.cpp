@@ -125,7 +125,7 @@ int DTSStreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, const bo
     return 13;  // descriptor length
 }
 
-void DTSStreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket)
+void DTSStreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     // 0f 81 71 - from blu ray DTS-HD  ( can use 0x01 instead 0x0f. bits 1-3 are reserved.)
     // 0x01 0x81 0x71 - ordinal DTS == 0x71?
@@ -324,18 +324,18 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
             case 0x41A29547:  // XLL
                 m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_MASTER_AUDIO;
                 break;
+            // A core with an extension substream that holds no lossless (XLL) or low-rate (LBR) part is DTS-HD High
+            // Resolution, whichever extension comes first in it: a High Resolution 7.1 track can carry its two
+            // further channels (XXCH) and nothing else there. It was named "DTS Ex" or "DTS 96" by that first
+            // extension, which is the name of a core-only stream (DTS-ES, DTS 96/24) and not of this one.
             case 0x655E315E:  // XBR
+            case 0x47004A03:  // XXCH
+            case 0x5A5A5A5A:  // XCH
+            case 0x1D95F262:  // X96
                 m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_HIGH_RES;
                 break;
             case 0x0A801921:  // LBR
                 m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_EXPRESS;
-                break;
-            case 0x47004A03:  // XXCH
-            case 0x5A5A5A5A:  // XCH
-                m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_EX;
-                break;
-            case 0x1D95F262:  // X96
-                m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_96;
                 break;
             default:  // Core, Substream, Neo, Sensation...
                 m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_OTHER;
@@ -508,7 +508,7 @@ struct DtsExssAsset
 
 // CRC-16-CCITT, polynomial 0x1021 seeded with 0xffff. DTS stores the CRC right
 // after the data it covers, so a correct block leaves a residue of 0.
-// iso_writer.cpp has a table driven crc16 but it is seeded with 0 for UDF, so
+// iso_writer.cpp has a table driven udfDescriptorCrc but it is seeded with 0 for UDF, so
 // it cannot be reused here.
 static uint16_t dtsCrc16(const uint8_t* data, const int len)
 {
@@ -528,7 +528,7 @@ static void skipBitsLong(BitStreamReader& reader, int64_t bits)
 {
     while (bits > 0)
     {
-        const auto step = static_cast<unsigned>(FFMIN(bits, 32));
+        const auto step = static_cast<unsigned>(smallerOf(bits, 32));
         reader.skipBits(step);
         bits -= step;
     }
@@ -952,16 +952,26 @@ void DTSStreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
     }
 }
 
-bool DTSStreamReader::isPriorityData(AVPacket* packet)
+bool DTSStreamReader::isPriorityData(MediaPacket* packet)
 {
-    return packet->size >= 2 && ((packet->data[0] == 0x7f && packet->data[1] == 0xfe) ||
-                                 (packet->data[0] == 0xfe && packet->data[1] == 0x7f));
+    return packet->payloadSize >= 2 && ((packet->payload[0] == 0x7f && packet->payload[1] == 0xfe) ||
+                                 (packet->payload[0] == 0xfe && packet->payload[1] == 0x7f));
 }
 
 bool DTSStreamReader::isSecondary() { return m_secondary; }
 
+// ** A TAG IS NOT PART OF THE LAST FRAME. ** In a container the chain of tags that ends the data is held behind the
+// frames. The header of a cut last frame of one to five bytes was read on into the tag, the frame was taken for a bad
+// one ("bad frame detected ... Resync stream") and left out without the line the file of the codec alone gives ("the
+// file ends inside a frame, 3 bytes left out"). A frame is read from the bytes in front of the chain only.
 int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes)
 {
+    if (end == m_bufEnd)
+    {
+        uint8_t* const front = beforeEndTags(buff, end);
+        if (front > buff)
+            end = front;
+    }
     uint8_t* afterFrameData = buff;
     i_frame_size = 0;
     m_coreAlone = false;
@@ -1148,7 +1158,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         if (m_testMode && m_dtsEsChannels == 0)
         {
             auto curPtr32 = UnalignedPtr<uint32_t>(buff + 16);
-            const int findSize = FFMIN((int)(end - buff), i_frame_size) / 4 - 4;
+            const int findSize = smallerOf((int)(end - buff), i_frame_size) / 4 - 4;
             for (int i = 0; i < findSize; ++i)
             {
                 if (*curPtr32++ == 0x5a5a5a5a)
@@ -1522,6 +1532,27 @@ size_t frameBytesAt(const uint8_t* p, const uint8_t* end, const WordForm form)
     const size_t fsize = frameSize16At(p, end, form);
     return form == WordForm::be16 || form == WordForm::le16 ? fsize : 2 * ((fsize * 8 + 13) / 14);
 }
+
+// A stream of extension substreams alone, as DTS Express is, has no core frame to tell its form. It is taken as 16-bit
+// big-endian when one substream follows another where the size in the header of the first says.
+bool extensionSubstreamsAt(const uint8_t* buff, const uint8_t* end)
+{
+    for (const uint8_t* p = buff; end - p >= 10; ++p)
+    {
+        if (p[0] != 0x64 || p[1] != 0x58 || p[2] != 0x20 || p[3] != 0x25)
+            continue;
+        // the header as decodeHdInfo reads it: a byte, 2 bits, the flag of the long header, then the two sizes
+        const uint64_t bits = static_cast<uint64_t>(p[5]) << 32 | static_cast<uint64_t>(p[6]) << 24 |
+                              static_cast<uint64_t>(p[7]) << 16 | static_cast<uint64_t>(p[8]) << 8 | p[9];
+        const size_t size = (p[5] & 0x20) ? ((bits >> 5) & 0xfffff) + 1 : ((bits >> 13) & 0xffff) + 1;
+        if (static_cast<size_t>(end - p) < size + 4)
+            continue;
+        const uint8_t* next = p + size;
+        if (next[0] == 0x64 && next[1] == 0x58 && next[2] == 0x20 && next[3] == 0x25)
+            return true;
+    }
+    return false;
+}
 }  // namespace
 
 DTSStreamReader::WordForm DTSStreamReader::wordFormAt(const uint8_t* buff, const uint8_t* end)
@@ -1647,7 +1678,7 @@ void DTSStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
 // ** THE READER SAYS HOW FAR ITS SAMPLES HAVE GOT. ** As the AC-3 reader does (AC3StreamReader::readPacket): the frame
 // behind a passage without bursts waits for the other streams, and while no frame comes, the packet without data
 // carries the time the samples read stand for.
-int DTSStreamReader::readPacket(AVPacket& avPacket)
+int DTSStreamReader::readPacket(MediaPacket& avPacket)
 {
     // the gaps by time of a packed track are placed by its samples (BurstUnpacker::keepGaps)
     if (m_packed.state() == BurstUnpacker::State::yes)
@@ -1685,7 +1716,9 @@ void DTSStreamReader::setBufferWords(uint8_t* data, const uint32_t dataLen, cons
     if (m_words == WordForm::unknown)
     {
         const WordForm form = wordFormAt(m_wordsPending.data(), m_wordsPending.data() + m_wordsPending.size());
-        if (form == WordForm::unknown && !lastBlock && m_wordsPending.size() < (1u << 20))
+        // Extension substreams alone are passed on at once, so the track's kind is known when it is added
+        if (form == WordForm::unknown && !lastBlock && m_wordsPending.size() < (1u << 20) &&
+            !extensionSubstreamsAt(m_wordsPending.data(), m_wordsPending.data() + m_wordsPending.size()))
         {
             SimplePacketizerReader::setBuffer(m_wordsOut.data(), 0, false);  // more of the stream first
             return;
@@ -1744,7 +1777,7 @@ double DTSStreamReader::getFrameDuration()
     return m_frameDuration;
 }
 
-bool DTSStreamReader::needSkipFrame(AVPacket& packet)
+bool DTSStreamReader::needSkipFrame(MediaPacket& packet)
 {
     if (m_skippingSamples <= 0)
         return false;
@@ -1768,8 +1801,8 @@ bool DTSStreamReader::needSkipFrame(AVPacket& packet)
         const double back = static_cast<double>(m_skippingSamples) * INTERNAL_PTS_FREQ / getFreq();
         m_curPts -= back;
         const auto ticks = static_cast<int64_t>(back * m_stretch);
-        packet.pts -= ticks;
-        packet.dts -= ticks;
+        packet.presentTime -= ticks;
+        packet.decodeTime -= ticks;
         m_skippingSamples = 0;
         return false;
     }

@@ -48,7 +48,7 @@ CheckStreamRez AC3StreamReader::checkStream(uint8_t* buffer, const int len, cons
              p = AC3Codec::findFrame(p + 1, dataEnd))
         {
             const int size = frameSizeAt(p, dataEnd);
-            if (size < AC3_HEADER_SIZE || size > dataEnd - p || !crc32(p + 2, size - 4))
+            if (size < AC3_HEADER_LEN || size > dataEnd - p || !crcMatches(p + 2, size - 4))
                 continue;
             if ((p[5] >> 3) <= 10 || ((p[2] >> 6) != 1 && ((p[2] >> 3) & 7) == 0))
             {
@@ -210,16 +210,62 @@ bool AC3StreamReader::decodeLeadingFrames(uint8_t* frame, uint8_t* end)
 bool AC3StreamReader::goodFrameInside(uint8_t* frame, uint8_t* end)
 {
     const int claimed = frameSizeAt(frame, end);
-    if (claimed < AC3_HEADER_SIZE)
+    if (claimed < AC3_HEADER_LEN)
         return false;
     const uint8_t* const claimedEnd = frame + claimed;
     for (uint8_t* p = findFrame(frame + 1, end); p != nullptr && p < claimedEnd && p < end; p = findFrame(p + 1, end))
     {
         const int size = frameSizeAt(p, end);
-        if (size >= AC3_HEADER_SIZE && size <= end - p && crc32(p + 2, size - 4))
+        if (size >= AC3_HEADER_LEN && size <= end - p && crcMatches(p + 2, size - 4))
             return true;
     }
     return false;
+}
+
+// TrueHD with its AC-3 core: the length of the AC-3 frame or the TrueHD unit that begins at p, where its header is
+// whole and good, as MLPStreamReader::unitLength reads it; 0 where none begins there, and for AC-3 alone; -1 where
+// the walk cannot tell a unit (MLPCodec::walkUnit)
+int64_t AC3StreamReader::unitLength(const uint8_t* const p, const uint8_t* const end) const
+{
+    if (!m_true_hd_mode || end - p < MLP_FULL_HEADER_LEN)
+        return 0;
+    if (p[0] == 0x0B && p[1] == 0x77)
+        return frameSizeAt(p, end);
+    return m_walkSync.walkUnit(p, end, mlp.m_substreams, false);
+}
+
+// ** A FALSE SIZE AT THE END OF THE TRACK. ** A header that claims more bytes than the data holds gives
+// NOT_ENOUGH_BUFFER before its check sum is looked at. In the last block no more data comes, so the rest of the
+// track from that header on was taken for a frame cut by the end of the data and left out, the whole frames behind
+// the header too, and a short track was refused for holding too few frames. Where a whole frame with a right CRC
+// starts inside the span such a header claims (goodFrameInside), the header is false and its frame damaged: 0 is
+// given, so the reader steps over it as over any bad frame and reads on from the next frame. Where there is no such
+// frame, the frame is still taken as cut by the end of the data. Not in test mode, and not for TrueHD. Only a claim
+// that runs past the data counts: a frame the data holds whole that waits for the bytes behind it, as a damaged
+// last frame does, goes to the end of the data as before, and no frame is looked for inside it.
+int AC3StreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes)
+{
+    skipBeforeBytes = 0;
+    if (end == m_bufEnd)
+    {
+        uint8_t* const front = beforeEndTags(buff, end);
+        if (front > buff)
+            end = front;
+        // ** TRUEHD WITH ITS AC-3 CORE WAITS AT A CHAIN OF TAGS AS TRUEHD ALONE DOES. ** A TrueHD unit says its length
+        // in its first two bytes and nothing else is checked, so the bytes of a tag can pass for units. Before the
+        // last block the data is read as ending where a chain of tags at its end begins, or one its end cuts
+        // (beforeTagsGiven), so the bytes behind that place wait, as at the end of a read block, and the chain is cut
+        // off the last block (readPacket). Not with down-to-ac3, which leaves the TrueHD out.
+        if (m_true_hd_mode && !m_downconvertToAC3 && !m_lastBlock && end - buff <= DEFAULT_FILE_BLOCK_SIZE)
+            end = beforeTagsGiven(buff, end);
+    }
+    int len = AC3Codec::decodeFrame(buff, end, skipBytes);
+    if (len == NOT_ENOUGH_BUFFER && m_lastBlock && !getTestMode() && !m_true_hd_mode &&
+        frameSizeAt(buff, end) > end - buff && goodFrameInside(buff, end))
+        len = 0;
+    if (m_frameDamaged)
+        noteDamagedFrame(m_readBytes - (m_bufEnd - buff));
+    return len;
 }
 
 // The E-AC-3 rate of the first whole period in the data from "from": the frames from a period start (an AC-3 frame
@@ -230,7 +276,7 @@ uint32_t AC3StreamReader::wholePeriodRate(uint8_t* from, uint8_t* end)
     const auto good = [end](const uint8_t* p)
     {
         const int size = frameSizeAt(p, end);
-        return size >= AC3_HEADER_SIZE && size <= end - p && crc32(p + 2, size - 4) ? size : 0;
+        return size >= AC3_HEADER_LEN && size <= end - p && crcMatches(p + 2, size - 4) ? size : 0;
     };
     const auto startsPeriod = [](const uint8_t* p)
     { return (p[5] >> 3) <= 10 || ((p[2] >> 6) != 1 && ((p[2] >> 3) & 7) == 0); };
@@ -284,14 +330,14 @@ void AC3StreamReader::noteDamagedFrame(const int64_t at)
                                           << ".");
 }
 
-bool AC3StreamReader::isPriorityData(AVPacket* packet)
+bool AC3StreamReader::isPriorityData(MediaPacket* packet)
 {
-    return (packet->size >= 2 && packet->data[0] == 0x0B && packet->data[1] == 0x77 && m_strmtyp != 1);
+    return (packet->payloadSize >= 2 && packet->payload[0] == 0x0B && packet->payload[1] == 0x77 && m_strmtyp != 1);
 }
 
 bool AC3StreamReader::isSecondary() { return m_secondary; };
 
-void AC3StreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket)
+void AC3StreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     if (m_useNewStyleAudioPES)
     {
@@ -308,7 +354,7 @@ void AC3StreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& av
         }
         else
         {
-            if (avPacket.flags & AVPacket::IS_CORE_PACKET)
+            if (avPacket.packetFlags & MediaPacket::IS_CORE_PACKET)
                 *data = 0x76;  // AC3 at TRUE-HD
             else
                 *data = 0x72;  // TRUE-HD data
@@ -320,11 +366,12 @@ void AC3StreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& av
 int AC3StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors)
 {
     AC3Codec::setTestMode(true);
-    uint8_t* frame = findFrame(m_buffer, m_bufEnd);
+    uint8_t* const dataEnd = beforeEndTags(m_buffer, m_bufEnd);
+    uint8_t* frame = findFrame(m_buffer, dataEnd);
     // Test mode is left by decodeLeadingFrames only. Where the first data read holds no frame, as after a long run of
     // other bytes at the start of a file, it stayed on for the whole mux, and with it the probe's ways: the warning
     // that the layout or rate of the stream changes was not given, nor the others test mode keeps quiet.
-    bool whole = frame != nullptr && decodeLeadingFrames(frame, m_bufEnd);
+    bool whole = frame != nullptr && decodeLeadingFrames(frame, dataEnd);
     // ** A FIRST BLOCK WITHOUT A WHOLE FRAME. ** The descriptor and the stream type are decided on the first block
     // read, before the mux reads on. Where that block holds no whole frame, as an AC-3 track behind 2 MB of zeros, they
     // were decided from a header cut by the end of the block, or from none: AC-3 got the E-AC-3 descriptor (1+1, bsid 0
@@ -442,7 +489,7 @@ int AC3StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdm
     return 12;
 }
 
-int AC3StreamReader::readPacket(AVPacket& avPacket)
+int AC3StreamReader::readPacket(MediaPacket& avPacket)
 {
     // once there is data to look at: the first blocks of a track can be kept back until its form is told (setBuffer)
     if (m_needTrueHDProbe && m_buffer != nullptr && m_buffer < m_bufEnd)
@@ -455,6 +502,15 @@ int AC3StreamReader::readPacket(AVPacket& avPacket)
         std::vector<uint8_t>().swap(m_probeLead);
     if (!m_pendingJumps.empty())
         takePendingJumps();
+    // The chain of tags that ends TrueHD with its AC-3 core is cut off the last block, as for TrueHD alone
+    // (MLPStreamReader::setBuffer, decodeFrame): here, before the block is read, as TrueHD is known only once the
+    // reader looked (probeTrueHD), and a short track comes in one block, the last.
+    if (m_cutTagsPending)
+    {
+        m_cutTagsPending = false;
+        if (m_true_hd_mode && !m_downconvertToAC3)
+            cutEndTags();
+    }
     if (m_true_hd_mode && !m_downconvertToAC3)
         return readPacketTHD(avPacket);
     // the gaps by time of a packed track are placed by its samples (BurstUnpacker::keepGaps)
@@ -472,8 +528,8 @@ int AC3StreamReader::readPacket(AVPacket& avPacket)
         const int64_t before = static_cast<int64_t>(m_curPts * m_stretch);
         applyLeadUnits();
         const int64_t moved = static_cast<int64_t>(m_curPts * m_stretch) - before;
-        avPacket.pts += moved;
-        avPacket.dts += moved;
+        avPacket.presentTime += moved;
+        avPacket.decodeTime += moved;
     }
     // ** THE READER SAYS HOW FAR ITS SAMPLES HAVE GOT. ** Frames taken out of bursts come at the time of the samples
     // their burst begins at (BurstUnpacker). The mux lets the frame behind a passage without bursts wait for the other
@@ -573,26 +629,26 @@ void AC3StreamReader::applyLeadUnits()
 // back behind the one stamped last. Behind an AC-3 core the period's time is the frame's own already, as the core
 // takes none. Only frames with a sync word come here: a TrueHD unit braided into the track neither begins nor ends a
 // period.
-void AC3StreamReader::stampDependentFrame(AVPacket& avPacket)
+void AC3StreamReader::stampDependentFrame(MediaPacket& avPacket)
 {
-    if (avPacket.size < 6 || avPacket.data[0] != 0x0B || avPacket.data[1] != 0x77)
+    if (avPacket.payloadSize < 6 || avPacket.payload[0] != 0x0B || avPacket.payload[1] != 0x77)
         return;
     const int64_t before = m_lastStampedPts;
-    m_lastStampedPts = avPacket.pts;
+    m_lastStampedPts = avPacket.presentTime;
     const auto beginPeriod = [&](const int program)
     {
-        m_lastIndependentPts = avPacket.pts;
+        m_lastIndependentPts = avPacket.presentTime;
         m_programsSince = 0;
         m_lastProgram = program;
     };
-    if ((avPacket.data[5] >> 3) <= 10)  // an AC-3 frame begins a period
+    if ((avPacket.payload[5] >> 3) <= 10)  // an AC-3 frame begins a period
     {
         beginPeriod(0);
         m_dependentsSince = 0;
         return;
     }
-    const bool dependent = (avPacket.data[2] >> 6) == 1;
-    const int substream = (avPacket.data[2] >> 3) & 7;
+    const bool dependent = (avPacket.payload[2] >> 6) == 1;
+    const int substream = (avPacket.payload[2] >> 3) & 7;
     if (dependent)
     {
         const unsigned number = 1u << substream;
@@ -606,7 +662,7 @@ void AC3StreamReader::stampDependentFrame(AVPacket& avPacket)
             m_dependentsSince = number;
             return;
         }
-        avPacket.pts = avPacket.dts = m_lastStampedPts = m_lastIndependentPts;
+        avPacket.presentTime = avPacket.decodeTime = m_lastStampedPts = m_lastIndependentPts;
         return;
     }
     m_dependentsSince = 0;
@@ -620,7 +676,7 @@ void AC3StreamReader::stampDependentFrame(AVPacket& avPacket)
         const unsigned program = 1u << substream;
         if (m_lastIndependentPts >= 0 && (m_programsSince & program) == 0 && before == m_lastIndependentPts)
         {
-            avPacket.pts = avPacket.dts = m_lastStampedPts = m_lastIndependentPts;
+            avPacket.presentTime = avPacket.decodeTime = m_lastStampedPts = m_lastIndependentPts;
             m_lastProgram = substream;
         }
         else
@@ -684,7 +740,7 @@ void AC3StreamReader::resetDecodeState()
     m_keepDamaged = true;  // a setting of this reader, as in the constructor
 }
 
-int AC3StreamReader::flushPacket(AVPacket& avPacket)
+int AC3StreamReader::flushPacket(MediaPacket& avPacket)
 {
     // With down-to-ac3 the last TrueHD frame of the track is held back here, because decodeFrame waits for the header
     // behind a TrueHD frame that ends where the data ends. The output has no TrueHD frames, so a whole one is counted
@@ -715,14 +771,14 @@ int AC3StreamReader::flushPacket(AVPacket& avPacket)
         // frames behind over a whole feature. It is the only backward step in that output that
         // the interleave does not explain. A core frame belongs on the core clock, here as much
         // as anywhere else.
-        if (rez >= 2 && avPacket.data != nullptr && avPacket.data[0] == 0x0B && avPacket.data[1] == 0x77)
+        if (rez >= 2 && avPacket.payload != nullptr && avPacket.payload[0] == 0x0B && avPacket.payload[1] == 0x77)
         {
-            avPacket.pts = avPacket.dts = m_nextAc3Time;
-            avPacket.flags |= AVPacket::IS_CORE_PACKET;
+            avPacket.presentTime = avPacket.decodeTime = m_nextAc3Time;
+            avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_nextAc3Time += m_frameDuration;
         }
-        else if (!(avPacket.flags & AVPacket::PRIORITY_DATA) && mlp.m_samplerate)
-            avPacket.pts = avPacket.dts =
+        else if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA) && mlp.m_samplerate)
+            avPacket.presentTime = avPacket.decodeTime =
                 samplesToInternal(m_totalTHDSamples, mlp.m_samplerate);  // replace time to a next HD packet
     }
     return rez;
@@ -799,7 +855,7 @@ bool AC3StreamReader::coreOverlapped()
     return false;
 }
 
-int AC3StreamReader::readPacketTHD(AVPacket& avPacket)
+int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
 {
     while (true)
     {
@@ -810,7 +866,7 @@ int AC3StreamReader::readPacketTHD(AVPacket& avPacket)
         // A sync word in the units in front of the first core frame that is no frame is stepped over with a packet of
         // no data. It is no access unit, and it advanced the TrueHD clock by one: the TrueHD of such a track came a
         // unit late against its core.
-        if (avPacket.size == 0)
+        if (avPacket.payloadSize == 0)
             return 0;
 
         // A core frame is recognised by WHAT IT IS, not by the state the decoder is left in after
@@ -837,8 +893,8 @@ int AC3StreamReader::readPacketTHD(AVPacket& avPacket)
             }
             if (coreOverlapped())
                 continue;  // a core frame of the clip before a seamless join that lies past its end: left out
-            avPacket.dts = avPacket.pts = m_nextAc3Time;
-            avPacket.flags |= AVPacket::IS_CORE_PACKET;
+            avPacket.decodeTime = avPacket.presentTime = m_nextAc3Time;
+            avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_nextAc3Time += m_frameDuration;
             return 0;
         }
@@ -855,7 +911,18 @@ int AC3StreamReader::readPacketTHD(AVPacket& avPacket)
             // The plain TrueHD reader and the merge reader had the same overflow after two and a half hours at
             // 192 kHz; the conversion is shared now. A rate of 0 means no major sync was decoded yet.
             if (mlp.m_samplerate)
-                avPacket.dts = avPacket.pts = samplesToInternal(m_totalTHDSamples, mlp.m_samplerate);
+                avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, mlp.m_samplerate);
+
+            // ** A LATER FILE OF ANOTHER RATE IS SAID. ** The header of the TrueHD (mlp) is read once, and its rate
+            // stays the rate of the track: the Decoding line, the descriptor and the clip information give it, as
+            // they give the first rate of any other sound. The units keep their times, as a unit at 48, 96 or 192 kHz
+            // lasts 1/1200 s at each. But a later file of a join at another rate (48 kHz behind 96 or 192 kHz) went on
+            // without the warning the other sounds give (SimplePacketizerReader::sayLaterFreq), as the rate of the
+            // frames read is the rate of the AC-3 core. The rate of each major sync is read for it.
+            MLPCodec unit;
+            if (mlp.m_samplerate > 0 && unit.decodeFrame(avPacket.payload, avPacket.payload + avPacket.payloadSize) &&
+                unit.m_samplerate > 0)
+                sayLaterFreq(mlp.m_samplerate, unit.m_samplerate, avPacket.presentTime);
 
             m_totalTHDSamples += mlp.m_samples;
             return 0;
@@ -877,6 +944,7 @@ void AC3StreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
     if (hand == BurstUnpacker::Hand::asGiven)
     {
         SimplePacketizerReader::setBuffer(data, dataLen, lastBlock);
+        m_cutTagsPending = lastBlock;  // readPacket
         return;
     }
     std::vector<uint8_t>& out = m_packed.out();

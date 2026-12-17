@@ -3,6 +3,7 @@
 #include "assFile.h"
 
 #include <fs/discImage.h>
+#include <fs/nameAlias.h>
 
 #include <algorithm>
 #include <cstring>
@@ -91,6 +92,7 @@ bool prepareAssFile(const std::string& fileName)
     std::ifstream file(sourcePath(name), std::ios::binary);
     if (!file)
         return false;  // said by whatever opens it, as for any file that cannot be opened
+    readFiles::note(name);
     std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     if (text.size() >= 2 && ((static_cast<uint8_t>(text[0]) == 0xFF && static_cast<uint8_t>(text[1]) == 0xFE) ||
                              (static_cast<uint8_t>(text[0]) == 0xFE && static_cast<uint8_t>(text[1]) == 0xFF)))

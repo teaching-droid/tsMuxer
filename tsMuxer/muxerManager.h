@@ -10,6 +10,7 @@
 #include "bufferedFileWriter.h"
 #include "bufferedReaderManager.h"
 #include "metaDemuxer.h"
+#include "scanChecks.h"
 #include "tstdCheck.h"
 
 class FileFactory;
@@ -76,6 +77,9 @@ class MuxerManager final
     [[nodiscard]] bool dvLayerLeftUnsaid() const { return m_metaDemuxer.dvLayerLeftUnsaid(); }
     // The source file the given name is the same file as, or an empty string: every file a track reads counts
     [[nodiscard]] std::string sourceSameAs(const std::string& fileName) const;
+    // Every file the job reads, each name once: the sources of the tracks, the clips of a playlist, and all that was
+    // read so far (readFiles)
+    [[nodiscard]] std::vector<std::string> filesRead() const;
     // A demux into a folder that exists is written into a temporary folder inside it first (KeepOldOutput in main):
     // the names a demux writes are compared with the sources by the folder they end up in, set here
     void setDemuxFolder(const std::string& folder) { m_demuxFolder = folder; }
@@ -128,6 +132,14 @@ class MuxerManager final
 
     // Fit-to-disc guard: target disc capacity in bytes (0 = disabled) + oversize override.
     [[nodiscard]] int64_t getDiscSizeLimit() const { return m_discSizeLimit; }
+    // what a scan is told of the tracks, once every packet is read
+    // pictures: those of each video track of the output
+    void finishScanChecks(ScanChecks& checks, std::map<int, ScanChecks::Pictures>& pictures) const;
+    void giveDiscRates(ScanChecks& checks) const;
+    // what the source says of the pictures of a video track, once every packet is read
+    // pictures: those of its track of the output
+    [[nodiscard]] ScanChecks::Source pictureSource(const StreamInfo& si, const ScanChecks::Pictures& pictures) const;
+    void warnFrameRate(const std::map<int, ScanChecks::Pictures>& pictures) const;
     // The value of --disc-size in bytes: a name (bd25, bd50, bd100, bd128), bytes with an optional unit, or sectors
     // of 2048 bytes with an s behind them. 0 when the text is none of these.
     static int64_t parseDiscSize(const std::string& raw);
@@ -173,7 +185,7 @@ class MuxerManager final
     std::vector<AVChapter> sourceChapters();
     std::vector<AVChapter> readSourceChapters();
     // --cut-start: whether a packet the cut start has not dropped by its time is kept (see doMux).
-    bool keptAfterCutStart(AVPacket& avPacket);
+    bool keptAfterCutStart(MediaPacket& avPacket);
     // The video streams a cut begins at a key picture of their own, and the ones that only add to another video
     // (keptAfterCutStart); a video that is not one of these is not video (null)
     void findCutLayers(const std::vector<StreamInfo>& ci);
@@ -189,6 +201,7 @@ class MuxerManager final
     void checkTrackList(const std::vector<StreamInfo>& ci) const;
     void checkMatroskaOnlyCodecs(const std::vector<StreamInfo>& ci, bool notMatroska) const;
     void checkOtherTracks(const std::vector<StreamInfo>& ci) const;
+    void checkIgTracks(const std::vector<StreamInfo>& ci) const;
 
    public:
     // The codecs only a Matroska output carries, checked before anything is written for an output that is not one: a

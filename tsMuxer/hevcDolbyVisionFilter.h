@@ -54,7 +54,7 @@ class HevcDolbyVisionFilter final : public SubTrackFilter
     explicit HevcDolbyVisionFilter(int demuxedPID);
     ~HevcDolbyVisionFilter() override = default;
 
-    int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket) override;
+    int demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket) override;
     void flush(DemuxedData& demuxedData, const PIDSet& acceptedPIDs) override;
 
     // ** THE SECOND LAYER OF A SINGLE LAYER TRACK IS MADE. ** A track with an RPU and no enhancement layer (profile
@@ -126,7 +126,7 @@ class HevcDolbyVisionFilter final : public SubTrackFilter
     };
     Kind m_kind = Kind::undecided;
     std::vector<uint8_t> m_layerPicture;
-    int demuxMade(DemuxedData& demuxedData, AVPacket& avPacket);
+    int demuxMade(DemuxedData& demuxedData, MediaPacket& avPacket);
 
     // pieces (setPieces): the bytes not yet handed on, how far they were searched for start codes, and whether a
     // slice was met since the last picture began

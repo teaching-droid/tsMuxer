@@ -23,8 +23,8 @@ class VideoCopyStreamReader final : public AbstractStreamReader
     explicit VideoCopyStreamReader(bool prores);
     ~VideoCopyStreamReader() override = default;
 
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     int64_t getProcessedSize() override { return m_processedSize; }
     [[nodiscard]] int64_t getDeliveredFrames() const override { return m_frames; }

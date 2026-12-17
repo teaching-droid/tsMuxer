@@ -38,6 +38,7 @@ static constexpr int CODEC_S_MKVCOPY = 25;
 static constexpr int CODEC_V_MPEG4_ASP = 26;
 static constexpr int CODEC_V_PRORES = 27;
 static constexpr int CODEC_A_WAVPACK = 28;
+static constexpr int CODEC_S_IGS = 29;
 
 struct CodecInfo
 {
@@ -150,6 +151,7 @@ const static CodecInfo mpeg2CodecInfo(CODEC_V_MPEG2, "MPEG-2", "V_MPEG-2");
 const static CodecInfo mpegAudioCodecInfo(CODEC_A_MPEG_AUDIO, "MPEG-Audio", "A_MP3");
 const static CodecInfo dvbSubCodecInfo(CODEC_S_SUP, "SUP", "S_SUP");
 const static CodecInfo pgsCodecInfo(CODEC_S_PGS, "PGS", "S_HDMV/PGS");
+const static CodecInfo igsCodecInfo(CODEC_S_IGS, "IGS", "S_HDMV/IGS");
 const static CodecInfo srtCodecInfo(CODEC_S_SRT, "SRT", "S_TEXT/UTF8");
 const static CodecInfo aribCodecInfo(CODEC_S_MKVCOPY, "ARIB", "S_ARIBSUB");
 const static CodecInfo av1CodecInfo(CODEC_V_AV1, "AV1", "V_AV1");

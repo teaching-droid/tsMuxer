@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +58,15 @@ struct RemoveAtExit
 } removeAtExit;
 
 std::filesystem::path pathOf(const std::string& utf8) { return {std::u8string(utf8.begin(), utf8.end())}; }
+// The name of the source as ffmpeg is given it: on Windows in the form files are opened by (windowsPath)
+std::string inputName(const std::string& file)
+{
+#ifdef _WIN32
+    return windowsPath(file);
+#else
+    return file;
+#endif
+}
 std::string textOf(const std::filesystem::path& path)
 {
     const std::u8string text = path.u8string();
@@ -77,8 +88,8 @@ int process()
 #endif
 }
 
-// The name of this computer, letters and digits only: a container that shares the folder for temporary files has
-// process numbers of its own, and its files are not taken for those of a run that is gone
+// A number made of the name of this computer: a container that shares the folder for temporary files has process
+// numbers of its own, and its files are not taken for those of a run that is gone. The name itself is written nowhere.
 std::string host()
 {
     static const std::string name = []
@@ -92,11 +103,11 @@ std::string host()
         if (gethostname(buf, sizeof(buf) - 1) != 0)
             buf[0] = 0;
 #endif
-        std::string out;
-        for (const char* p = buf; *p && out.size() < 32; ++p)
-            if (isalnum(static_cast<unsigned char>(*p)))
-                out += *p;
-        return out.empty() ? std::string("host") : out;
+        uint32_t number = 2166136261U;
+        for (const char* p = buf; *p; ++p) number = (number ^ static_cast<uint8_t>(*p)) * 16777619U;
+        char hex[9] = {};
+        snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(number));
+        return std::string(hex);
     }();
     return name;
 }
@@ -237,8 +248,8 @@ bool videoStart(const std::string& ffmpeg, const std::string& file, const bool f
     // the first picture shown. V (not v): no cover picture of the file.
     std::vector<std::string> lines;
     if (!probeLines(ffmpeg,
-                    {"-hide_banner", "-nostdin", "-loglevel", "error", "-copyts", "-i", file, "-map", "0:V:0", "-c",
-                     "copy", "-frames:v", "64"},
+                    {"-hide_banner", "-nostdin", "-loglevel", "error", "-copyts", "-i", inputName(file), "-map",
+                     "0:V:0", "-c", "copy", "-frames:v", "64"},
                     lines))
         return false;
     double tbNum = 0, tbDen = 0;
@@ -289,8 +300,8 @@ bool videoStart(const std::string& ffmpeg, const std::string& file, const bool f
 bool firstSoundTime(const std::string& ffmpeg, const Source& source, double& seconds, const bool decoded = true)
 {
     std::vector<std::string> lines;
-    std::vector<std::string> args = {"-hide_banner", "-nostdin", "-loglevel", "error", "-copyts",   "-i",
-                                     source.file,    "-map",     source.map,  "-vn",   "-frames:a", "1"};
+    std::vector<std::string> args = {"-hide_banner",         "-nostdin", "-loglevel", "error", "-copyts",   "-i",
+                                     inputName(source.file), "-map",     source.map,  "-vn",   "-frames:a", "1"};
     if (decoded)
         args.insert(args.end(), {"-c:a", "pcm_s16le"});
     else
@@ -351,8 +362,8 @@ std::string checkTrack(const std::string& ffmpeg, const Source& source)
 {
     std::vector<std::string> lines;
     if (!probeLines(ffmpeg,
-                    {"-hide_banner", "-nostdin", "-loglevel", "error", "-i", source.file, "-map", source.map, "-c",
-                     "copy", "-frames:a", "1"},
+                    {"-hide_banner", "-nostdin", "-loglevel", "error", "-i", inputName(source.file), "-map", source.map,
+                     "-c", "copy", "-frames:a", "1"},
                     lines))
         return "ffmpeg found no stream " + source.map.substr(2) + " in the file";
     std::string type, codec;
@@ -585,7 +596,7 @@ std::string run(const std::string& ffmpeg, const Source& source, const Spec& spe
     std::vector<std::string> args = {"-hide_banner", "-nostdin", "-loglevel", "error", "-y"};
     if (aligned)
         args.push_back("-copyts");
-    args.insert(args.end(), {"-i", source.file, "-map", source.map, "-vn", "-sn", "-dn"});
+    args.insert(args.end(), {"-i", inputName(source.file), "-map", source.map, "-vn", "-sn", "-dn"});
     std::string filter;
     if (aligned)
     {
@@ -722,6 +733,27 @@ std::string run(const std::string& ffmpeg, const Source& source, const Spec& spe
     made = textOf(out);
     doneFiles[key] = Done{made, aligned};
     return {};
+}
+
+static std::map<std::string, std::pair<std::string, std::string>>& demuxNames()
+{
+    static std::map<std::string, std::pair<std::string, std::string>> names;
+    return names;
+}
+
+void setDemuxName(const std::string& made, const std::string& source, const int track)
+{
+    demuxNames()[made] = {source, track > 0 ? ".track_" + std::to_string(track) : std::string()};
+}
+
+bool demuxName(const std::string& made, std::string& source, std::string& track)
+{
+    const auto it = demuxNames().find(made);
+    if (it == demuxNames().end())
+        return false;
+    source = it->second.first;
+    track = it->second.second;
+    return true;
 }
 
 void removeLeftOver()

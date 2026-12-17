@@ -88,7 +88,7 @@ struct StreamInfo
     int64_t m_markGap = 0;   // a move of the clock by PES marks not yet given to a packet with data (readPacket)
     bool m_dataOut = false;  // a packet with data of the stream has been handed on (a gap at its start, readPacket)
     bool m_held = false;
-    AVPacket m_heldPacket;
+    MediaPacket m_heldPacket;
 };
 
 enum class DemuxerReadPolicy
@@ -182,6 +182,8 @@ class ContainerToReaderWrapper final : public AbstractReader
     std::vector<int64_t> takeTouchingCues(uint32_t readerID);
     // The text subtitles whose next one starts after a gap (see AbstractDemuxer::takeNextCueStarts).
     std::vector<std::pair<int64_t, int64_t>> takeNextCueStarts(uint32_t readerID);
+    // Where the next file of a join of MP4 files plays, for drawn text (see MovDemuxer::addJoint).
+    std::vector<int64_t> takeJoints(uint32_t readerID);
     // A track whose packets are sparse (subtitles) and due before the others of its file, by a negative timeshift:
     // while it has none, its file is read on up to this time (the internal clock of the demuxer's packets), so that
     // they are there when due.
@@ -268,7 +270,10 @@ class METADemuxer final : public AbstractDemuxer
    public:
     METADemuxer(const BufferedReaderManager& readManager);
     ~METADemuxer() override;
-    int readPacket(AVPacket& avPacket);
+    int readPacket(MediaPacket& avPacket);
+    // A packet that readPacket gave and a cut leaves out: a record of an SRT demux gives its number back
+    // (SRTStreamReader::recordLeftOut)
+    static void packetLeftOut(const MediaPacket& packet);
     void readClose() override;
 
     // Chapters of the first source container that has any. DetectStreamRez::chapters holds the

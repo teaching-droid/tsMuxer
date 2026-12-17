@@ -14,6 +14,46 @@
 static constexpr double FRAME_RATE_EPS = 3e-5;
 static constexpr int MB_ESCAPE_CODE = -1;
 
+// Name of the MPEG-2 level code; nullptr for a code that names no level
+static const char* mpeg2LevelName(const int level)
+{
+    switch (level)
+    {
+    case 4:
+        return "High";
+    case 6:
+        return "High 1440";
+    case 8:
+        return "Main";
+    case 10:
+        return "Low";
+    default:
+        return nullptr;
+    }
+}
+
+// Name of the escape profile-and-level code, given by its low 4 bits; nullptr for a code that names none
+static const char* mpeg2EscapeName(const int code)
+{
+    switch (code)
+    {
+    case 2:
+        return "4:2:2@High";
+    case 5:
+        return "4:2:2@Main";
+    case 10:
+        return "Multi-view@High";
+    case 11:
+        return "Multi-view@High 1440";
+    case 13:
+        return "Multi-view@Main";
+    case 14:
+        return "Multi-view@Low";
+    default:
+        return nullptr;
+    }
+}
+
 // --------------------- MPEGRawDataHeader ---------------------
 
 MPEGRawDataHeader::MPEGRawDataHeader(const int maxBufferLen)
@@ -220,36 +260,44 @@ std::string MPEGSequenceHeader::getStreamDescr(const bool mpeg1) const
             rez << "not found";
         return rez.str();
     }
+    // A level or escape code that names nothing is listed by its number.
     rez << "Profile: ";
-    switch (profile)
+    const char* escapeName = profile_escape && profile == 0 ? mpeg2EscapeName(level) : nullptr;
+    if (escapeName)
+        rez << escapeName << ". ";
+    else
+        switch (profile)
+        {
+        case 0:
+            rez << "Reserved@";
+            break;
+        case 1:
+            rez << "High@";
+            break;
+        case 2:
+            rez << "Spatially Scalable@";
+            break;
+        case 3:
+            rez << "SNR Scalable@";
+            break;
+        case 4:
+            rez << "Main@";
+            break;
+        case 5:
+            rez << "Simple@";
+            break;
+        case -1:
+            rez << "Unspecified. ";
+            break;
+        default:
+            rez << "Unknown@";
+            break;
+        }
+    if (!escapeName && level >= 0)
     {
-    case 0:
-        rez << "Reserved@";
-        break;
-    case 1:
-        rez << "High@";
-        break;
-    case 2:
-        rez << "Spatially Scalable@";
-        break;
-    case 3:
-        rez << "SNR Scalable@";
-        break;
-    case 4:
-        rez << "Main@";
-        break;
-    case 5:
-        rez << "Simple@";
-        break;
-    case -1:
-        rez << "Unspecified. ";
-        break;
-    default:
-        rez << "Unknown@";
-        break;
+        const char* levelName = profile_escape ? nullptr : mpeg2LevelName(level);
+        rez << (levelName ? std::string(levelName) : std::to_string(level)) << ". ";
     }
-    if (level >= 0)
-        rez << std::to_string(level) << ". ";
     rez << "Resolution: " << width << ':' << height;
     rez << (progressive_sequence ? 'p' : 'i') << ". ";
     rez << "Frame rate: ";

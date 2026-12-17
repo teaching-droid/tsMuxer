@@ -441,10 +441,10 @@ int MPEG2StreamReader::processExtStartCode(uint8_t* buff)
 // output. A stream that repeats the header, as every disc and DVD does, is left exactly as it is. A repeated
 // sequence header sets the quantiser matrices again (H.262 6.3.3, 6.3.11), so the copy is not written where a quant
 // matrix extension changed them after the last header: the pictures that follow would decode with other matrices.
-int MPEG2StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int MPEG2StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                          PriorityDataInfo* priorityData)
 {
-    if (!(avPacket.flags & AVPacket::IS_IFRAME) || avPacket.data == nullptr || avPacket.size < 4 ||
+    if (!(avPacket.packetFlags & MediaPacket::IS_IFRAME) || avPacket.payload == nullptr || avPacket.payloadSize < 4 ||
         m_seqHeaderCopy.empty())
         return 0;
     const bool entryPoint = (V3_flags & BLURAY_OUT) != 0;
@@ -452,10 +452,10 @@ int MPEG2StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AV
         return 0;
     m_firstFileFrame = false;
     // the start code of the first unit of the picture's data
-    const uint8_t* p = avPacket.data;
-    const uint8_t* end = avPacket.data + avPacket.size;
+    const uint8_t* p = avPacket.payload;
+    const uint8_t* end = avPacket.payload + avPacket.payloadSize;
     while (p < end && *p == 0) ++p;
-    if (p + 1 >= end || *p != 1 || p - avPacket.data < 2 || p[1] == SEQ_START_SHORT_CODE)
+    if (p + 1 >= end || *p != 1 || p - avPacket.payload < 2 || p[1] == SEQ_START_SHORT_CODE)
         return 0;
     if (m_matrixSinceSeqHeader)
     {
@@ -541,7 +541,7 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
         m_framesAtGop++;
         m_lastRef = m_frame.ref;
         m_totalFrameNum++;
-        if (StreamReport::wanted)
+        if (StreamReport::counts)
         {
             // A group begins at an I picture: closed or open as its group header says, open where it has none.
             const bool intra = m_frame.pict_type == PictureCodingType::I_FRAME;
@@ -816,7 +816,7 @@ bool MPEG2StreamReader::sameSequence(const std::vector<uint8_t>& a, const std::v
 // the middle. Such a join now has a sequence end code at the end of the last picture of the file before, so that the
 // next file begins a sequence of its own. Where the values are the same, nothing is written, and a single file is
 // never changed.
-int MPEG2StreamReader::readPacket(AVPacket& avPacket)
+int MPEG2StreamReader::readPacket(MediaPacket& avPacket)
 {
     if (m_heldFrame)
     {
@@ -837,11 +837,11 @@ int MPEG2StreamReader::readPacket(AVPacket& avPacket)
     const int rez = MPEGStreamReader::readPacket(avPacket);
     if (rez != 0)
         return rez;
-    if (avPacket.size == 0)
+    if (avPacket.payloadSize == 0)
     {
         // a new picture begins: at a join, its sequence header has been read (and its frame rate and aspect ratio
         // written as they go out)
-        if (m_joinHeader && avPacket.data == nullptr)
+        if (m_joinHeader && avPacket.payload == nullptr)
         {
             m_joinHeader = false;
             if (!sameSequence(m_partBefore, m_seqHeaderCopy))
@@ -849,11 +849,11 @@ int MPEG2StreamReader::readPacket(AVPacket& avPacket)
                 static uint8_t sequenceEnd[4] = {0, 0, 1, SEQ_END_SHORT_CODE};
                 m_held = avPacket;
                 m_heldFrame = true;
-                avPacket.data = sequenceEnd;
-                avPacket.size = 4;
-                avPacket.pts = m_lastPts;
-                avPacket.dts = m_lastDts;
-                avPacket.flags = m_flags;
+                avPacket.payload = sequenceEnd;
+                avPacket.payloadSize = 4;
+                avPacket.presentTime = m_lastPts;
+                avPacket.decodeTime = m_lastDts;
+                avPacket.packetFlags = m_flags;
                 m_lastUnitCode = -1;  // not one of the source, which the info line counts
                 LTRACE(LT_INFO, 2,
                        "MPEG-2 track " << m_streamIndex
@@ -864,30 +864,30 @@ int MPEG2StreamReader::readPacket(AVPacket& avPacket)
         return 0;
     }
     m_joinHeader = false;
-    const uint8_t* d = avPacket.data;
-    if (d != nullptr && avPacket.size >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 1)
+    const uint8_t* d = avPacket.payload;
+    if (d != nullptr && avPacket.payloadSize >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 1)
     {
         if (m_lastUnitCode == SEQ_END_SHORT_CODE)
             ++m_endCodesInside;
         m_lastUnitCode = d[3];
     }
-    m_lastPts = avPacket.pts;
-    m_lastDts = avPacket.dts;
+    m_lastPts = avPacket.presentTime;
+    m_lastDts = avPacket.decodeTime;
     return 0;
 }
 
-int MPEG2StreamReader::flushPacket(AVPacket& avPacket)
+int MPEG2StreamReader::flushPacket(MediaPacket& avPacket)
 {
     m_heldFrame = false;  // a new picture's mark carries no data
     const int rez = MPEGStreamReader::flushPacket(avPacket);
     // the rest of the stream, in one packet: its units after an end code
-    if (avPacket.data != nullptr)
-        for (int i = 0; i + 3 < avPacket.size; ++i)
-            if (avPacket.data[i] == 0 && avPacket.data[i + 1] == 0 && avPacket.data[i + 2] == 1)
+    if (avPacket.payload != nullptr)
+        for (int i = 0; i + 3 < avPacket.payloadSize; ++i)
+            if (avPacket.payload[i] == 0 && avPacket.payload[i + 1] == 0 && avPacket.payload[i + 2] == 1)
             {
                 if (m_lastUnitCode == SEQ_END_SHORT_CODE)
                     ++m_endCodesInside;
-                m_lastUnitCode = avPacket.data[i + 3];
+                m_lastUnitCode = avPacket.payload[i + 3];
                 i += 3;
             }
     m_lastUnitCode = -1;

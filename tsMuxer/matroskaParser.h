@@ -17,279 +17,196 @@
 typedef IOContextTrackType MatroskaTrackType;
 typedef Track MatroskaTrack;
 
-/* EBML version supported */
-static constexpr int EBML_VERSION = 1;
+// Element IDs as stored, marker bits kept
+constexpr uint32_t kIdEBML = 0x1A45DFA3;
+constexpr uint32_t kIdEBMLVersion = 0x4286;
+constexpr uint32_t kIdEBMLReadVersion = 0x42F7;
+constexpr uint32_t kIdEBMLMaxIDLength = 0x42F2;
+constexpr uint32_t kIdEBMLMaxSizeLength = 0x42F3;
+constexpr uint32_t kIdDocType = 0x4282;
+constexpr uint32_t kIdDocTypeVersion = 0x4287;
+constexpr uint32_t kIdDocTypeReadVersion = 0x4285;
+constexpr uint32_t kIdEditionEntry = 0x45B9;
+constexpr uint32_t kIdChapterAtom = 0xB6;
+constexpr uint32_t kIdChapterTimeStart = 0x91;
+constexpr uint32_t kIdChapterTimeEnd = 0x92;
+constexpr uint32_t kIdChapterDisplay = 0x80;
+constexpr uint32_t kIdChapString = 0x85;
+constexpr uint32_t kIdChapLanguage = 0x437C;
+constexpr uint32_t kIdEditionUID = 0x45BC;
+constexpr uint32_t kIdEditionFlagDefault = 0x45DB;
+constexpr uint32_t kIdChapterUID = 0x73C4;
+constexpr uint32_t kIdChapterFlagHidden = 0x98;
+constexpr uint32_t kIdChapterFlagEnabled = 0x4598;
+constexpr uint32_t kIdChapLanguageBCP47 = 0x437D;
+constexpr uint32_t kIdEditionFlagOrdered = 0x45DD;
+constexpr uint32_t kIdVoid = 0xEC;
+constexpr uint32_t kIdCRC32 = 0xBF;
+constexpr uint32_t kIdSegment = 0x18538067;
+constexpr uint32_t kIdInfo = 0x1549A966;
+constexpr uint32_t kIdTracks = 0x1654AE6B;
+constexpr uint32_t kIdCues = 0x1C53BB6B;
+constexpr uint32_t kIdTags = 0x1254C367;
+constexpr uint32_t kIdSeekHead = 0x114D9B74;
+constexpr uint32_t kIdCluster = 0x1F43B675;
+constexpr uint32_t kIdChapters = 0x1043A770;
+constexpr uint32_t kIdAttachments = 0x1941A469;
+constexpr uint32_t kIdAttachedFile = 0x61A7;
+constexpr uint32_t kIdFileDescription = 0x467E;
+constexpr uint32_t kIdFileName = 0x466E;
+constexpr uint32_t kIdFileMediaType = 0x4660;
+constexpr uint32_t kIdFileData = 0x465C;
+constexpr uint32_t kIdFileUID = 0x46AE;
+constexpr uint32_t kIdTimestampScale = 0x2AD7B1;
+constexpr uint32_t kIdDuration = 0x4489;
+constexpr uint32_t kIdTitle = 0x7BA9;
+constexpr uint32_t kIdWritingApp = 0x5741;
+constexpr uint32_t kIdMuxingApp = 0x4D80;
+constexpr uint32_t kIdSegmentUUID = 0x73A4;
+constexpr uint32_t kIdTrackEntry = 0xAE;
+constexpr uint32_t kIdTrackNumber = 0xD7;
+constexpr uint32_t kIdTrackUID = 0x73C5;
+constexpr uint32_t kIdTrackType = 0x83;
+constexpr uint32_t kIdAudio = 0xE1;
+constexpr uint32_t kIdVideo = 0xE0;
+constexpr uint32_t kIdCodecID = 0x86;
+constexpr uint32_t kIdCodecPrivate = 0x63A2;
+constexpr uint32_t kIdSeekPreRoll = 0x56BB;
+constexpr uint32_t kIdCodecDelay = 0x56AA;
+constexpr uint32_t kIdName = 0x536E;
+constexpr uint32_t kIdLanguage = 0x22B59C;
+constexpr uint32_t kIdLanguageBCP47 = 0x22B59D;
+constexpr uint32_t kIdFlagEnabled = 0xB9;
+constexpr uint32_t kIdFlagDefault = 0x88;
+constexpr uint32_t kIdFlagLacing = 0x9C;
+constexpr uint32_t kIdDefaultDuration = 0x23E383;
+constexpr uint32_t kIdContentEncodings = 0x6D80;
+constexpr uint32_t kIdContentEncoding = 0x6240;
+constexpr uint32_t kIdDisplayWidth = 0x54B0;
+constexpr uint32_t kIdDisplayHeight = 0x54BA;
+constexpr uint32_t kIdPixelWidth = 0xB0;
+constexpr uint32_t kIdPixelHeight = 0xBA;
+constexpr uint32_t kIdDisplayUnit = 0x54B2;
+constexpr uint32_t kIdDiscardPadding = 0x75A2;
+constexpr uint32_t kIdPixelCropBottom = 0x54AA;
+constexpr uint32_t kIdPixelCropTop = 0x54BB;
+constexpr uint32_t kIdPixelCropLeft = 0x54CC;
+constexpr uint32_t kIdPixelCropRight = 0x54DD;
+constexpr uint32_t kIdFieldOrder = 0x9D;
+constexpr uint32_t kIdProjection = 0x7670;
+constexpr uint32_t kIdFlagForced = 0x55AA;
+constexpr uint32_t kIdFlagHearingImpaired = 0x55AB;
+constexpr uint32_t kIdFlagVisualImpaired = 0x55AC;
+constexpr uint32_t kIdFlagTextDescriptions = 0x55AD;
+constexpr uint32_t kIdFlagOriginal = 0x55AE;
+constexpr uint32_t kIdFlagCommentary = 0x55AF;
+constexpr uint32_t kIdFlagInterlaced = 0x9A;
+constexpr uint32_t kIdStereoMode = 0x53B8;
+constexpr uint32_t kIdAlphaMode = 0x53C0;
+constexpr uint32_t kIdMaxBlockAdditionID = 0x55EE;
+constexpr uint32_t kIdBlockAdditionMapping = 0x41E4;
+constexpr uint32_t kIdBlockAddIDType = 0x41E7;
+constexpr uint32_t kIdBlockAddIDExtraData = 0x41ED;
+constexpr uint32_t kIdBlockAdditions = 0x75A1;
+constexpr uint32_t kIdColour = 0x55B0;
+constexpr uint32_t kIdMatrixCoefficients = 0x55B1;
+constexpr uint32_t kIdRange = 0x55B9;
+constexpr uint32_t kIdTransferCharacteristics = 0x55BA;
+constexpr uint32_t kIdPrimaries = 0x55BB;
+constexpr uint32_t kIdMaxCLL = 0x55BC;
+constexpr uint32_t kIdMaxFALL = 0x55BD;
+constexpr uint32_t kIdMasteringMetadata = 0x55D0;
+constexpr uint32_t kIdPrimaryRChromaticityX = 0x55D1;
+constexpr uint32_t kIdPrimaryRChromaticityY = 0x55D2;
+constexpr uint32_t kIdPrimaryGChromaticityX = 0x55D3;
+constexpr uint32_t kIdPrimaryGChromaticityY = 0x55D4;
+constexpr uint32_t kIdPrimaryBChromaticityX = 0x55D5;
+constexpr uint32_t kIdPrimaryBChromaticityY = 0x55D6;
+constexpr uint32_t kIdWhitePointChromaticityX = 0x55D7;
+constexpr uint32_t kIdWhitePointChromaticityY = 0x55D8;
+constexpr uint32_t kIdLuminanceMax = 0x55D9;
+constexpr uint32_t kIdLuminanceMin = 0x55DA;
+constexpr uint32_t kIdSamplingFrequency = 0xB5;
+constexpr uint32_t kIdOutputSamplingFrequency = 0x78B5;
+constexpr uint32_t kIdBitDepth = 0x6264;
+constexpr uint32_t kIdChannels = 0x9F;
+constexpr uint32_t kIdCuePoint = 0xBB;
+constexpr uint32_t kIdCueTime = 0xB3;
+constexpr uint32_t kIdCueTrackPositions = 0xB7;
+constexpr uint32_t kIdCueTrack = 0xF7;
+constexpr uint32_t kIdCueClusterPosition = 0xF1;
+constexpr uint32_t kIdCueRelativePosition = 0xF0;
+constexpr uint32_t kIdCueDuration = 0xB2;
+constexpr uint32_t kIdTag = 0x7373;
+constexpr uint32_t kIdTargets = 0x63C0;
+constexpr uint32_t kIdTagTrackUID = 0x63C5;
+constexpr uint32_t kIdSimpleTag = 0x67C8;
+constexpr uint32_t kIdTagName = 0x45A3;
+constexpr uint32_t kIdTagString = 0x4487;
+constexpr uint32_t kIdTagLanguageBCP47 = 0x447B;
+constexpr uint32_t kIdSeek = 0x4DBB;
+constexpr uint32_t kIdSeekID = 0x53AB;
+constexpr uint32_t kIdSeekPosition = 0x53AC;
+constexpr uint32_t kIdTimestamp = 0xE7;
+constexpr uint32_t kIdBlockGroup = 0xA0;
+constexpr uint32_t kIdSimpleBlock = 0xA3;
+constexpr uint32_t kIdBlock = 0xA1;
+constexpr uint32_t kIdBlockDuration = 0x9B;
+constexpr uint32_t kIdReferenceBlock = 0xFB;
+constexpr uint32_t kIdDocTypeExtension = 0x4281;
+constexpr uint32_t kIdPosition = 0xA7;
+constexpr uint32_t kIdPrevSize = 0xAB;
+constexpr uint32_t kIdSilentTracks = 0x5854;
+constexpr uint32_t kIdUncompressedFourCC = 0x2EB524;
+constexpr uint32_t kIdFrameRate = 0x2383E3;
+constexpr uint32_t kIdAspectRatioType = 0x54B3;
+constexpr uint32_t kIdCodecName = 0x258688;
+constexpr uint32_t kIdCodecInfoURL = 0x3B4040;
+constexpr uint32_t kIdCodecDownloadURL = 0x26B240;
+constexpr uint32_t kIdMinCache = 0x6DE7;
+constexpr uint32_t kIdMaxCache = 0x6DF8;
+constexpr uint32_t kIdTrackTimestampScale = 0x23314F;
+constexpr uint32_t kIdContentCompression = 0x5034;
+constexpr uint32_t kIdContentCompAlgo = 0x4254;
+constexpr uint32_t kIdContentCompSettings = 0x4255;
+constexpr uint32_t kIdDateUTC = 0x4461;
 
-/* top-level master-IDs */
-static constexpr uint32_t EBML_ID_HEADER = 0x1A45DFA3;
-
-/* IDs in the HEADER master */
-static constexpr uint16_t EBML_ID_EBMLVERSION = 0x4286;
-static constexpr uint16_t EBML_ID_EBMLREADVERSION = 0x42F7;
-static constexpr uint16_t EBML_ID_EBMLMAXIDLENGTH = 0x42F2;
-static constexpr uint16_t EBML_ID_EBMLMAXSIZELENGTH = 0x42F3;
-static constexpr uint16_t EBML_ID_DOCTYPE = 0x4282;
-static constexpr uint16_t EBML_ID_DOCTYPEVERSION = 0x4287;
-static constexpr uint16_t EBML_ID_DOCTYPEREADVERSION = 0x4285;
-
-/* IDs in the chapters master */
-static constexpr uint16_t MATROSKA_ID_EDITIONENTRY = 0x45B9;
-static constexpr uint16_t MATROSKA_ID_CHAPTERATOM = 0xB6;
-static constexpr uint16_t MATROSKA_ID_CHAPTERTIMESTART = 0x91;
-static constexpr uint16_t MATROSKA_ID_CHAPTERTIMEEND = 0x92;
-static constexpr uint16_t MATROSKA_ID_CHAPTERDISPLAY = 0x80;
-static constexpr uint16_t MATROSKA_ID_CHAPSTRING = 0x85;
-static constexpr uint16_t MATROSKA_ID_CHAPTERLANGUAGE = 0x437C;
-static constexpr uint16_t MATROSKA_ID_EDITIONUID = 0x45BC;
-static constexpr uint16_t MATROSKA_ID_EDITIONFLAGHIDDEN = 0x45BD;
-static constexpr uint16_t MATROSKA_ID_EDITIONFLAGDEFAULT = 0x45DB;
-static constexpr uint16_t MATROSKA_ID_CHAPTERUID = 0x73C4;
-static constexpr uint16_t MATROSKA_ID_CHAPTERFLAGHIDDEN = 0x98;
-static constexpr uint16_t MATROSKA_ID_CHAPTERFLAGENABLED = 0x4598;
-static constexpr uint16_t MATROSKA_ID_CHAPLANGUAGEBCP47 = 0x437D;
-static constexpr uint16_t MATROSKA_ID_EDITIONFLAGORDERED = 0x45DD;
-
-/* general EBML types */
-static constexpr uint8_t EBML_ID_VOID = 0xEC;
-static constexpr uint8_t EBML_ID_CRC32 = 0xBF;
-
-/*
- * Matroska element IDs. max. 32-bit.
- */
-
-/* toplevel segment */
-static constexpr uint32_t MATROSKA_ID_SEGMENT = 0x18538067;
-
-/* matroska top-level master IDs */
-static constexpr uint32_t MATROSKA_ID_INFO = 0x1549A966;
-static constexpr uint32_t MATROSKA_ID_TRACKS = 0x1654AE6B;
-static constexpr uint32_t MATROSKA_ID_CUES = 0x1C53BB6B;
-static constexpr uint32_t MATROSKA_ID_TAGS = 0x1254C367;
-static constexpr uint32_t MATROSKA_ID_SEEKHEAD = 0x114D9B74;
-static constexpr uint32_t MATROSKA_ID_CLUSTER = 0x1F43B675;
-static constexpr uint32_t MATROSKA_ID_CHAPTERS = 0x1043A770;
-static constexpr uint32_t MATROSKA_ID_ATTACHMENTS = 0x1941A469;
-
-/* IDs in the attachments master */
-static constexpr uint16_t MATROSKA_ID_ATTACHEDFILE = 0x61A7;
-static constexpr uint16_t MATROSKA_ID_FILEDESCRIPTION = 0x467E;
-static constexpr uint16_t MATROSKA_ID_FILENAME = 0x466E;
-static constexpr uint16_t MATROSKA_ID_FILEMIMETYPE = 0x4660;
-static constexpr uint16_t MATROSKA_ID_FILEDATA = 0x465C;
-static constexpr uint16_t MATROSKA_ID_FILEUID = 0x46AE;
-
-/* IDs in the info master */
-static constexpr uint32_t MATROSKA_ID_TIMECODESCALE = 0x2AD7B1;
-static constexpr uint16_t MATROSKA_ID_DURATION = 0x4489;
-static constexpr uint16_t MATROSKA_ID_TITLE = 0x7BA9;
-static constexpr uint16_t MATROSKA_ID_WRITINGAPP = 0x5741;
-static constexpr uint16_t MATROSKA_ID_MUXINGAPP = 0x4D80;
-static constexpr uint16_t MATROSKA_ID_DATEUTC = 0x4461;
-static constexpr uint16_t MATROSKA_ID_SEGMENTUID = 0x73A4;
-
-/* ID in the tracks master */
-static constexpr uint8_t MATROSKA_ID_TRACKENTRY = 0xAE;
-
-/* IDs in the trackentry master */
-static constexpr uint8_t MATROSKA_ID_TRACKNUMBER = 0xD7;
-static constexpr uint16_t MATROSKA_ID_TRACKUID = 0x73C5;
-static constexpr uint8_t MATROSKA_ID_TRACKTYPE = 0x83;
-static constexpr uint8_t MATROSKA_ID_TRACKAUDIO = 0xE1;
-static constexpr uint8_t MATROSKA_ID_TRACKVIDEO = 0xE0;
-static constexpr uint8_t MATROSKA_ID_CODECID = 0x86;
-static constexpr uint16_t MATROSKA_ID_CODECPRIVATE = 0x63A2;
-static constexpr uint16_t MATROSKA_ID_SEEKPREROLL = 0x56BB;
-static constexpr uint16_t MATROSKA_ID_CODECDELAY = 0x56AA;
-static constexpr uint32_t MATROSKA_ID_CODECNAME = 0x258688;
-static constexpr uint32_t MATROSKA_ID_CODECINFOURL = 0x3B4040;
-static constexpr uint32_t MATROSKA_ID_CODECDOWNLOADURL = 0x26B240;
-static constexpr uint16_t MATROSKA_ID_TRACKNAME = 0x536E;
-static constexpr uint32_t MATROSKA_ID_TRACKLANGUAGE = 0x22B59C;
-static constexpr uint32_t MATROSKA_ID_TRACKLANGUAGEBCP47 = 0x22B59D;
-static constexpr uint8_t MATROSKA_ID_TRACKFLAGENABLED = 0xB9;
-static constexpr uint8_t MATROSKA_ID_TRACKFLAGDEFAULT = 0x88;
-static constexpr uint8_t MATROSKA_ID_TRACKFLAGLACING = 0x9C;
-static constexpr uint16_t MATROSKA_ID_TRACKMINCACHE = 0x6DE7;
-static constexpr uint16_t MATROSKA_ID_TRACKMAXCACHE = 0x6DF8;
-static constexpr uint32_t MATROSKA_ID_TRACKDEFAULTDURATION = 0x23E383;
-
-static constexpr uint32_t MATROSKA_ID_TRACKCONTENTENCODINGS = 0x6D80;
-static constexpr uint32_t MATROSKA_ID_TRACKCONTENTENCODING = 0x6240;
-static constexpr uint32_t MATROSKA_ID_ENCODINGCOMPRESSION = 0x5034;
-static constexpr uint32_t MATROSKA_ID_ENCODINGCOMPALGO = 0x4254;
-static constexpr uint32_t MATROSKA_ID_ENCODINGCOMPSETTINGS = 0x4255;
-
-/* IDs in the trackvideo master */
-static constexpr uint32_t MATROSKA_ID_VIDEOFRAMERATE = 0x2383E3;
-static constexpr uint16_t MATROSKA_ID_VIDEODISPLAYWIDTH = 0x54B0;
-static constexpr uint16_t MATROSKA_ID_VIDEODISPLAYHEIGHT = 0x54BA;
-static constexpr uint8_t MATROSKA_ID_VIDEOPIXELWIDTH = 0xB0;
-static constexpr uint8_t MATROSKA_ID_VIDEOPIXELHEIGHT = 0xBA;
-static constexpr uint16_t MATROSKA_ID_VIDEODISPLAYUNIT = 0x54B2;
-static constexpr uint16_t MATROSKA_ID_DISCARDPADDING = 0x75A2;
-static constexpr uint16_t MATROSKA_ID_VIDEOPIXELCROPBOTTOM = 0x54AA;
-static constexpr uint32_t MATROSKA_ID_TRACKTIMESTAMPSCALE = 0x23314F;
-static constexpr uint16_t MATROSKA_ID_VIDEOPIXELCROPTOP = 0x54BB;
-static constexpr uint16_t MATROSKA_ID_VIDEOPIXELCROPLEFT = 0x54CC;
-static constexpr uint16_t MATROSKA_ID_VIDEOPIXELCROPRIGHT = 0x54DD;
-static constexpr uint8_t MATROSKA_ID_VIDEOFIELDORDER = 0x9D;
-static constexpr uint16_t MATROSKA_ID_VIDEOPROJECTION = 0x7670;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGFORCED = 0x55AA;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGHEARINGIMPAIRED = 0x55AB;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGVISUALIMPAIRED = 0x55AC;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGTEXTDESCRIPTIONS = 0x55AD;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGORIGINAL = 0x55AE;
-static constexpr uint16_t MATROSKA_ID_TRACKFLAGCOMMENTARY = 0x55AF;
-static constexpr uint8_t MATROSKA_ID_VIDEOFLAGINTERLACED = 0x9A;
-static constexpr uint16_t MATROSKA_ID_VIDEOSTEREOMODE = 0x53B9;
-// 0x53B9 above is OldStereoMode, which almost nothing writes any more. The current element
-// is 0x53B8, and its values are not the same set: 13 there means both views are carried in
-// one block, left eye first, which is what a folded 3D track is.
-static constexpr uint16_t MATROSKA_ID_VIDEOSTEREOMODE_CURRENT = 0x53B8;
-static constexpr uint64_t MATROSKA_STEREO_BOTH_EYES_LEFT_FIRST = 13;
-static constexpr uint64_t MATROSKA_STEREO_BOTH_EYES_RIGHT_FIRST = 14;
-// 1: the BlockAdditions of the track with BlockAddID 1 hold an alpha channel (RFC 9559, AlphaMode)
-static constexpr uint16_t MATROSKA_ID_VIDEOALPHAMODE = 0x53C0;
-static constexpr uint16_t MATROSKA_ID_VIDEOASPECTRATIO = 0x54B3;
-static constexpr uint32_t MATROSKA_ID_VIDEOCOLOURSPACE = 0x2EB524;
-
-/* Block addition mapping, used to carry the Dolby Vision configuration records */
-static constexpr uint16_t MATROSKA_ID_MAXBLOCKADDITIONID = 0x55EE;
-static constexpr uint16_t MATROSKA_ID_BLOCKADDITIONMAPPING = 0x41E4;
-static constexpr uint16_t MATROSKA_ID_BLOCKADDIDVALUE = 0x41F0;
-static constexpr uint16_t MATROSKA_ID_BLOCKADDIDTYPE = 0x41E7;
-static constexpr uint16_t MATROSKA_ID_BLOCKADDIDEXTRADATA = 0x41ED;
-/* Data stored beside a block (RFC 9559, 5.1.3.5.2) */
-static constexpr uint16_t MATROSKA_ID_BLOCKADDITIONS = 0x75A1;
-
-/* Colour description and HDR mastering metadata, inside the Video master */
-static constexpr uint16_t MATROSKA_ID_VIDEOCOLOUR = 0x55B0;
-static constexpr uint16_t MATROSKA_ID_COLOURMATRIXCOEFF = 0x55B1;
-static constexpr uint16_t MATROSKA_ID_COLOURRANGE = 0x55B9;
-static constexpr uint16_t MATROSKA_ID_COLOURTRANSFERCHARACTER = 0x55BA;
-static constexpr uint16_t MATROSKA_ID_COLOURPRIMARIES = 0x55BB;
-static constexpr uint16_t MATROSKA_ID_COLOURMAXCLL = 0x55BC;
-static constexpr uint16_t MATROSKA_ID_COLOURMAXFALL = 0x55BD;
-static constexpr uint16_t MATROSKA_ID_MASTERINGMETADATA = 0x55D0;
-static constexpr uint16_t MATROSKA_ID_PRIMARYRCHROMATICITYX = 0x55D1;
-static constexpr uint16_t MATROSKA_ID_PRIMARYRCHROMATICITYY = 0x55D2;
-static constexpr uint16_t MATROSKA_ID_PRIMARYGCHROMATICITYX = 0x55D3;
-static constexpr uint16_t MATROSKA_ID_PRIMARYGCHROMATICITYY = 0x55D4;
-static constexpr uint16_t MATROSKA_ID_PRIMARYBCHROMATICITYX = 0x55D5;
-static constexpr uint16_t MATROSKA_ID_PRIMARYBCHROMATICITYY = 0x55D6;
-static constexpr uint16_t MATROSKA_ID_WHITEPOINTCHROMATICITYX = 0x55D7;
-static constexpr uint16_t MATROSKA_ID_WHITEPOINTCHROMATICITYY = 0x55D8;
-static constexpr uint16_t MATROSKA_ID_LUMINANCEMAX = 0x55D9;
-static constexpr uint16_t MATROSKA_ID_LUMINANCEMIN = 0x55DA;
-
-/* IDs in the trackaudio master */
-static constexpr uint8_t MATROSKA_ID_AUDIOSAMPLINGFREQ = 0xB5;
-static constexpr uint16_t MATROSKA_ID_AUDIOOUTSAMPLINGFREQ = 0x78B5;
-
-static constexpr uint16_t MATROSKA_ID_AUDIOBITDEPTH = 0x6264;
-static constexpr uint8_t MATROSKA_ID_AUDIOCHANNELS = 0x9F;
-
-/* ID in the cues master */
-static constexpr uint8_t MATROSKA_ID_POINTENTRY = 0xBB;
-
-/* IDs in the pointentry master */
-static constexpr uint8_t MATROSKA_ID_CUETIME = 0xB3;
-static constexpr uint8_t MATROSKA_ID_CUETRACKPOSITION = 0xB7;
-
-/* IDs in the cuetrackposition master */
-static constexpr uint8_t MATROSKA_ID_CUETRACK = 0xF7;
-static constexpr uint8_t MATROSKA_ID_CUECLUSTERPOSITION = 0xF1;
-static constexpr uint8_t MATROSKA_ID_CUERELATIVEPOSITION = 0xF0;
-static constexpr uint8_t MATROSKA_ID_CUEDURATION = 0xB2;
-
-/* IDs in the tags master */
-static constexpr uint16_t MATROSKA_ID_TAG = 0x7373;
-static constexpr uint16_t MATROSKA_ID_TAGTARGETS = 0x63C0;
-static constexpr uint32_t MATROSKA_ID_TAGTARGETS_TYPEVALUE = 0x68CA;
-static constexpr uint32_t MATROSKA_ID_TAGTARGETS_TRACKUID = 0x63C5;
-static constexpr uint16_t MATROSKA_ID_SIMPLETAG = 0x67C8;
-static constexpr uint16_t MATROSKA_ID_TAGNAME = 0x45A3;
-static constexpr uint16_t MATROSKA_ID_TAGSTRING = 0x4487;
-static constexpr uint16_t MATROSKA_ID_TAGLANG = 0x447A;
-static constexpr uint16_t MATROSKA_ID_TAGLANGBCP47 = 0x447B;
-
-/* IDs in the seekhead master */
-static constexpr uint16_t MATROSKA_ID_SEEKENTRY = 0x4DBB;
-
-/* IDs in the seekpoint master */
-static constexpr uint16_t MATROSKA_ID_SEEKID = 0x53AB;
-static constexpr uint16_t MATROSKA_ID_SEEKPOSITION = 0x53AC;
-
-/* IDs in the cluster master */
-static constexpr uint8_t MATROSKA_ID_CLUSTERTIMECODE = 0xE7;
-static constexpr uint8_t MATROSKA_ID_BLOCKGROUP = 0xA0;
-static constexpr uint8_t MATROSKA_ID_SIMPLEBLOCK = 0xA3;
-static constexpr uint8_t MATROSKA_ID_CLUSTERPOSITION = 0xA7;
-static constexpr uint8_t MATROSKA_ID_CLUSTERPREVSIZE = 0xAB;
-static constexpr uint16_t MATROSKA_ID_SILENTTRACKS = 0x5854;
-
-/* IDs in the blockgroup master */
-static constexpr uint8_t MATROSKA_ID_BLOCK = 0xA1;
-static constexpr uint8_t MATROSKA_ID_BLOCKDURATION = 0x9B;
-static constexpr uint8_t MATROSKA_ID_BLOCKREFERENCE = 0xFB;
-
-enum class MatroskaEyeMode
-{
-    MONO = 0x0,
-    RIGHT = 0x1,
-    LEFT = 0x2,
-    BOTH = 0x3
-};
-
-enum class MatroskaAspectRatioMode
-{
-    FREE = 0x0,
-    KEEP = 0x1,
-    FIXED = 0x2
-};
-
-/*
- * These aren't in any way "matroska-form" things,
- * it's just something I use in the muxer/demuxer.
- */
-
-typedef enum
-{
-    MATROSKA_TRACK_ENABLED = (1 << 0),
-    MATROSKA_TRACK_DEFAULT = (1 << 1),
-    MATROSKA_TRACK_LACING = (1 << 2),
-    MATROSKA_TRACK_REAL_V = (1 << 4),
-    MATROSKA_TRACK_SHIFT = (1 << 16)
-} MatroskaTrackFlags;
-
-typedef enum
-{
-    MATROSKA_VIDEOTRACK_INTERLACED = (MATROSKA_TRACK_SHIFT << 0)
-} MatroskaVideoTrackFlags;
-
-/*
- * Matroska Codec IDs. Strings.
- */
-
-struct CodecTags
-{
-    const char* str;
-    int id;
-};
-
-constexpr auto MATROSKA_CODEC_ID_VVC_FOURCC = "V_MPEGI/ISO/VVC";
-constexpr auto MATROSKA_CODEC_ID_HEVC_FOURCC = "V_MPEGH/ISO/HEVC";
-constexpr auto MATROSKA_CODEC_ID_AVC_FOURCC = "V_MPEG4/ISO/AVC";
-constexpr auto MATROSKA_CODEC_ID_VIDEO_VFW_FOURCC = "V_MS/VFW/FOURCC";
-constexpr auto MATROSKA_CODEC_ID_VIDEO_VC1 = "V_VC1";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_ACM = "A_MS/ACM";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_AC3 = "A_AC3";
-constexpr auto MATROSKA_CODEC_ID_SRT = "S_TEXT/UTF8";
-constexpr auto MATROSKA_CODEC_ID_TEXT_ASCII = "S_TEXT/ASCII";
-constexpr auto MATROSKA_CODEC_ID_TEXT_ASS = "S_TEXT/ASS";
-constexpr auto MATROSKA_CODEC_ID_TEXT_SSA = "S_TEXT/SSA";
-constexpr auto MATROSKA_CODEC_ID_TEXT_WEBVTT = "S_TEXT/WEBVTT";
-constexpr auto MATROSKA_CODEC_ID_WEBM_WEBVTT = "D_WEBVTT/SUBTITLES";
+constexpr auto kCodecV_MPEGH_ISO_HEVC = "V_MPEGH/ISO/HEVC";
+constexpr auto kCodecV_MPEGI_ISO_VVC = "V_MPEGI/ISO/VVC";
+constexpr auto kCodecV_MPEG4_ISO_AVC = "V_MPEG4/ISO/AVC";
+constexpr auto kCodecV_MS_VFW_FOURCC = "V_MS/VFW/FOURCC";
+constexpr auto kCodecV_VC1 = "V_VC1";
+constexpr auto kCodecA_MS_ACM = "A_MS/ACM";
+constexpr auto kCodecA_AC3 = "A_AC3";
+constexpr auto kCodecS_TEXT_UTF8 = "S_TEXT/UTF8";
+constexpr auto kCodecS_TEXT_ASCII = "S_TEXT/ASCII";
+constexpr auto kCodecS_TEXT_ASS = "S_TEXT/ASS";
+constexpr auto kCodecS_TEXT_SSA = "S_TEXT/SSA";
+constexpr auto kCodecS_TEXT_WEBVTT = "S_TEXT/WEBVTT";
+constexpr auto kCodecD_WEBVTT_SUBTITLES = "D_WEBVTT/SUBTITLES";
+constexpr auto kCodecA_AAC = "A_AAC";
+constexpr auto kCodecA_PCM_INT_BIG = "A_PCM/INT/BIG";
+constexpr auto kCodecA_PCM_INT_LIT = "A_PCM/INT/LIT";
+constexpr auto kCodecA_PCM_FLOAT_IEEE = "A_PCM/FLOAT/IEEE";
+constexpr auto kCodecS_HDMV_PGS = "S_HDMV/PGS";
+constexpr auto kCodecS_VOBSUB = "S_VOBSUB";
+constexpr auto kCodecS_DVBSUB = "S_DVBSUB";
+constexpr auto kCodecV_AV1 = "V_AV1";
+constexpr auto kCodecV_VP8 = "V_VP8";
+constexpr auto kCodecV_VP9 = "V_VP9";
+constexpr auto kCodecA_VORBIS = "A_VORBIS";
+constexpr auto kCodecA_ALAC = "A_ALAC";
+constexpr auto kCodecA_WAVPACK4 = "A_WAVPACK4";
+constexpr auto kCodecA_DTS = "A_DTS";
+constexpr auto kCodecA_EAC3 = "A_EAC3";
+constexpr auto kCodecA_TRUEHD = "A_TRUEHD";
+constexpr auto kCodecA_MPEG_L3 = "A_MPEG/L3";
+constexpr auto kCodecV_MPEG2 = "V_MPEG2";
+constexpr auto kCodecV_MPEG1 = "V_MPEG1";
+constexpr auto kCodecA_MLP = "A_MLP";
+constexpr auto kCodecA_DTS_EXPRESS = "A_DTS/EXPRESS";
+constexpr auto kCodecA_FLAC = "A_FLAC";
+constexpr auto kCodecA_OPUS = "A_OPUS";
 // WebM stores WebVTT as D_WEBVTT/ and its kind: SUBTITLES, CAPTIONS, DESCRIPTIONS or METADATA, all in the same form.
 // Only SUBTITLES was recognised, so captions and descriptions were not read at all. METADATA is not text to be shown
 // and is still not read.
@@ -297,41 +214,42 @@ inline bool isWebmVttText(const std::string& codecId)
 {
     return codecId == "D_WEBVTT/SUBTITLES" || codecId == "D_WEBVTT/CAPTIONS" || codecId == "D_WEBVTT/DESCRIPTIONS";
 }
-constexpr auto MATROSKA_CODEC_ID_AUDIO_AAC = "A_AAC";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_PCM_BIG = "A_PCM/INT/BIG";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_PCM_LIT = "A_PCM/INT/LIT";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_PCM_FLOAT = "A_PCM/FLOAT/IEEE";
-constexpr auto MATROSKA_CODEC_ID_SUBTITLE_PGS = "S_HDMV/PGS";
-constexpr auto MATROSKA_CODEC_ID_SUBTITLE_VOBSUB = "S_VOBSUB";
-constexpr auto MATROSKA_CODEC_ID_SUBTITLE_DVB = "S_DVBSUB";
-constexpr auto MATROSKA_CODEC_ID_AV1 = "V_AV1";
-constexpr auto MATROSKA_CODEC_ID_VP8 = "V_VP8";
-constexpr auto MATROSKA_CODEC_ID_VP9 = "V_VP9";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_VORBIS = "A_VORBIS";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_ALAC = "A_ALAC";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_WAVPACK = "A_WAVPACK4";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_DTS = "A_DTS";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_EAC3 = "A_EAC3";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_TRUEHD = "A_TRUEHD";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_MPEG_L3 = "A_MPEG/L3";
-constexpr auto MATROSKA_CODEC_ID_VIDEO_MPEG2 = "V_MPEG2";
-constexpr auto MATROSKA_CODEC_ID_VIDEO_MPEG1 = "V_MPEG1";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_MLP = "A_MLP";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_DTS_EXPRESS = "A_DTS/EXPRESS";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_FLAC = "A_FLAC";
-constexpr auto MATROSKA_CODEC_ID_AUDIO_OPUS = "A_OPUS";
+// Deepest nesting of masters the reader accepts, and the highest EBMLReadVersion it reads
+constexpr int kMaxElementDepth = 16;
+constexpr uint64_t kEbmlVersionMax = 1;
 
-/* max. depth in the EBML tree structure */
-constexpr auto EBML_MAX_DEPTH = 16;
+// Bits of Track::flags
+constexpr int kTrackFlagEnabled = 1;
+constexpr int kTrackFlagDefault = 2;
+constexpr int kTrackFlagLacing = 4;
 
-// extern CodecTags ff_mkv_codec_tags[];
+// StereoMode values of a picture whose block holds both eyes
+constexpr unsigned kStereoBothLeftFirst = 13;
+constexpr unsigned kStereoBothRightFirst = 14;
+
+// Video StereoMode 0 to 3
+enum class MkvEyeMode
+{
+    MONO = 0,
+    RIGHT = 1,
+    LEFT = 2,
+    BOTH = 3
+};
+
+// Video AspectRatioType
+enum class MkvAspectRatioMode
+{
+    FREE = 0,
+    KEEP = 1,
+    FIXED = 2
+};
 
 class ParsedH264TrackData : public ParsedTrackPrivData
 {
    public:
     ParsedH264TrackData(uint8_t* buff, int size);
     ~ParsedH264TrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     void setStartCodeRule(const std::string& rule) override;
     // Whether the block's first NAL unit fits in it, as every block of the track has it (nextNal)
     [[nodiscard]] bool firstUnitFits(const uint8_t* buff, int size) const;
@@ -393,7 +311,7 @@ class ParsedAV1TrackData final : public ParsedTrackPrivData
    public:
     ParsedAV1TrackData(const uint8_t* buff, int size);
     ~ParsedAV1TrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
 
    private:
     std::vector<std::vector<uint8_t>> m_configOBUs;  // start-code-prefixed config OBUs
@@ -404,7 +322,7 @@ class ParsedAC3TrackData final : public ParsedTrackPrivData
 {
    public:
     ParsedAC3TrackData(uint8_t* buff, int size);
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedAC3TrackData() override = default;
 
    private:
@@ -417,7 +335,7 @@ class ParsedAACTrackData final : public ParsedTrackPrivData
    public:
     // sampleRate and channels: the track's own, for a track without CodecPrivate
     ParsedAACTrackData(uint8_t* buff, int size, int sampleRate, int channels);
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedAACTrackData() override = default;
     // Whether a block's frame can be one of the track: 1 or 0, -1 where the track's frames are not checked
     [[nodiscard]] int frameFits(const uint8_t* buff, int size) const;
@@ -451,7 +369,7 @@ class ParsedLPCMTrackData final : public ParsedTrackPrivData
 {
    public:
     ParsedLPCMTrackData(MatroskaTrack* track);
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedLPCMTrackData() override = default;
 
    private:
@@ -481,7 +399,7 @@ class ParsedSRTTrackData final : public ParsedTrackPrivData
         WebmVtt  // D_WEBVTT/SUBTITLES: the cue identifier and settings lines first
     };
     ParsedSRTTrackData(uint8_t* buff, int size, Form form = Form::Srt);
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedSRTTrackData() override = default;
 
    private:
@@ -494,7 +412,7 @@ class ParsedVC1TrackData final : public ParsedTrackPrivData
    public:
     // decSpecStruc: the CodecPrivate is a VC1DecSpecStruc (V_VC1) rather than a bitmap header (V_MS/VFW/FOURCC).
     ParsedVC1TrackData(uint8_t* buff, int size, bool decSpecStruc = false);
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     ~ParsedVC1TrackData() override = default;
 
    private:
@@ -507,7 +425,7 @@ class ParsedFLACTrackData final : public ParsedTrackPrivData
    public:
     ParsedFLACTrackData(uint8_t* buff, int size);
     ~ParsedFLACTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
 
    private:
     bool m_firstPacket;
@@ -521,7 +439,7 @@ class ParsedVpxTrackData final : public ParsedTrackPrivData
    public:
     ParsedVpxTrackData() = default;
     ~ParsedVpxTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
 };
 
 // Vorbis and ALAC: each packet gets a 4 byte big endian length in front, and the first one the track's CodecPrivate in
@@ -531,7 +449,7 @@ class ParsedMarkedTrackData final : public ParsedTrackPrivData
    public:
     ParsedMarkedTrackData(const char* mark, const uint8_t* buff, int size);
     ~ParsedMarkedTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
 
    private:
     char m_mark[8];
@@ -548,7 +466,7 @@ class ParsedCopyTrackData final : public ParsedTrackPrivData
    public:
     ParsedCopyTrackData() = default;
     ~ParsedCopyTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     void setBlockAdditions(const uint8_t* body, const int size) override { m_additions.assign(body, body + size); }
 
    private:
@@ -560,7 +478,7 @@ class ParsedOpusTrackData final : public ParsedTrackPrivData
    public:
     ParsedOpusTrackData(uint8_t* buff, int size);
     ~ParsedOpusTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
     // The DiscardPadding of the block whose packet comes next, in nanoseconds: it goes with that packet (extractData)
     void setEndPadding(const int64_t nanoseconds) { m_endPaddingNs = nanoseconds; }
     // Whether a block can be a packet of the track: 1 or 0, -1 where its OpusHead cannot be read
@@ -578,8 +496,8 @@ class ParsedBitmapSubTrackData final : public ParsedTrackPrivData
 {
    public:
     explicit ParsedBitmapSubTrackData(BitmapSubDecoder* decoder) : m_decoder(decoder) {}
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
-    bool finish(AVPacket* pkt) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
+    bool finish(MediaPacket* pkt) override;
     [[nodiscard]] bool rateGuessed() const { return m_decoder->rateGuessed(); }
 
    private:
@@ -591,13 +509,13 @@ class ParsedPGTrackData final : public ParsedTrackPrivData
    public:
     ParsedPGTrackData() = default;
     ~ParsedPGTrackData() override = default;
-    void extractData(AVPacket* pkt, uint8_t* buff, int size) override;
+    void extractData(MediaPacket* pkt, uint8_t* buff, int size) override;
 
    private:
     int64_t m_lastEnd = 0;  // the last decoding time given, in 90 kHz: the next display set does not go before it
 };
 
-typedef struct MatroskaVideoTrack : MatroskaTrack
+typedef struct MkvVideoTrack : MatroskaTrack
 {
     int pixel_width;
     int pixel_height;
@@ -606,13 +524,13 @@ typedef struct MatroskaVideoTrack : MatroskaTrack
 
     uint32_t fourcc;
 
-    MatroskaAspectRatioMode ar_mode;
-    MatroskaEyeMode eye_mode;
+    MkvAspectRatioMode ar_mode;
+    MkvEyeMode eye_mode;
 
     //..
-} MatroskaVideoTrack;
+} MkvVideoTrack;
 
-typedef struct MatroskaAudioTrack : MatroskaTrack
+typedef struct MkvAudioTrack : MatroskaTrack
 {
     uint16_t channels;
     uint16_t bitdepth;
@@ -629,12 +547,12 @@ typedef struct MatroskaAudioTrack : MatroskaTrack
     int pkt_cnt;
     uint8_t* buf;
     //..
-} MatroskaAudioTrack;
+} MkvAudioTrack;
 
-typedef struct MatroskaSubtitleTrack : MatroskaTrack
+typedef struct MkvSubtitleTrack : MatroskaTrack
 {
     int ass;
     //..
-} MatroskaSubtitleTrack;
+} MkvSubtitleTrack;
 
 #endif  // MATROSKA_PARSER_H

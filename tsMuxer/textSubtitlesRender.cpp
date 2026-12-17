@@ -444,7 +444,7 @@ vector<pair<Font, string>> TextSubtitlesRender::processTxtLine(const std::string
     {
         i.first.m_size = browserSizeToRealSize(i.first.m_size, rSize);
         if (m_fitScale != 1.0)
-            i.first.m_size = FFMAX(1, static_cast<int>(i.first.m_size * m_fitScale));
+            i.first.m_size = largerOf(1, static_cast<int>(i.first.m_size * m_fitScale));
     }
     return rez;
 }
@@ -490,7 +490,7 @@ void TextSubtitlesRender::measureLine(const std::string& line, std::vector<Font>
         SIZE mSize;
         getTextSize(l.parts[k].second, &mSize);
         l.inkRight.push_back(int64_t{mSize.cx} + m_inkOverhang);
-        l.ySize = FFMAX(l.ySize, mSize.cy);
+        l.ySize = largerOf(l.ySize, mSize.cy);
         // A piece with another after it moves the next one on by its advance; the last piece counts by its size,
         // as a line of one piece always did, so that the line is still centred on what is drawn.
         l.xSize.push_back(k + 1 == l.parts.size() ? mSize.cx : getTextAdvance(l.parts[k].second));
@@ -507,8 +507,8 @@ void TextSubtitlesRender::drawLine(const TextLine& l, const int64_t xOffs, const
     for (const auto& part : l.parts)
     {
         setFont(part.first);
-        maxHeight = FFMAX(maxHeight, getLineSpacing());
-        maxBaseLine = FFMAX(maxBaseLine, getBaseline());
+        maxHeight = largerOf(maxHeight, getLineSpacing());
+        maxBaseLine = largerOf(maxBaseLine, getBaseline());
     }
     int64_t curX = 0;
     for (size_t j = 0; j < l.parts.size(); j++)

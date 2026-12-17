@@ -340,8 +340,13 @@ AssDecoder::AssDecoder(const uint8_t* header, const int headerSize, const ass_re
     m->library = l.library_init();
     l.set_message_cb(m->library, onMessage, nullptr);
     l.set_extract_fonts(m->library, 1);  // fonts in the script's own [Fonts] section
+    // on Windows a long folder name in the form Windows reads at any length (windowsPath)
     if (!drawing.fontsDir.empty())
+#ifdef _WIN32
+        l.set_fonts_dir(m->library, windowsPath(drawing.fontsDir).c_str());
+#else
         l.set_fonts_dir(m->library, drawing.fontsDir.c_str());
+#endif
     for (const auto& f : fonts)
         l.add_font(m->library, f.name.c_str(), reinterpret_cast<const char*>(f.data.data()),
                    static_cast<int>(f.data.size()));

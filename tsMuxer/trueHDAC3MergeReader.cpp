@@ -189,16 +189,16 @@ void TrueHDAC3MergeReader::fillDelayedFromQueue()
     m_pendingEmitSampleRate = front.sample_rate;
     m_delayedAc3Buffer.clear();
     m_delayedAc3Buffer.append(front.data.data(), front.data.size());
-    m_delayedAc3Packet.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-    m_delayedAc3Packet.stream_index = m_streamIndex;
-    m_delayedAc3Packet.codecID = getCodecInfo().codecID;
-    m_delayedAc3Packet.codec = static_cast<BaseAbstractStreamReader*>(this);
-    m_delayedAc3Packet.duration = 0;
-    m_delayedAc3Packet.data = m_delayedAc3Buffer.data();
-    m_delayedAc3Packet.size = static_cast<int>(front.data.size());
+    m_delayedAc3Packet.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+    m_delayedAc3Packet.trackNo = m_streamIndex;
+    m_delayedAc3Packet.codecNumber = getCodecInfo().codecID;
+    m_delayedAc3Packet.producer = static_cast<BaseAbstractStreamReader*>(this);
+    m_delayedAc3Packet.shownDuration = 0;
+    m_delayedAc3Packet.payload = m_delayedAc3Buffer.data();
+    m_delayedAc3Packet.payloadSize = static_cast<int>(front.data.size());
 }
 
-int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
+int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
 {
     while (true)
     {
@@ -208,8 +208,8 @@ int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
             avPacket = m_delayedAc3Packet;
             m_delayedAc3Buffer.clear();
             m_thdDemuxWaitAc3 = false;
-            avPacket.dts = avPacket.pts = m_nextAc3Time;
-            avPacket.flags |= AVPacket::IS_CORE_PACKET;
+            avPacket.decodeTime = avPacket.presentTime = m_nextAc3Time;
+            avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_ac3FramesEmitted++;
             if (m_pendingEmitSampleRate > 0 && m_pendingEmitSamples > 0)
                 m_nextAc3Time +=
@@ -224,15 +224,15 @@ int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
             m_ac3FrameQueue.pop_front();
             m_immediateAc3Buffer.clear();
             m_immediateAc3Buffer.append(q.data.data(), q.data.size());
-            avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-            avPacket.stream_index = m_streamIndex;
-            avPacket.codecID = getCodecInfo().codecID;
-            avPacket.codec = static_cast<BaseAbstractStreamReader*>(this);
-            avPacket.data = m_immediateAc3Buffer.data();
-            avPacket.size = static_cast<int>(q.data.size());
-            avPacket.duration = 0;
-            avPacket.dts = avPacket.pts = m_nextAc3Time;
-            avPacket.flags |= AVPacket::IS_CORE_PACKET;
+            avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+            avPacket.trackNo = m_streamIndex;
+            avPacket.codecNumber = getCodecInfo().codecID;
+            avPacket.producer = static_cast<BaseAbstractStreamReader*>(this);
+            avPacket.payload = m_immediateAc3Buffer.data();
+            avPacket.payloadSize = static_cast<int>(q.data.size());
+            avPacket.shownDuration = 0;
+            avPacket.decodeTime = avPacket.presentTime = m_nextAc3Time;
+            avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_ac3FramesEmitted++;
             if (q.sample_rate > 0 && q.samples > 0)
                 m_nextAc3Time += static_cast<int64_t>(INTERNAL_PTS_FREQ) * q.samples / q.sample_rate;
@@ -267,14 +267,14 @@ int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
             // to which the timeshift had already been added, or the time of a video packet, so a timeshift= of
             // 7 s made the position jump 7 s ahead and the audio was sent up to 7 s after it was due: dropouts on
             // playback. A merge from a Matroska file waits here often, because the AC-3 arrives in small pieces.
-            avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-            avPacket.stream_index = m_streamIndex;
-            avPacket.codecID = getCodecInfo().codecID;
-            avPacket.codec = static_cast<BaseAbstractStreamReader*>(this);
-            avPacket.data = nullptr;
-            avPacket.size = 0;
-            avPacket.duration = 0;
-            avPacket.dts = avPacket.pts = m_samplerate ? samplesToInternal(m_totalTHDSamples, m_samplerate)
+            avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+            avPacket.trackNo = m_streamIndex;
+            avPacket.codecNumber = getCodecInfo().codecID;
+            avPacket.producer = static_cast<BaseAbstractStreamReader*>(this);
+            avPacket.payload = nullptr;
+            avPacket.payloadSize = 0;
+            avPacket.shownDuration = 0;
+            avPacket.decodeTime = avPacket.presentTime = m_samplerate ? samplesToInternal(m_totalTHDSamples, m_samplerate)
                                                        : static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
             return AbstractStreamReader::NEED_MORE_DATA;
         }
@@ -285,12 +285,13 @@ int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
 
         // Read next TrueHD packet
         const int rez = SimplePacketizerReader::readPacket(avPacket);
+        countAtRate();  // a later file of a join at another rate (MLPStreamReader::countAtRate)
         if (rez != 0)
             return rez;
         checkCoreRate(m_ac3CoreSampleRate);
 
         if (m_samplerate)
-            avPacket.dts = avPacket.pts = samplesToInternal(m_totalTHDSamples, m_samplerate);
+            avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, m_samplerate);
 
         m_totalTHDSamples += m_samples;
         if (m_coreDelayLeft > 0)
@@ -341,14 +342,14 @@ int TrueHDAC3MergeReader::readPacket(AVPacket& avPacket)
     }
 }
 
-int TrueHDAC3MergeReader::flushPacket(AVPacket& avPacket)
+int TrueHDAC3MergeReader::flushPacket(MediaPacket& avPacket)
 {
     const int rez = MLPStreamReader::flushPacket(avPacket);
     if (rez > 0)
     {
-        if (!(avPacket.flags & AVPacket::PRIORITY_DATA))
+        if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA))
             if (m_samplerate)
-                avPacket.pts = avPacket.dts = samplesToInternal(m_totalTHDSamples, m_samplerate);
+                avPacket.presentTime = avPacket.decodeTime = samplesToInternal(m_totalTHDSamples, m_samplerate);
     }
     return rez;
 }
@@ -427,7 +428,7 @@ void TrueHDAC3MergeReader::reportCoreCoverage()
 
 bool TrueHDAC3MergeReader::needMPLSCorrection() const { return false; }
 
-void TrueHDAC3MergeReader::writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket)
+void TrueHDAC3MergeReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     if (m_useNewStyleAudioPES)
     {
@@ -435,7 +436,7 @@ void TrueHDAC3MergeReader::writePESExtension(PESPacket* pesPacket, const AVPacke
         uint8_t* data = reinterpret_cast<uint8_t*>(pesPacket) + pesPacket->getHeaderLength();
         *data++ = 0x01;
         *data++ = 0x81;
-        if (avPacket.flags & AVPacket::IS_CORE_PACKET)
+        if (avPacket.packetFlags & MediaPacket::IS_CORE_PACKET)
             *data = 0x76;
         else
             *data = 0x72;

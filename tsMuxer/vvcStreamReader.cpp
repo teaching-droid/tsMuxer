@@ -139,7 +139,7 @@ CheckStreamRez VVCStreamReader::checkStream(uint8_t* buffer, const int len)
             break;
         }
         case VvcUnit::NalType::PH:
-            m_slice->decodeBuffer(nal, FFMIN(nal + MAX_SLICE_HEADER, nextNal));
+            m_slice->decodeBuffer(nal, smallerOf(nal + MAX_SLICE_HEADER, nextNal));
             phDamaged = m_slice->deserializePictureHeader(m_sps) != 0;
             phPending = true;
             break;
@@ -158,7 +158,7 @@ CheckStreamRez VVCStreamReader::checkStream(uint8_t* buffer, const int len)
             const bool noPictureHeader = !(nal[2] & 0x80) && !phPending;
             auOpen = false;
             const uint16_t phPocLsb = m_slice->pic_order_cnt_lsb;
-            m_slice->decodeBuffer(nal, FFMIN(nal + MAX_SLICE_HEADER, nextNal));
+            m_slice->decodeBuffer(nal, smallerOf(nal + MAX_SLICE_HEADER, nextNal));
             int r = m_slice->deserialize(m_sps, m_pps);
             if (noPictureHeader)
                 r = UNIT_DAMAGED;
@@ -410,6 +410,14 @@ bool VVCStreamReader::isSuffix(const VvcUnit::NalType nalType) const
     }
 }
 
+// Pictures came and were left out, none after parameter sets (passPictureLeftOut)
+std::string VVCStreamReader::emptyTrackReason() const
+{
+    if (m_picturesLeftOutBeforeSets == 0)
+        return {};
+    return missingSetsText("VVC", {{"SPS", m_sps == nullptr}, {"PPS", m_pps == nullptr}});
+}
+
 // ** A PICTURE BEFORE THE FIRST PARAMETER SETS IS LEFT OUT, AS IN HEVC. ** A stream that begins before its first SPS
 // and PPS (a recording cut inside a group) has pictures nothing can read. They were written: each as a picture of its
 // own in a TS and a demux, where the check of the first buffer had read the sets that come after them, and else all
@@ -576,7 +584,7 @@ int VVCStreamReader::depthOfPeriod(uint8_t* nal, uint8_t* end, const int firstLs
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof && cur - nal < MAX_AHEAD)
             return -1;
-        header.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        header.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (phUnit)
         {
             if (header.deserializePictureHeader(m_sps) != 0)
@@ -626,7 +634,7 @@ int VVCStreamReader::placesOfLeadingPictures(uint8_t* nal, uint8_t* end) const
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof && cur - nal < MAX_AHEAD)
             return -1;
-        header.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        header.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (phUnit)
         {
             if (header.deserializePictureHeader(m_sps) != 0)
@@ -792,7 +800,7 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
                 const uint8_t* sliceEnd = nextNal;
                 if (nextNal < m_bufEnd)
                     sliceEnd = nextNal[-4] == 0 ? nextNal - 4 : nextNal - 3;
-                m_slice->decodeBuffer(curPos, FFMIN(curPos + MAX_SLICE_HEADER, sliceEnd));
+                m_slice->decodeBuffer(curPos, smallerOf(curPos + MAX_SLICE_HEADER, sliceEnd));
                 rez = m_slice->deserialize(m_sps, m_pps);
                 const bool irap = nalType >= VvcUnit::NalType::IDR_W_RADL && nalType <= VvcUnit::NalType::CRA;
                 m_pictureByte = byteOf(curPos);
@@ -982,7 +990,7 @@ int VVCStreamReader::intDecodeNAL(uint8_t* buff)
             case VvcUnit::NalType::PH:
                 // The slices after it take their picture order count from it.
                 phInAu = true;
-                m_slice->decodeBuffer(curPos, FFMIN(curPos + MAX_SLICE_HEADER, nextNalWithStartCode));
+                m_slice->decodeBuffer(curPos, smallerOf(curPos + MAX_SLICE_HEADER, nextNalWithStartCode));
                 m_phDamaged = m_slice->deserializePictureHeader(m_sps) != 0;
                 m_phPocLsb = m_slice->pic_order_cnt_lsb;
                 break;
@@ -1036,32 +1044,32 @@ uint8_t* VVCStreamReader::writeBuffer(MemoryBlock& srcData, uint8_t* dstBuffer, 
     return dstBuffer;
 }
 
-int VVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int VVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                        PriorityDataInfo* priorityData)
 {
     uint8_t* curPos = dstBuffer;
 
-    if (avPacket.size > 4 && avPacket.size < dstEnd - dstBuffer)
+    if (avPacket.payloadSize > 4 && avPacket.payloadSize < dstEnd - dstBuffer)
     {
-        const int offset = avPacket.data[2] == 1 ? 3 : 4;
-        const auto nalType = static_cast<VvcUnit::NalType>(avPacket.data[offset + 1] >> 3);
+        const int offset = avPacket.payload[2] == 1 ? 3 : 4;
+        const auto nalType = static_cast<VvcUnit::NalType>(avPacket.payload[offset + 1] >> 3);
         if (nalType == VvcUnit::NalType::AUD)
         {
             // place delimiter at first place
-            memcpy(curPos, avPacket.data, avPacket.size);
-            curPos += avPacket.size;
-            avPacket.size = 0;
-            avPacket.data = nullptr;
+            memcpy(curPos, avPacket.payload, avPacket.payloadSize);
+            curPos += avPacket.payloadSize;
+            avPacket.payloadSize = 0;
+            avPacket.payload = nullptr;
         }
     }
 
     // On a disc the parameter sets come at every IRAP picture, where a player starts after a seek, as for HEVC
     // (hevcStreamReader.cpp, writeAdditionData)
-    const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.flags & AVPacket::IS_IFRAME);
-    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.flags & AVPacket::IS_SPS_PPS_IN_GOP);
+    const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.packetFlags & MediaPacket::IS_IFRAME);
+    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
     if (needInsSpsPps)
     {
-        avPacket.flags |= AVPacket::IS_SPS_PPS_IN_GOP;
+        avPacket.packetFlags |= MediaPacket::IS_SPS_PPS_IN_GOP;
 
         curPos = writeBuffer(m_vpsBuffer, curPos, dstEnd);
         curPos = writeBuffer(m_spsBuffer, curPos, dstEnd);

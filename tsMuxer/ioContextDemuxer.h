@@ -34,9 +34,9 @@ class ParsedTrackPrivData
     virtual ~ParsedTrackPrivData() = default;
 
     virtual void setPrivData(uint8_t* buff, int size) {}
-    virtual void extractData(AVPacket* pkt, uint8_t* buff, int size) = 0;
+    virtual void extractData(MediaPacket* pkt, uint8_t* buff, int size) = 0;
     // What the converter still holds when its track ends, as one more packet: true when it filled pkt.
-    virtual bool finish(AVPacket* pkt) { return false; }
+    virtual bool finish(MediaPacket* pkt) { return false; }
     virtual unsigned newBufferSize(uint8_t* buff, unsigned size) { return 0; }
     // How the source framed its start codes, for the track types that rebuild Annex-B. Everything
     // else has no start codes to write and ignores it. See parseStartCodeRule in nalUnits.h.
@@ -58,40 +58,48 @@ enum class IOContextTrackType
     DATA = 0x40
 };
 
-double av_int2dbl(uint64_t v);
-float av_int2flt(uint32_t v);
+double doubleFromBits(uint64_t v);
+float floatFromBits(uint32_t v);
 
 struct Track
 {
-    Track() : num(0), uid(0), stream_index(0), codec_priv_size(0), flags(0)
+    // Everything zero, empty or null. The Matroska reader uses zero-filled memory as this record without running the
+    // constructor.
+    Track()
+        : type(IOContextTrackType::UNDEFINED),
+          num(0),
+          uid(0),
+          stream_index(0),
+          name(nullptr),
+          language{},
+          languageBCP47{},
+          hasLanguageElement(false),
+          codec_id(nullptr),
+          codec_name(nullptr),
+          codec_priv(nullptr),
+          codec_priv_size(0),
+          parsed_priv_data(nullptr),
+          default_duration(0),
+          codecDelayNs(0),
+          timestampScale(0.0),
+          encodingAlgo(0),
+          encodingAlgoPriv(),
+          flags(0)
     {
-        name = codec_id = codec_name = nullptr;
-        parsed_priv_data = nullptr;
-        codec_priv = nullptr;
-        memset(language, 0, sizeof(language));
-        memset(languageBCP47, 0, sizeof(languageBCP47));
-        hasLanguageElement = false;
-        default_duration = 0;
-        codecDelayNs = 0;
-        timestampScale = 0;
-        encodingAlgo = 0;
-        type = IOContextTrackType::UNDEFINED;
     }
 
+    // Frees the owned texts, the private bytes and the converter. Not run for a Matroska track.
     ~Track()
     {
         delete[] name;
         delete[] codec_id;
         delete[] codec_name;
-        // codec_priv was left out of this list. Every mp4 with a glbl or an avcC atom leaked it,
-        // and it is allocated with new[] at all four sites that set it.
         delete[] codec_priv;
         delete parsed_priv_data;
     }
 
     IOContextTrackType type;
-    /* Unique track number and track ID. stream_index is the index that
-     * the calling app uses for this track. */
+    // Track number in the file, track UID, and the index the rest of the program knows the track by
     int64_t num;
     uint64_t uid;
     int stream_index;
@@ -117,7 +125,7 @@ struct Track
 
     int32_t encodingAlgo;                   // compression algorithm
     std::vector<uint8_t> encodingAlgoPriv;  // compression parameters
-    // MatroskaTrackFlags flags;
+    // Track flag bits (default, forced, ...)
     int flags;
 };
 
@@ -155,18 +163,17 @@ class IOContextDemuxer : public AbstractDemuxer
     int64_t m_processedBytes;
     int64_t m_lastProcessedBytes;
 
-    void skip_bytes(uint64_t size);
-    unsigned get_buffer(uint8_t* binary, unsigned size);
-    bool url_fseek(int64_t offset);
-    int64_t get_be64();
-    unsigned int get_be32();
-    uint16_t get_be16();
-    int get_be24();
-    int get_byte();
+    void skipAhead(uint64_t size);
+    unsigned readInto(uint8_t* dest, unsigned size);
+    bool seekTo(int64_t offset);
+    int64_t readBE64();
+    unsigned int readBE32();
+    uint16_t readBE16();
+    int readBE24();
+    int readByte();
 
-    unsigned int get_le16();
-    unsigned int get_le24();
-    unsigned int get_le32();
+    unsigned int readLE16();
+    unsigned int readLE32();
 };
 
 #endif

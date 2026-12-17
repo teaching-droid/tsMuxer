@@ -59,9 +59,9 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     [[nodiscard]] bool ac3SideEof() const { return m_ac3SideEof; }
 
     const CodecInfo& getCodecInfo() override;
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
-    void writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
+    void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
     [[nodiscard]] bool needMPLSCorrection() const override;
     const std::string getStreamInfo() override;
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override;
@@ -95,7 +95,7 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     bool m_ac3SideEof = false;
     MemoryBlock m_delayedAc3Buffer;
     MemoryBlock m_immediateAc3Buffer;
-    AVPacket m_delayedAc3Packet;
+    MediaPacket m_delayedAc3Packet;
     // Lossless time since the last core frame was due, in TrueHD samples times the core's sample rate,
     // so the two clocks are compared exactly (see readPacket).
     int64_t m_demuxedTHDTimeForAc3;

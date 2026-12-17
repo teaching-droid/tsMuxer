@@ -1137,7 +1137,7 @@ int LPCMStreamReader::decodeWaveHeader(uint8_t* buff, uint8_t* end)
     if (!walked)
     {
         const uint8_t* searchFrom = curPos;  // curPos is null when nothing is found
-        curPos = findSubstr("data", curPos, FFMIN(curPos + MAX_HEADER_SIZE, end));
+        curPos = findSubstr("data", curPos, smallerOf(curPos + MAX_HEADER_SIZE, end));
         if (curPos == nullptr)
         {
             return end < searchFrom + MAX_HEADER_SIZE ? NOT_ENOUGH_BUFFER : 0;
@@ -1376,7 +1376,7 @@ int LPCMStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, i
             int frameLen = reqFrameLen;
             // a chunk can contain several frames, but a frame canot be bigger than a chunck
             if (m_curChunkLen)
-                frameLen = static_cast<int>(FFMIN(reqFrameLen, m_curChunkLen));
+                frameLen = static_cast<int>(smallerOf(reqFrameLen, m_curChunkLen));
             if (end - buff < frameLen + hdrSize)
                 return NOT_ENOUGH_BUFFER;
             const int sampleSize = sourceSampleBytes() * m_channels;
@@ -1574,9 +1574,9 @@ void LPCMStreamReader::convertSamples(const uint8_t* start, const uint8_t* end)
     }
 }
 
-void LPCMStreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket) {}
+void LPCMStreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) {}
 
-int LPCMStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int LPCMStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                         PriorityDataInfo* priorityData)
 {
     uint8_t* curPos = dstBuffer;
@@ -1848,7 +1848,7 @@ int LPCMStreamReader::skipDamagedFrames()
 
 // The frame of the samples gathered, filled up with silence where `fill`, at their time; 0, or NEED_MORE_DATA where
 // fewer than 5 ms are gathered and `fill` is not asked
-int LPCMStreamReader::reframedPacket(AVPacket& avPacket, const bool fill)
+int LPCMStreamReader::reframedPacket(MediaPacket& avPacket, const bool fill)
 {
     const auto want = static_cast<size_t>(m_rfPerSecond / 200);
     if (want == 0 || m_rfSamples.empty() || (m_rfSamples.size() < want && !fill))
@@ -1861,38 +1861,38 @@ int LPCMStreamReader::reframedPacket(AVPacket& avPacket, const bool fill)
     m_rfOut.resize(4 + want, 0);
     m_rfSamples.erase(m_rfSamples.begin(), m_rfSamples.begin() + static_cast<std::ptrdiff_t>(take));
     const double frameTicks = static_cast<double>(INTERNAL_PTS_FREQ) / 200.0 * m_stretch;
-    avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.codecID = getCodecInfo().codecID;
-    avPacket.codec = this;
-    avPacket.data = m_rfOut.data();
-    avPacket.size = static_cast<int>(m_rfOut.size());
-    avPacket.dts = avPacket.pts = llround(m_rfPts);
-    avPacket.duration = static_cast<int64_t>(frameTicks);
+    avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.codecNumber = getCodecInfo().codecID;
+    avPacket.producer = this;
+    avPacket.payload = m_rfOut.data();
+    avPacket.payloadSize = static_cast<int>(m_rfOut.size());
+    avPacket.decodeTime = avPacket.presentTime = llround(m_rfPts);
+    avPacket.shownDuration = static_cast<int64_t>(frameTicks);
     m_rfPts += frameTicks;
     return 0;
 }
 
 // A frame of the source, behind the samples gathered: false where it does not go on from them (another time or
 // another layout), and nothing is gathered then
-bool LPCMStreamReader::gatherFrame(const AVPacket& frame)
+bool LPCMStreamReader::gatherFrame(const MediaPacket& frame)
 {
     const double per = static_cast<double>(m_rfPerSecond);
     if (!m_rfSamples.empty())
     {
         const double end = m_rfPts + static_cast<double>(m_rfSamples.size()) * INTERNAL_PTS_FREQ * m_stretch / per;
-        if (memcmp(m_rfHeader + 2, frame.data + 2, 2) != 0 ||
-            std::abs(static_cast<double>(frame.pts) - end) > INTERNAL_PTS_FREQ / 400.0 * m_stretch)
+        if (memcmp(m_rfHeader + 2, frame.payload + 2, 2) != 0 ||
+            std::abs(static_cast<double>(frame.presentTime) - end) > INTERNAL_PTS_FREQ / 400.0 * m_stretch)
             return false;
     }
     else
-        m_rfPts = static_cast<double>(frame.pts);
-    memcpy(m_rfHeader, frame.data, 4);
-    m_rfSamples.insert(m_rfSamples.end(), frame.data + 4, frame.data + frame.size);
+        m_rfPts = static_cast<double>(frame.presentTime);
+    memcpy(m_rfHeader, frame.payload, 4);
+    m_rfSamples.insert(m_rfSamples.end(), frame.payload + 4, frame.payload + frame.payloadSize);
     return true;
 }
 
-int LPCMStreamReader::readPacket(AVPacket& avPacket)
+int LPCMStreamReader::readPacket(MediaPacket& avPacket)
 {
     if (m_headerType != LPCMHeaderType::htM2TS || !(V3_flags & BLURAY_OUT) || m_demuxMode)
         return readSourcePacket(avPacket);
@@ -1901,10 +1901,10 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
         if (m_rfHeld)
         {
             // the frame that did not go on from the samples before it begins the next 5 ms frame
-            AVPacket held;
-            held.data = m_rfHeldData.data();
-            held.size = static_cast<int>(m_rfHeldData.size());
-            held.pts = held.dts = m_rfHeldPts;
+            MediaPacket held;
+            held.payload = m_rfHeldData.data();
+            held.payloadSize = static_cast<int>(m_rfHeldData.size());
+            held.presentTime = held.decodeTime = m_rfHeldPts;
             if (m_rfSamples.empty())
             {
                 m_rfHeld = false;
@@ -1917,11 +1917,11 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
         if (reframedPacket(avPacket, false) == 0)
             return 0;
         const int rez = readSourcePacket(avPacket);
-        if (rez != 0 || avPacket.size <= 4 || avPacket.data == nullptr)
+        if (rez != 0 || avPacket.payloadSize <= 4 || avPacket.payload == nullptr)
         {
             // where samples are gathered, the time said is theirs
             if (rez == NEED_MORE_DATA && !m_rfSamples.empty())
-                avPacket.dts = avPacket.pts = llround(m_rfPts);
+                avPacket.decodeTime = avPacket.presentTime = llround(m_rfPts);
             return rez;
         }
         if (!m_reframe)
@@ -1939,14 +1939,14 @@ int LPCMStreamReader::readPacket(AVPacket& avPacket)
             m_rfPerSecond = m_m2tsPerSecond;
         if (!gatherFrame(avPacket))
         {
-            m_rfHeldData.assign(avPacket.data, avPacket.data + avPacket.size);
-            m_rfHeldPts = avPacket.pts;
+            m_rfHeldData.assign(avPacket.payload, avPacket.payload + avPacket.payloadSize);
+            m_rfHeldPts = avPacket.presentTime;
             m_rfHeld = true;
         }
     }
 }
 
-int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
+int LPCMStreamReader::readSourcePacket(MediaPacket& avPacket)
 {
     // the holes behind the place read are of no use any more
     if (m_curPos != nullptr)
@@ -1987,14 +1987,14 @@ int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
         }
     }
     applyTimeGaps();           // as in the base class
-    avPacket.flags = m_flags;  // + AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.codecID = getCodecInfo().codecID;
-    avPacket.codec = this;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.duration = 0;
-    avPacket.dts = avPacket.pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+    avPacket.packetFlags = m_flags;  // + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.codecNumber = getCodecInfo().codecID;
+    avPacket.producer = this;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.shownDuration = 0;
+    avPacket.decodeTime = avPacket.presentTime = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
     assert(m_curPos <= m_bufEnd);
     if (m_curPos == m_bufEnd)
         return NEED_MORE_DATA;
@@ -2068,13 +2068,13 @@ int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
         m_curPos = frame;
         m_needSync = false;
     }
-    avPacket.dts = avPacket.pts = llround(m_curPts * m_stretch) + m_timeOffset;
+    avPacket.decodeTime = avPacket.presentTime = llround(m_curPts * m_stretch) + m_timeOffset;
     findJoinedFileHeader();
     while (m_skipRest > 0 || m_afterData)
     {
         if (m_skipRest > 0)
         {
-            const int64_t n = FFMIN(m_skipRest, m_bufEnd - m_curPos);
+            const int64_t n = smallerOf(m_skipRest, m_bufEnd - m_curPos);
             m_curPos += n;
             m_processedBytes += n;
             m_skipRest -= n;
@@ -2136,8 +2136,8 @@ int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
         m_curPos = m_bufEnd;
         return NEED_MORE_DATA;
     }
-    avPacket.data = m_curPos;
-    avPacket.data += skipBeforeBytes;
+    avPacket.payload = m_curPos;
+    avPacket.payload += skipBeforeBytes;
     if (m_curChunkLen)
     {
         m_curChunkLen -= frameLen;
@@ -2150,16 +2150,16 @@ int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
     }
     if (frameLen > MAX_AV_PACKET_SIZE)
         THROW(ERR_AV_FRAME_TOO_LARGE, "AV frame too large (" << frameLen << " bytes). Increase AV buffer.")
-    avPacket.size = frameLen;
+    avPacket.payloadSize = frameLen;
     // by the whole length of the frame: an odd number of samples at 192 kHz is not a whole number of clock ticks
     const double frameDuration = getFrameDuration();
-    avPacket.duration = static_cast<int64_t>(frameDuration);  // m_ptsIncPerFrame;
+    avPacket.shownDuration = static_cast<int64_t>(frameDuration);  // m_ptsIncPerFrame;
     m_curPts += frameDuration;
     doMplsCorrection();
     if ((m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64) && !m_demuxMode)
     {
-        avPacket.size = convertWavToPCM(avPacket.data, avPacket.data + avPacket.size);
-        avPacket.data = m_tmpFrameBuffer;
+        avPacket.payloadSize = convertWavToPCM(avPacket.payload, avPacket.payload + avPacket.payloadSize);
+        avPacket.payload = m_tmpFrameBuffer;
     }
 
     m_frameNum++;
@@ -2178,9 +2178,9 @@ int LPCMStreamReader::readSourcePacket(AVPacket& avPacket)
     // the next file was lost at the joint, one sample frame of a 16 bit stereo track, all 144 of a 24 bit 7.1 one.
     // It is added to the PES of its first part, which has the same time, so a join gives 5 ms frames as one file.
     if (m_frameRest == 0)
-        avPacket.flags =
-            m_flags + (restOfFrame && !m_demuxMode ? AVPacket::IS_COMPLETE_FRAME
-                                                   : AVPacket::IS_COMPLETE_FRAME | AVPacket::FORCE_NEW_FRAME);
+        avPacket.packetFlags =
+            m_flags + (restOfFrame && !m_demuxMode ? MediaPacket::IS_COMPLETE_FRAME
+                                                   : MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME);
     return 0;
 }
 
@@ -2204,7 +2204,7 @@ void LPCMStreamReader::findJoinedFileHeader()
     if (sampleSize <= 0)
         return;
     const int64_t frameLen = static_cast<int64_t>(sampleSize) * (m_freq / piecesPerSecond());
-    const int64_t span = FFMIN(FFMIN(frameLen, m_curChunkLen), m_bufEnd - m_curPos);
+    const int64_t span = smallerOf(smallerOf(frameLen, m_curChunkLen), m_bufEnd - m_curPos);
     for (int64_t k = 0; k < span; ++k)
     {
         const uint8_t* p = m_curPos + k;
@@ -2233,40 +2233,40 @@ void LPCMStreamReader::findJoinedFileHeader()
     }
 }
 
-int LPCMStreamReader::flushPacket(AVPacket& avPacket)
+int LPCMStreamReader::flushPacket(MediaPacket& avPacket)
 {
     if (!m_reframe)
         return flushSourcePacket(avPacket);
     // the samples gathered for a 5 ms frame, with what the source has left, filled up (readPacket)
     if (m_rfHeld && m_rfSamples.empty())
     {
-        AVPacket held;
-        held.data = m_rfHeldData.data();
-        held.size = static_cast<int>(m_rfHeldData.size());
-        held.pts = held.dts = m_rfHeldPts;
+        MediaPacket held;
+        held.payload = m_rfHeldData.data();
+        held.payloadSize = static_cast<int>(m_rfHeldData.size());
+        held.presentTime = held.decodeTime = m_rfHeldPts;
         m_rfHeld = false;
         gatherFrame(held);
     }
-    AVPacket rest;
-    if (flushSourcePacket(rest) > 4 && rest.data != nullptr &&
+    MediaPacket rest;
+    if (flushSourcePacket(rest) > 4 && rest.payload != nullptr &&
         m_rfSamples.size() < static_cast<size_t>(m_rfPerSecond / 200))
         gatherFrame(rest);
     if (reframedPacket(avPacket, true) == 0)
-        return avPacket.size;
-    avPacket.size = 0;
-    avPacket.data = nullptr;
+        return avPacket.payloadSize;
+    avPacket.payloadSize = 0;
+    avPacket.payload = nullptr;
     return 0;
 }
 
-int LPCMStreamReader::flushSourcePacket(AVPacket& avPacket)
+int LPCMStreamReader::flushSourcePacket(MediaPacket& avPacket)
 {
-    avPacket.duration = 0;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.flags = m_flags + AVPacket::IS_COMPLETE_FRAME;
-    avPacket.codecID = getCodecInfo().codecID;
-    avPacket.codec = this;
+    avPacket.shownDuration = 0;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.packetFlags = m_flags + MediaPacket::IS_COMPLETE_FRAME;
+    avPacket.codecNumber = getCodecInfo().codecID;
+    avPacket.producer = this;
     int skipBytes = 0;
     int skipBeforeBytes = 0;
     if (m_afterData || m_skipRest > 0)
@@ -2343,17 +2343,17 @@ int LPCMStreamReader::flushSourcePacket(AVPacket& avPacket)
         lastPart = size == NOT_ENOUGH_BUFFER && m_frameRest == 0 && !m_demuxMode &&
                    (m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64);
     }
-    avPacket.dts = avPacket.pts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+    avPacket.decodeTime = avPacket.presentTime = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
     if (!m_tmpBuffer.empty())
-        avPacket.data = m_tmpBuffer.data();
+        avPacket.payload = m_tmpBuffer.data();
     else
-        avPacket.data = nullptr;
-    avPacket.data += skipBeforeBytes;
+        avPacket.payload = nullptr;
+    avPacket.payload += skipBeforeBytes;
     // What decodeFrame skipped, as a WAV header in a tail that begins with one, is not sound: the block was sent at the
     // whole length from behind it, and the read ran past the end of the buffer by as much
     if (m_tmpBufferLen > 0)
     {
-        avPacket.size = (std::max)(0, static_cast<int>(m_tmpBufferLen) - skipBeforeBytes);
+        avPacket.payloadSize = (std::max)(0, static_cast<int>(m_tmpBufferLen) - skipBeforeBytes);
     }
     if ((m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64) && !m_demuxMode)
     {
@@ -2361,10 +2361,10 @@ int LPCMStreamReader::flushSourcePacket(AVPacket& avPacket)
             m_needPCMHdr = false;
         if (lastPart)
             m_needPCMHdr = true;  // a frame of its own, with its header
-        if (avPacket.size > 0)
-            avPacket.size = convertWavToPCM(avPacket.data, avPacket.data + avPacket.size);
-        avPacket.data = m_tmpFrameBuffer;
-        if (lastPart && avPacket.size > 4)
+        if (avPacket.payloadSize > 0)
+            avPacket.payloadSize = convertWavToPCM(avPacket.payload, avPacket.payload + avPacket.payloadSize);
+        avPacket.payload = m_tmpFrameBuffer;
+        if (lastPart && avPacket.payloadSize > 4)
             m_frameRest =
                 sourceSampleBytes() * m_channels * (m_freq / piecesPerSecond());  // the whole frame; filled up below
     }
@@ -2375,17 +2375,17 @@ int LPCMStreamReader::flushSourcePacket(AVPacket& avPacket)
         if (m_srcBits)  // counted in the samples of the file, written in those of the disc
             samplesRest = samplesRest / sourceSampleBytes() * (m_bitsPerSample / 8);
         m_frameRest = samplesRest * ((bdChannels() + 1) & 0xfe);
-        m_frameRest -= avPacket.size - (m_needPCMHdr ? 4 : 0);
-        if (avPacket.data != nullptr && m_frameRest > 0)
+        m_frameRest -= avPacket.payloadSize - (m_needPCMHdr ? 4 : 0);
+        if (avPacket.payload != nullptr && m_frameRest > 0)
         {
-            memset(avPacket.data + avPacket.size, 0, m_frameRest);
-            avPacket.size += m_frameRest;
+            memset(avPacket.payload + avPacket.payloadSize, 0, m_frameRest);
+            avPacket.payloadSize += m_frameRest;
             m_processedBytes -= m_frameRest;
         }
     }
     LTRACE(LT_DEBUG, 0, "Processed " << m_frameNum << " " << getCodecInfo().displayName << " frames");
-    m_processedBytes += avPacket.size + skipBytes + skipBeforeBytes;
-    return avPacket.size;
+    m_processedBytes += avPacket.payloadSize + skipBytes + skipBeforeBytes;
+    return avPacket.payloadSize;
 }
 
 const CodecInfo& LPCMStreamReader::getCodecInfo() { return lpcmCodecInfo; }

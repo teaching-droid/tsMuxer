@@ -106,13 +106,12 @@ bool PS_stream_pack::deserialize(uint8_t* buffer, const int buf_size)
 
 namespace
 {
-int get16(uint8_t** pp)
+// A big-endian 16-bit value at *pos; *pos moves past it.
+int read16Advance(uint8_t** pos)
 {
-    uint8_t* p = *pp;
-    const int c = (p[0] << 8) | p[1];
-    p += 2;
-    *pp = p;
-    return c;
+    const uint8_t* bytes = *pos;
+    *pos += 2;
+    return (bytes[0] << 8) | bytes[1];
 }
 }  // namespace
 
@@ -322,7 +321,7 @@ bool TS_program_map_section::deserialize(uint8_t* buffer, const int buf_size)
         while (curPos < crcPos)
         {
             auto stream_type = static_cast<StreamType>(*curPos++);
-            int elementary_pid = get16(&curPos) & 0x1fff;
+            int elementary_pid = read16Advance(&curPos) & 0x1fff;
             switch (stream_type)
             {
             case StreamType::VIDEO_MPEG1:
@@ -353,7 +352,7 @@ bool TS_program_map_section::deserialize(uint8_t* buffer, const int buf_size)
             }
             PMTStreamInfo pmtStreamInfo(stream_type, elementary_pid, nullptr, 0, nullptr, "", false);
             pmtStreamInfo.m_programNumber = program_number;
-            const int es_info_len = get16(&curPos) & 0xfff;
+            const int es_info_len = read16Advance(&curPos) & 0xfff;
             if (curPos + es_info_len > crcPos)
             {
                 LTRACE(LT_WARN, 0, "Bad PMT table. skipped");
@@ -2925,7 +2924,7 @@ int MPLSParser::calcPlayItemID(const MPLSStreamInfo& streamInfo, const uint32_t 
         if (!streamInfo.m_index[i].empty())
         {
             if (streamInfo.m_index[i].begin()->first > pts)
-                return FFMAX((int)i, 1) - 1;
+                return largerOf((int)i, 1) - 1;
         }
     }
     return static_cast<int>(streamInfo.m_index.size()) - 1;
@@ -2993,6 +2992,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
 
     std::vector<MPLSStreamInfo>& streamInfo = isSSEx ? m_streamInfoMVC : m_streamInfo;
     int numberOfPiPPg = 0;
+    int number_of_IG_stream_entries = 0;
 
     for (const auto& i : streamInfo)
     {
@@ -3022,19 +3022,20 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
             else if (!i.hangsOffEntry)
                 number_of_PG_textST_stream_entries++;
         }
+        else if (stream_coding_type == StreamType::SUB_IGS)
+            number_of_IG_stream_entries++;
         else
         {
             // Not a Blu-ray/AVCHD stream type this muxer can place in the playlist STN table: DVB
-            // subtitles (0x06), SCTE-27, BD text subtitles (textST 0x92) and interactive menus (IG
-            // 0x91) all land here. Skip the stream from the playlist with a warning instead of a THROW
-            // that would destroy a finished, multi-hour mux at the playlist stage. PGS is
-            // the supported subtitle type; text/SRT input is rendered to PGS upstream and arrives as
-            // SUB_PGS. IG (menus) stays uncounted until menu authoring is implemented.
+            // subtitles (0x06), SCTE-27 and BD text subtitles (textST 0x92) all land here. Skip the
+            // stream from the playlist with a warning instead of a THROW that would destroy a finished,
+            // multi-hour mux at the playlist stage. PGS is the supported subtitle type; text/SRT input
+            // is rendered to PGS upstream and arrives as SUB_PGS.
             LTRACE(LT_WARN, 2,
                    "Blu-ray playlist: skipping a stream with unsupported coding type "
                        << static_cast<int>(stream_coding_type)
-                       << " (not PGS) - it will not be selectable. Menus (IG) and DVB/text subtitles "
-                          "are not supported for authoring yet.");
+                       << " (not PGS) - it will not be selectable. DVB/text subtitles are not "
+                          "supported for authoring yet.");
         }
     }
 
@@ -3043,7 +3044,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
         writer.putBits(8, number_of_primary_video_stream_entries);  // test subpath
         writer.putBits(8, number_of_primary_audio_stream_entries);
         writer.putBits(8, number_of_PG_textST_stream_entries);
-        writer.putBits(8, 0);  // int number_of_IG_stream_entries = reader.getBits(8);
+        writer.putBits(8, number_of_IG_stream_entries);
         writer.putBits(8, number_of_secondary_audio_stream_entries);
         writer.putBits(8,
                        number_of_secondary_video_stream_entries);  // int number_of_secondary_video_stream_entries.
@@ -3068,7 +3069,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
             if (stream_coding_type == StreamType::VIDEO_MVC)
             {
                 writer.putBits(10, 0);  // reserved_for_future_use
-                writer.putBits(6, FFMAX(1, i.number_of_offset_sequences));
+                writer.putBits(6, largerOf(1, i.number_of_offset_sequences));
             }
         }
     }
@@ -3106,6 +3107,14 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
             }
         }
     }
+
+    if (!isSSEx)
+        for (auto& i : streamInfo)
+            if (i.stream_coding_type == StreamType::SUB_IGS)
+            {
+                i.composeStreamEntry(writer, PlayItem_id);
+                i.composeStreamAttributes(writer);
+            }
 
     // secondary audio
     for (auto& i : streamInfo)
@@ -3687,6 +3696,11 @@ void MPLSStreamInfo::composeStreamAttributes(BitStreamWriter& writer)
     else if (stream_coding_type == StreamType::SUB_PGS)
     {
         // Presentation Graphics stream
+        CLPIStreamInfo::writeString(language_code, writer, 3);
+        writer.putBits(8, 0);  // reserved_for_future_use
+    }
+    else if (stream_coding_type == StreamType::SUB_IGS)
+    {
         CLPIStreamInfo::writeString(language_code, writer, 3);
         writer.putBits(8, 0);  // reserved_for_future_use
     }

@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <fs/directory.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 #include "fs/textfile.h"
 
@@ -27,11 +29,14 @@
 #include "flacStreamReader.h"
 #include "h264StreamReader.h"
 #include "hevcStreamReader.h"
+#include "igStreamReader.h"
 #include "iso_writer.h"
+#include "jsonListing.h"
 #include "lpcmStreamReader.h"
 #include "matroskaMuxer.h"
 #include "mkvCopyStreamReader.h"
 #include "mpegStreamReader.h"
+#include "scanChecks.h"
 #include "subTrackFilter.h"
 #include "tsMuxer.h"
 #include "utf8Converter.h"
@@ -191,25 +196,80 @@ static std::vector<size_t> transportStreamAddOrder(const std::vector<StreamInfo>
     return order;
 }
 
+static bool isFontExt(const std::string& ext)
+{
+    static const std::set<std::string> fonts = {".ttf", ".otf", ".ttc", ".otc", ".pfb", ".pfa", ".woff", ".woff2"};
+    return fonts.count(ext) != 0;
+}
+
+std::vector<std::string> MuxerManager::filesRead() const
+{
+    std::vector<std::string> names;
+    std::set<std::string> known;
+    const auto add = [&](const std::string& given)
+    {
+        // a file read under a second name, as a transport stream named .mpg (nameAlias), is given by its own
+        std::string name = nameAlias::resolve(given);
+#ifdef _WIN32
+        // a name put together of a folder and a file can hold both kinds of separator: one kind in the messages
+        if (name.find('/') != std::string::npos && name.find('\\') != std::string::npos)
+            name = toNativeSeparators(name);
+#endif
+        if (!name.empty() && known.insert(name).second)
+            names.push_back(name);
+    };
+    const auto addFile = [&](const std::string& value)
+    {
+        const std::string name = unquoteStr(trimStr(value));
+        std::error_code ec;
+        if (!name.empty() && std::filesystem::is_regular_file(filesystemName(name), ec))
+            add(name);
+    };
+    for (const auto& si : getStreamInfo())
+    {
+        for (const std::string& part : splitQuotedStr(si.m_fullStreamName.c_str(), '+')) add(unquoteStr(trimStr(part)));
+        for (const std::string& name : si.m_sourceFiles) add(name);
+        // the fonts of fonts-dir are read when the subtitles are drawn
+        if (const auto fonts = si.m_addParams.find("fonts-dir"); fonts != si.m_addParams.end())
+        {
+            std::error_code ec;
+            std::filesystem::directory_iterator it(filesystemName(unquoteStr(fonts->second)), ec);
+            for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+                if (const std::u8string ext = it->path().extension().u8string();
+                    isFontExt(strToLowerCase(std::string(ext.begin(), ext.end()))))
+                {
+                    const std::u8string name = it->path().u8string();
+                    addFile(std::string(name.begin(), name.end()));
+                }
+        }
+    }
+    // what has been read so far: the sound of merge-ac3-file, the chapter file, the playlists, the pictures of
+    // --meta-dir, the source of a converted track
+    for (const std::string& name : readFiles::names()) add(name);
+    // the .idx beside a .sub
+    for (size_t i = 0, sources = names.size(); i < sources; ++i)
+        if (const std::string name = names[i];
+            name.size() > 4 && strToLowerCase(name.substr(name.size() - 4)) == ".sub")
+            for (const char* ext : {".idx", ".IDX", ".Idx"}) addFile(name.substr(0, name.size() - 4) + ext);
+        // the clip information of a disc's clip
+        else if (const std::string inFolder = extractFileDir(name);
+                 inFolder.size() > 7 && strToUpperCase(inFolder.substr(inFolder.size() - 7, 6)) == "STREAM")
+            addFile(inFolder.substr(0, inFolder.size() - 7) + "CLIPINF" + inFolder.back() +
+                    extractFileName(name.substr(0, name.rfind('.'))) + ".clpi");
+    addFile(m_metaFileName);
+    addFile(m_ffmpeg);
+    return names;
+}
+
 std::string MuxerManager::sourceSameAs(const std::string& fileName) const
 {
     std::error_code ec;
-    const std::filesystem::path out(std::u8string(fileName.begin(), fileName.end()));
+    const std::filesystem::path out(filesystemName(fileName));
     if (!std::filesystem::exists(out, ec))
         return {};
-    for (const auto& si : getStreamInfo())
-    {
-        std::vector<std::string> names;
-        for (const std::string& part : splitQuotedStr(si.m_fullStreamName.c_str(), '+'))
-            names.push_back(unquoteStr(trimStr(part)));
-        names.insert(names.end(), si.m_sourceFiles.begin(), si.m_sourceFiles.end());
-        for (const std::string& name : names)
-        {
-            const std::filesystem::path src(std::u8string(name.begin(), name.end()));
-            if (std::filesystem::equivalent(src, out, ec) && !ec)
-                return name;
-        }
-    }
+    for (const std::string& name : filesRead())
+        if (std::filesystem::equivalent(std::filesystem::path(filesystemName(name)), out, ec) && !ec)
+            return name;
     return {};
 }
 
@@ -258,7 +318,7 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
         if (m_ptsOffset < needed)
         {
             LTRACE(LT_WARN, 2,
-                   "Warning: a timeshift of " << (-mostNegativeShift * 1000 / INTERNAL_PTS_FREQ)
+                   "Warning: a timeshift of " << -(mostNegativeShift / (INTERNAL_PTS_FREQ / 1000))
                                               << " ms starts a track before the start of the mux, which cannot be "
                                                  "written. Raising the start time from "
                                               << m_ptsOffset << " to " << needed
@@ -465,6 +525,8 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
     // a transport stream refused it first, as "Unsupported codec A_ALAC for TS/M2TS muxing."
     checkMatroskaOnlyCodecs(ci, m_demuxMode || !dynamic_cast<MatroskaMuxer*>(m_mainMuxer.get()));
 
+    checkIgTracks(ci);
+
     // Every stream is read before any is given to a muxer, so that the order they are given in can depend on what
     // each one is (transportStreamAddOrder).
     if (dynamic_cast<TSMuxer*>(m_mainMuxer.get()) != nullptr)
@@ -628,7 +690,7 @@ void MuxerManager::checkTimeshiftFitsClock()
         // files: its first file alone was counted.
         const int64_t length = m_metaDemuxer.statedDurationNano(true) / 1000000 * 90;  // ns to ms to 90 kHz ticks
         if (std::max(needed, m_ptsOffset) + (length > 0 ? length : CLOCK_WRAP / 2) >= CLOCK_WRAP)
-            THROW(ERR_USAGE, "A timeshift of " << (-mostNegativeShift * 1000 / INTERNAL_PTS_FREQ)
+            THROW(ERR_USAGE, "A timeshift of " << -(mostNegativeShift / (INTERNAL_PTS_FREQ / 1000))
                                                << " ms needs the start of the mux raised so far that the times would "
                                                   "pass the clock's limit of about 26.5 hours and wrap round. Use a "
                                                   "smaller timeshift.")
@@ -648,7 +710,7 @@ void MuxerManager::checkTimeshiftFitsClock()
         if (m_ptsOffset >= CLOCK_WRAP || shift >= CLOCK_WRAP ||
             m_ptsOffset + shift + (length > 0 ? length : CLOCK_WRAP / 2) >= CLOCK_WRAP)
             THROW(ERR_USAGE, "--start-time (" << m_ptsOffset / 90000 << " s) and a timeshift of "
-                                              << mostPositiveShift * 1000 / INTERNAL_PTS_FREQ
+                                              << mostPositiveShift / (INTERNAL_PTS_FREQ / 1000)
                                               << " ms put the times of the mux past the clock's limit of about 26.5 "
                                                  "hours, where they wrap round. Use a smaller start or timeshift.")
     }
@@ -658,6 +720,7 @@ void MuxerManager::checkTracksBeforeOutput()
 {
     std::vector<StreamInfo>& ci = m_metaDemuxer.getCodecInfo();
     checkMatroskaOnlyCodecs(ci, true);
+    checkIgTracks(ci);
 
     // A disc has 32 PIDs for each kind of stream: primary audio 0x1100 to 0x111F, subtitles 32 from 0x1200 (0x12A0 on
     // an HDR disc), secondary audio from 0x1A00 and secondary video from 0x1B00. The 33rd took the next PID without a
@@ -668,7 +731,7 @@ void MuxerManager::checkTracksBeforeOutput()
         for (const StreamInfo& si : ci)
         {
             const bool secondary = si.m_addParams.find("secondary") != si.m_addParams.end();
-            if (si.m_codec.empty() || si.m_isSubStream)
+            if (si.m_codec.empty() || si.m_isSubStream || si.m_codec == igsCodecInfo.programName)
                 continue;
             if (si.m_codec[0] == 'A')
                 ++(secondary ? secondaryAudio : audio);
@@ -805,6 +868,62 @@ void MuxerManager::checkMatroskaOnlyCodecs(const vector<StreamInfo>& ci, const b
                                                "ffmpeg (see --ffmpeg)."
                                              : "."))
             }
+}
+
+// An IG track is muxed whole or not at all. Refused are the outputs and the kinds of job that have no place for it, and
+// the options that would leave out a part of it.
+void MuxerManager::checkIgTracks(const vector<StreamInfo>& ci) const
+{
+    int count = 0;
+    bool video = false;
+    bool stereo = m_subMuxer != nullptr;
+    for (const StreamInfo& si : ci)
+    {
+        if (si.m_codec == igsCodecInfo.programName)
+            ++count;
+        else if (!si.m_codec.empty() && si.m_codec[0] == 'V')
+            video = true;
+        stereo = stereo || si.m_isSubStream || si.m_codec == h264DepCodecInfo.programName;
+    }
+    if (count == 0)
+        return;
+    if (!m_demuxMode)
+    {
+        if (dynamic_cast<MatroskaMuxer*>(m_mainMuxer.get()) != nullptr)
+            THROW(ERR_USAGE,
+                  "An IG track cannot be muxed into a Matroska file. Choose a TS or M2TS file or a Blu-ray disc, or "
+                  "leave the track out.")
+        if (m_avchdMode)
+            THROW(ERR_USAGE,
+                  "An IG track cannot be muxed onto an AVCHD disc. Choose a Blu-ray disc, or leave the track out.")
+        if (!video)
+            THROW(ERR_USAGE, "An IG track needs a video track in the same job. Add one, or leave the IG track out.")
+        if (stereo)
+            THROW(ERR_USAGE,
+                  "An IG track cannot be muxed together with 3D video. Leave the IG track out, or mux the 2D video "
+                  "alone.")
+        if (splitAsked())
+            THROW(ERR_USAGE,
+                  "An output with an IG track cannot be split. Leave out the --split option, or the IG track.")
+        if (count > 32)
+            THROW(ERR_USAGE, "At most 32 IG tracks can be muxed, and " << count << " were given. Leave out "
+                                                                       << count - 32 << " of them.")
+    }
+    for (const StreamInfo& si : ci)
+    {
+        const auto* reader = dynamic_cast<const IGStreamReader*>(si.m_streamReader);
+        if (reader == nullptr)
+            continue;
+        const int64_t first = reader->getFileTimes().firstDecode + si.m_timeShift;
+        if (first < 0)
+            THROW(ERR_USAGE, "A timeshift of " << si.m_timeShift / (INTERNAL_PTS_FREQ / 1000)
+                                               << " ms puts the start of the IG track " << si.m_streamName
+                                               << " before 0. Use one nearer to 0.")
+        if ((m_cutStart > 0 && first < m_cutStart) ||
+            (m_cutEnd > 0 && reader->getFileTimes().lastPresent + si.m_timeShift >= m_cutEnd))
+            THROW(ERR_USAGE, "The cut would leave out a part of the IG track "
+                                 << si.m_streamName << ". Leave out --cut-start and --cut-end, or the IG track.")
+    }
 }
 
 void MuxerManager::checkOtherTracks(const vector<StreamInfo>& ci) const
@@ -1169,6 +1288,135 @@ void MuxerManager::writeChapterFile(const std::string& outDirName)
         LTRACE(LT_WARN, 2, "Warning: can't write the chapter list to " << shownOutputName(xmlName));
 }
 
+// What a scan says of the dynamic range of a video track
+static std::string dynamicRangeText(const MPEGStreamReader* const video)
+{
+    std::string text;
+    const auto add = [&text](const std::string& name) { text += (text.empty() ? "" : ", ") + name; };
+    uint8_t primaries = 2, transfer = 2, matrix = 2;
+    if (!video->getColourDesc(primaries, transfer, matrix))
+        transfer = 2;
+    const auto* const hevc = dynamic_cast<const HEVCStreamReader*>(video);
+    if (hevc != nullptr && hevc->hasHdr10())
+        add("HDR10");
+    else if (transfer == 16 && (hevc == nullptr || !hevc->holdsDvEnhancementLayer()))
+        add("PQ");
+    if (hevc != nullptr && hevc->hasHdr10plus())
+        add("HDR10+");
+    if (transfer == 18)
+        add("HLG");
+    if (hevc != nullptr && hevc->hasDvRpu())
+    {
+        const int layers = hevc->dvRpuElPresent();
+        add(std::string("Dolby Vision") + (layers == 1                        ? " profile 7"
+                                           : layers != 0                      ? ""
+                                           : transfer == 16                   ? " profile 8.1"
+                                           : transfer == 14 || transfer == 18 ? " profile 8.4"
+                                           : transfer == 1                    ? " profile 8.2"
+                                                                              : " profile 5"));
+    }
+    else if (hevc != nullptr && hevc->holdsDvEnhancementLayer())
+        add("Dolby Vision enhancement layer");
+    if (!text.empty())
+        return text;
+    return transfer == 2 ? "not marked as HDR" : "standard (SDR)";
+}
+
+// The bitrate a Blu-ray disc allows for the stream of all tracks, for each size of disc, or for the size given. An
+// AVCHD or 3D disc, and a size whose rate is not known, have no line.
+void MuxerManager::giveDiscRates(ScanChecks& checks) const
+{
+    if (!m_bluRayMode || m_avchdMode || m_demuxMode || dynamic_cast<MatroskaMuxerFactory*>(&m_factory) != nullptr)
+        return;
+    bool uhd = false;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+    {
+        if (si.m_isSubStream || si.m_codec == h264DepCodecInfo.programName)
+            return;
+        uhd |= si.m_codec == hevcCodecInfo.programName;
+    }
+    static constexpr int64_t GB = 1000000000;
+    std::vector<std::pair<std::string, double>> rates;
+    if (!uhd)
+        rates.emplace_back("Blu-ray disc", 48.0e6);
+    else
+    {
+        if (m_discSizeLimit <= 0 || (m_discSizeLimit > 26 * GB && m_discSizeLimit <= 51 * GB))
+            rates.emplace_back("50 GB UHD disc", 81.7e6);
+        if (m_discSizeLimit <= 0 || (m_discSizeLimit > 51 * GB && m_discSizeLimit <= 101 * GB))
+            rates.emplace_back("66/100 GB UHD disc", 109.0e6);
+    }
+    checks.setDiscRates(rates);
+}
+
+ScanChecks::Source MuxerManager::pictureSource(const StreamInfo& si, const ScanChecks::Pictures& pictures) const
+{
+    ScanChecks::Source source;
+    source.kept = dynamic_cast<const VideoCopyStreamReader*>(si.m_streamReader) != nullptr;
+    source.cut = m_cutStart > 0 || m_cutEnd > 0;
+    if (const auto* video = dynamic_cast<const MPEGStreamReader*>(si.m_streamReader))
+    {
+        source.fps = video->getFPS();
+        source.pictures = video->streamReport().pictures();
+        source.fields = video->streamReport().onFields();
+    }
+    if (const auto* container = dynamic_cast<const ContainerToReaderWrapper*>(si.m_dataReader))
+    {
+        const auto opened = container->m_demuxers.find(si.m_streamName);
+        const int pid = SubTrackFilter::isSubTrack(si.m_pid) ? si.m_pid >> 16 : si.m_pid;
+        if (opened != container->m_demuxers.end() && opened->second.m_demuxer != nullptr)
+            if (const auto* kept = opened->second.m_demuxer->getSourceTimes(pid))
+            {
+                source.timed = !kept->times.empty();
+                source.times = kept->times;
+                source.tick = kept->tick;
+                source.said = opened->second.m_demuxer->saidLengths(pid);
+            }
+    }
+    source.shown = pictures.shown;
+    source.from = pictures.from;
+    source.to = pictures.to;
+    return source;
+}
+
+// ** THE RATE OF THE SOURCE AND THAT OF THE OUTPUT. ** The output gives its pictures one rate. Where the pictures of
+// the source last different lengths, or all of them another length, they are shown earlier or later than in the source,
+// and the sound is not. Said once for each track, with the rates measured over the whole source; of a constant rate not
+// where the job gives the rate (fps=) or changes the speed of the sound (stretch=).
+void MuxerManager::warnFrameRate(const std::map<int, ScanChecks::Pictures>& pictures) const
+{
+    bool stretched = false;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo()) stretched |= si.m_addParams.count("stretch") != 0;
+    const auto speedGiven = [stretched](const StreamInfo& si) { return stretched || si.m_addParams.count("fps") != 0; };
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+    {
+        const auto shown = pictures.find(si.m_streamReader->getStreamIndex());
+        if (shown == pictures.end() || shown->second.shown.empty() || si.m_isSubStream ||
+            SubTrackFilter::isSubTrack(si.m_pid))
+            continue;
+        const std::string warning = ScanChecks::rateWarning(shown->first, pictureSource(si, shown->second),
+                                                            shown->second.to - shown->second.from, speedGiven(si));
+        if (!warning.empty())
+            LTRACE(LT_WARN, 2, warning);
+    }
+}
+
+void MuxerManager::finishScanChecks(ScanChecks& checks, std::map<int, ScanChecks::Pictures>& pictures) const
+{
+    giveDiscRates(checks);
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+    {
+        if (si.m_codec.empty() || si.m_codec[0] != 'V')
+            continue;
+        const int trackNo = si.m_streamReader->getStreamIndex();
+        if (const auto* video = dynamic_cast<const MPEGStreamReader*>(si.m_streamReader))
+            checks.addLine(trackNo, ScanChecks::DYNAMIC_RANGE, dynamicRangeText(video));
+        checks.setSource(trackNo, pictureSource(si, pictures[trackNo]));
+    }
+    if (!m_demuxMode)
+        checks.setChapters(m_chapters);
+}
+
 void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
 {
     // Run the discovery phase: probe all tracks to collect metadata
@@ -1214,7 +1462,7 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         writeChapterFile(outFileName);
 
     m_fileWriter = std::make_unique<BufferedFileWriter>();
-    AVPacket avPacket;
+    MediaPacket avPacket;
     bool anyMuxed = false;
     bool anyAfterCutStart = false;      // a packet of the sources at or after --cut-start, kept or not
     std::set<int> endedByCut;           // streams that have reached --cut-end
@@ -1252,14 +1500,17 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     }
     // A picture a cut leaves out is not counted in the reader's "Processed N video frames", which counted every
     // picture of the source: part 2 of a film cut in two said 15000 for its 7488
-    const auto leftOut = [](const AVPacket& packet)
+    const auto leftOut = [](const MediaPacket& packet)
     {
-        if (auto* video = dynamic_cast<MPEGStreamReader*>(packet.codec); video != nullptr && packet.size > 0)
+        if (auto* video = dynamic_cast<MPEGStreamReader*>(packet.producer); video != nullptr && packet.payloadSize > 0)
             video->frameLeftOut();
         // A copied track the cut leaves empty counted the blocks read, and had no word that it is empty
         // (reportEmptyTracks)
-        if (auto* copied = dynamic_cast<MatroskaCopyStreamReader*>(packet.codec); copied != nullptr && packet.size > 0)
-            copied->frameLeftOut();
+        if (auto* copied = dynamic_cast<MatroskaCopyStreamReader*>(packet.producer); copied != nullptr && packet.payloadSize > 0)
+            copied->frameLeftOut(packet);
+        // A record of an SRT demux gives its number back: numbered when it was read, the first one written after a cut
+        // was numbered 2 or 3, without the byte order mark of the file
+        METADemuxer::packetLeftOut(packet);
     };
 
     // Only this loop looks at the signal: a signal before or after it ends the program as before (main). It stops
@@ -1273,6 +1524,24 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         StopWatch& operator=(const StopWatch&) = delete;
     };
     auto stopWatch = std::make_unique<StopWatch>();
+    // --scan: the checks of the tracks (scanChecks.h)
+    std::unique_ptr<ScanChecks> checks;
+    // the pictures of each video track, also of a mux (warnFrameRate)
+    std::map<int, ScanChecks::Pictures> pictures;
+    StreamReport::counts = StreamReport::wanted || !m_demuxMode;
+    if (StreamReport::counts)
+        for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+            if (!si.m_codec.empty() && si.m_codec[0] == 'V')
+                pictures[si.m_streamReader->getStreamIndex()];
+    if (StreamReport::wanted)
+    {
+        checks = std::make_unique<ScanChecks>();
+        for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+            if (const char kind = si.m_codec.empty() ? ' ' : si.m_codec[0]; kind == 'V' || kind == 'A' || kind == 'S')
+                checks->addTrack(si.m_streamReader->getStreamIndex(), kind == 'V'   ? ScanChecks::Kind::Video
+                                                                      : kind == 'A' ? ScanChecks::Kind::Audio
+                                                                                    : ScanChecks::Kind::Subtitles);
+    }
     while (true)
     {
         // Ctrl+C or SIGTERM ended the program where it stood, and the part written so far stayed under the name of
@@ -1283,42 +1552,58 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
 
         if (avRez == BufferedReader::DATA_EOF)
             break;
+        // (also those a cut leaves out)
+        if (const auto shown = pictures.find(avPacket.trackNo);
+            shown != pictures.end() && avPacket.payloadSize > 0 &&
+            (shown->second.shown.empty() || shown->second.shown.back() != avPacket.presentTime))
+            shown->second.shown.push_back(avPacket.presentTime);
         if (m_cutStart > 0)
         {
-            if (avPacket.pts >= m_cutStart)
+            if (avPacket.presentTime >= m_cutStart)
                 anyAfterCutStart = true;
             // A video stream begins at its key picture at or before the cut (findCutKeyPictures), the rest at the cut
-            const auto key = m_cutKeyFrom.find(avPacket.stream_index);
+            const auto key = m_cutKeyFrom.find(avPacket.trackNo);
             int64_t from = key != m_cutKeyFrom.end() ? key->second : m_cutStart;
             // A Matroska file keeps its times in whole milliseconds, and the picture times are worked out from the
             // frame rate, so a key picture at 2043.708 ms is stored, listed and given as 2044 ms. A cut at that time
             // was taken to be after the picture, and the video began at the next key picture, 2 s later, with
             // --cut-pictures=inside and in 2.20.0 (measured: 382 pictures for 431). A picture of the video that is
             // less than half a millisecond before the cut is at it.
-            if (key == m_cutKeyFrom.end() && isCutVideo(avPacket.codec))
+            if (key == m_cutKeyFrom.end() && isCutVideo(avPacket.producer))
                 from -= INTERNAL_PTS_FREQ / 2000;
-            if (isCutVideo(avPacket.codec))
+            if (isCutVideo(avPacket.producer))
             {
-                lastPicture[avPacket.stream_index] = (std::max)(lastPicture[avPacket.stream_index], avPacket.pts);
-                if (avPacket.flags & AVPacket::IS_IFRAME)
-                    lastKey[avPacket.stream_index] = avPacket.pts;
-                if (firstMuxed.count(avPacket.stream_index) == 0)
-                    mutedByCut.insert(avPacket.stream_index);
+                lastPicture[avPacket.trackNo] = (std::max)(lastPicture[avPacket.trackNo], avPacket.presentTime);
+                if (avPacket.packetFlags & MediaPacket::IS_IFRAME)
+                    lastKey[avPacket.trackNo] = avPacket.presentTime;
+                if (firstMuxed.count(avPacket.trackNo) == 0)
+                    mutedByCut.insert(avPacket.trackNo);
             }
-            if (avPacket.pts < from || !keptAfterCutStart(avPacket))
+            // A WebVTT cue of an MP4 kept as text that starts before the cut and runs past it starts at the cut. Every
+            // other subtitle before the cut is left out.
+            if (avPacket.codecNumber == CODEC_S_MKVCOPY && avPacket.presentTime < from && avPacket.presentTime + avPacket.shownDuration > from)
+                if (auto* copy = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.producer); copy && copy->endsAtCut())
+                    copy->reshapeLast(avPacket, from, avPacket.presentTime + avPacket.shownDuration - from);
+            if (avPacket.presentTime < from || !keptAfterCutStart(avPacket))
             {
                 leftOut(avPacket);
                 continue;
             }
-            mutedByCut.erase(avPacket.stream_index);
+            mutedByCut.erase(avPacket.trackNo);
         }
         if (m_cutEnd > 0)
         {
             // A subtitle packet past the cut is dropped, but it does not end the cut. Its timestamp
             // can run more than a second ahead of the pictures still being read, so stopping at it
             // cut the video and audio short: 213 pictures of a 10 second cut instead of 240.
-            const bool subtitle = avPacket.codecID == CODEC_S_PGS || avPacket.codecID == CODEC_S_SRT ||
-                                  avPacket.codecID == CODEC_S_SUP || avPacket.codecID == CODEC_S_MKVCOPY;
+            const bool subtitle = avPacket.codecNumber == CODEC_S_PGS || avPacket.codecNumber == CODEC_S_SRT ||
+                                  avPacket.codecNumber == CODEC_S_SUP || avPacket.codecNumber == CODEC_S_MKVCOPY;
+            // A WebVTT cue of an MP4 kept as text that starts before the cut and runs past it ends at the cut. Every
+            // other subtitle keeps its own duration.
+            if (avPacket.codecNumber == CODEC_S_MKVCOPY && avPacket.presentTime < m_cutEnd &&
+                avPacket.presentTime + avPacket.shownDuration > m_cutEnd)
+                if (auto* copy = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.producer); copy && copy->endsAtCut())
+                    copy->reshapeLast(avPacket, avPacket.presentTime, m_cutEnd - avPacket.presentTime);
             // A stream ends at its first packet that is shown at or after the cut: a B picture that follows
             // such a picture refers to it and cannot be kept without it. The mux used to end for every stream
             // at that first packet of ANY stream. Video comes in decoding order, so the picture of another
@@ -1339,11 +1624,11 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             // A video that shows nothing before the cut (it begins after it) ends as before, at its first picture shown
             // at or after the cut: nothing it shows needs that picture.
             if (!subtitle)
-                withPackets.insert(avPacket.stream_index);
-            const bool video = isCutVideo(avPacket.codec);
-            if (video && avPacket.pts < m_cutEnd && endedByCut.count(avPacket.stream_index) == 0)
-                shownBeforeEnd.insert(avPacket.stream_index);
-            const bool endByDecoding = coverEnd && video && shownBeforeEnd.count(avPacket.stream_index) != 0;
+                withPackets.insert(avPacket.trackNo);
+            const bool video = isCutVideo(avPacket.producer);
+            if (video && avPacket.presentTime < m_cutEnd && endedByCut.count(avPacket.trackNo) == 0)
+                shownBeforeEnd.insert(avPacket.trackNo);
+            const bool endByDecoding = coverEnd && video && shownBeforeEnd.count(avPacket.trackNo) != 0;
             // ** A MADE DOLBY VISION LAYER ENDS WITH THE PICTURES OF ITS TRACK. ** The second layer that is made for
             // a single layer track is a stream of key pictures, one for each picture of the track. It ended by the
             // rule of any stream, at the cut, while the track ends by what its pictures are made from: with cover it
@@ -1358,11 +1643,11 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             int track = -1;  // the track this stream is the made layer of
             if (video)
             {
-                auto known = trackOfLayer.find(avPacket.stream_index);
+                auto known = trackOfLayer.find(avPacket.trackNo);
                 if (known == trackOfLayer.end())
                 {
                     known = trackOfLayer
-                                .emplace(avPacket.stream_index, m_metaDemuxer.trackOfMadeLayer(avPacket.stream_index))
+                                .emplace(avPacket.trackNo, m_metaDemuxer.trackOfMadeLayer(avPacket.trackNo))
                                 .first;
                     if (known->second >= 0)
                         keptAround[known->second];
@@ -1373,93 +1658,100 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
                 // the mux ended there, and the layer was empty. It is waited for from the first packet of its track.
                 // (asked again for the first packets of a track: whether a layer is made is known only when the
                 // first RPU of the track has been read)
-                auto layer = layerOfTrack.find(avPacket.stream_index);
+                auto layer = layerOfTrack.find(avPacket.trackNo);
                 if (layer == layerOfTrack.end())
-                    layer = layerOfTrack.emplace(avPacket.stream_index, -1).first;
-                if (layer->second < 0 && askedForLayer[avPacket.stream_index] < 64)
+                    layer = layerOfTrack.emplace(avPacket.trackNo, -1).first;
+                if (layer->second < 0 && askedForLayer[avPacket.trackNo] < 64)
                 {
-                    ++askedForLayer[avPacket.stream_index];
-                    layer->second = m_metaDemuxer.madeLayerOfTrack(avPacket.stream_index);
+                    ++askedForLayer[avPacket.trackNo];
+                    layer->second = m_metaDemuxer.madeLayerOfTrack(avPacket.trackNo);
                 }
                 if (layer->second >= 0)
                 {
                     withPackets.insert(layer->second);
-                    keptAround[avPacket.stream_index];
+                    keptAround[avPacket.trackNo];
                 }
             }
             if (track >= 0)
             {
                 const std::set<int64_t>& kept = keptAround[track];
                 const bool trackEnded = endedByCut.count(track) != 0;
-                if (trackEnded || avPacket.pts >= m_cutEnd)
+                if (trackEnded || avPacket.presentTime >= m_cutEnd)
                 {
-                    const auto near = kept.lower_bound(avPacket.pts - INT_FREQ_TO_TS_FREQ);
-                    noPictureOfTheTrack = near == kept.end() || *near > avPacket.pts + INT_FREQ_TO_TS_FREQ;
+                    const auto near = kept.lower_bound(avPacket.presentTime - INT_FREQ_TO_TS_FREQ);
+                    noPictureOfTheTrack = near == kept.end() || *near > avPacket.presentTime + INT_FREQ_TO_TS_FREQ;
                     if (noPictureOfTheTrack && trackEnded &&
-                        (kept.empty() || avPacket.pts > *kept.rbegin() + INT_FREQ_TO_TS_FREQ))
-                        endedByCut.insert(avPacket.stream_index);
+                        (kept.empty() || avPacket.presentTime > *kept.rbegin() + INT_FREQ_TO_TS_FREQ))
+                        endedByCut.insert(avPacket.trackNo);
                 }
             }
-            else if ((endByDecoding ? avPacket.dts : avPacket.pts) >= m_cutEnd)
-                endedByCut.insert(avPacket.stream_index);
+            else if ((endByDecoding ? avPacket.decodeTime : avPacket.presentTime) >= m_cutEnd)
+                endedByCut.insert(avPacket.trackNo);
             // With cover, the first picture of the main video shown at or after the cut, kept or not: the one a disc
             // stops before, and the next part starts with. It is known once a picture decoded after its time is read.
             const bool mainShownBefore = shownBeforeEnd.count(m_cutMainVideo) != 0;
-            if (coverEnd && avPacket.stream_index == m_cutMainVideo && mainShownBefore)
+            if (coverEnd && avPacket.trackNo == m_cutMainVideo && mainShownBefore)
             {
-                if (avPacket.pts >= m_cutEnd && (m_cutShownTo < 0 || avPacket.pts < m_cutShownTo))
-                    m_cutShownTo = avPacket.pts;
-                mainVideoDts = avPacket.dts;
+                if (avPacket.presentTime >= m_cutEnd && (m_cutShownTo < 0 || avPacket.presentTime < m_cutShownTo))
+                    m_cutShownTo = avPacket.presentTime;
+                mainVideoDts = avPacket.decodeTime;
             }
             const bool shownToKnown =
                 !coverEnd || !mainShownBefore || (m_cutShownTo >= 0 && mainVideoDts > m_cutShownTo);
-            if (!subtitle && avPacket.dts >= m_cutEnd)
+            if (!subtitle && avPacket.decodeTime >= m_cutEnd)
             {
                 const bool allEnded = std::all_of(withPackets.begin(), withPackets.end(),
                                                   [&](const int stream) { return endedByCut.count(stream) != 0; });
-                if ((allEnded && shownToKnown) || avPacket.dts >= m_cutEnd + 2 * INTERNAL_PTS_FREQ)
+                if ((allEnded && shownToKnown) || avPacket.decodeTime >= m_cutEnd + 2 * INTERNAL_PTS_FREQ)
                     break;
             }
-            if (endedByCut.count(avPacket.stream_index) != 0 || noPictureOfTheTrack)
+            if (endedByCut.count(avPacket.trackNo) != 0 || noPictureOfTheTrack)
             {
                 leftOut(avPacket);
                 continue;
             }
             // the pictures of a track with a made layer that are kept around the cut: from 2 s before it, further
             // than any picture is decoded ahead of the time it is shown at
-            if (const auto kept = keptAround.find(avPacket.stream_index);
-                kept != keptAround.end() && avPacket.pts >= m_cutEnd - 2 * INTERNAL_PTS_FREQ)
-                kept->second.insert(avPacket.pts);
+            if (const auto kept = keptAround.find(avPacket.trackNo);
+                kept != keptAround.end() && avPacket.presentTime >= m_cutEnd - 2 * INTERNAL_PTS_FREQ)
+                kept->second.insert(avPacket.presentTime);
         }
 
         // The first picture of the main video shown at or after --cut-start: where a disc starts playing
         // (TSMuxer::setCutPlayTimes)
-        if (m_cutStartCovered && avPacket.stream_index == m_cutMainVideo && avPacket.pts >= m_cutStart &&
-            (m_cutShownFrom < 0 || avPacket.pts < m_cutShownFrom))
-            m_cutShownFrom = avPacket.pts;
-        firstMuxed.emplace(avPacket.stream_index, avPacket.pts);
+        if (m_cutStartCovered && avPacket.trackNo == m_cutMainVideo && avPacket.presentTime >= m_cutStart &&
+            (m_cutShownFrom < 0 || avPacket.presentTime < m_cutShownFrom))
+            m_cutShownFrom = avPacket.presentTime;
+        firstMuxed.emplace(avPacket.trackNo, avPacket.presentTime);
         anyMuxed = true;
         // the video ends where its last picture ends; a subtitle is shown at the time of its composition segment
         // (0x16), the other segments of a display set come before it; only the first piece of a segment handed on
         // in pieces starts a segment. A segment drawn for a demux has its "PG" header and two times in front of it.
-        if (avPacket.size > 0 && isCutVideo(avPacket.codec))
+        if (avPacket.payloadSize > 0 && isCutVideo(avPacket.producer))
         {
-            int64_t frame = (std::max)(avPacket.duration, int64_t{0});
-            if (const auto* video = dynamic_cast<const MPEGStreamReader*>(avPacket.codec);
+            int64_t frame = (std::max)(avPacket.shownDuration, int64_t{0});
+            if (const auto* video = dynamic_cast<const MPEGStreamReader*>(avPacket.producer);
                 frame == 0 && video != nullptr && video->getFPS() > 0)
                 frame = llround(static_cast<double>(INTERNAL_PTS_FREQ) / video->getFPS());
-            videoFrom = videoFrom < 0 ? avPacket.pts : (std::min)(videoFrom, avPacket.pts);
-            videoTo = (std::max)(videoTo, avPacket.pts + frame);
+            videoFrom = videoFrom < 0 ? avPacket.presentTime : (std::min)(videoFrom, avPacket.presentTime);
+            videoTo = (std::max)(videoTo, avPacket.presentTime + frame);
         }
-        else if (const auto times = subtitleTimes.find(avPacket.stream_index);
-                 avPacket.size > 0 && avPacket.data != nullptr && times != subtitleTimes.end())
+        else if (const auto times = subtitleTimes.find(avPacket.trackNo);
+                 avPacket.payloadSize > 0 && avPacket.payload != nullptr && times != subtitleTimes.end())
         {
-            const int code = avPacket.size > 10 && avPacket.data[0] == 'P' && avPacket.data[1] == 'G' ? 10 : 0;
-            if (subtitleUnits.count(avPacket.stream_index) > 0 ||
-                (avPacket.data[code] == 0x16 && (avPacket.flags & AVPacket::FORCE_NEW_FRAME) != 0))
-                times->second.push_back(avPacket.pts);
+            const int code = avPacket.payloadSize > 10 && avPacket.payload[0] == 'P' && avPacket.payload[1] == 'G' ? 10 : 0;
+            if (subtitleUnits.count(avPacket.trackNo) > 0 ||
+                (avPacket.payload[code] == 0x16 && (avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME) != 0))
+                times->second.push_back(avPacket.presentTime);
         }
-        if (m_subStreamIndex.find(avPacket.stream_index) != m_subStreamIndex.end())
+        if (const auto shown = pictures.find(avPacket.trackNo); shown != pictures.end() && avPacket.payloadSize > 0)
+        {
+            shown->second.from = (std::min)(shown->second.from, avPacket.presentTime);
+            shown->second.to = (std::max)(shown->second.to, avPacket.presentTime);
+        }
+        if (checks)
+            checks->packet(avPacket);
+        if (m_subStreamIndex.find(avPacket.trackNo) != m_subStreamIndex.end())
             m_subMuxer->muxPacket(avPacket);
         else
             m_mainMuxer->muxPacket(avPacket);
@@ -1470,6 +1762,15 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     if (const int sig = stopSignal(); sig != 0)
         THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(sig) << " before it was finished.")
     warnSubtitlesOutsideVideo(subtitleTimes, videoFrom, videoTo);
+    if (!m_demuxMode)
+        warnFrameRate(pictures);
+    if (checks)
+    {
+        finishScanChecks(*checks, pictures);
+        ScanChecks::give(checks->lines());
+        if (jsonListing::active)
+            checks->toJson(jsonListing::doc().object("scan"));
+    }
 
     // Everything is read. What follows can take a while on a large output and can still fail, so the progress line
     // stays below 100 percent (METADemuxer::updateReport) and this says what is going on.
@@ -2255,7 +2556,7 @@ void MuxerManager::findCutKeyPictures()
             // A picture decoded after the cut is shown after it as well, and so is every one after it
             std::set<int> past;
             std::set<int> reaches;  // the videos with a picture shown at or after the cut
-            AVPacket packet;
+            MediaPacket packet;
             while (past.size() < own.size() && pass.readPacket(packet) != BufferedReader::DATA_EOF)
             {
                 // a stop request is acted on here too: the search reads a source as far as the cut, which can be an
@@ -2263,19 +2564,19 @@ void MuxerManager::findCutKeyPictures()
                 // It ends the search; the job ends after it (below, outside the catch of the search)
                 if (stopSignal() != 0)
                     break;
-                if (own.count(packet.stream_index) == 0)
+                if (own.count(packet.trackNo) == 0)
                     continue;
                 // ** A KEY PICTURE ON THE CUT IS THE ONE THE PICTURE BEGINS WITH. ** The time of a picture is counted
                 // from the length of a frame, and where a file gives that length rounded (a Matroska file, in ns),
                 // the key picture at 4 s stands some billionths of a second after 4 s. A cut at 4 s then did not
                 // take it as "at or before the cut" and began with the key picture before it, seconds earlier. A key
                 // picture within one tick of the 90 kHz clock after the cut is on the cut.
-                if ((packet.flags & AVPacket::IS_IFRAME) && packet.pts < m_cutStart + INT_FREQ_TO_TS_FREQ)
-                    found[packet.stream_index] = packet.pts;
-                if (packet.pts >= m_cutStart)
-                    reaches.insert(packet.stream_index);
-                if (packet.dts > m_cutStart)
-                    past.insert(packet.stream_index);
+                if ((packet.packetFlags & MediaPacket::IS_IFRAME) && packet.presentTime < m_cutStart + INT_FREQ_TO_TS_FREQ)
+                    found[packet.trackNo] = packet.presentTime;
+                if (packet.presentTime >= m_cutStart)
+                    reaches.insert(packet.trackNo);
+                if (packet.decodeTime > m_cutStart)
+                    past.insert(packet.trackNo);
             }
             // A video that ends before the cut keeps the rule of inside: it gives nothing, and a cut at or past the
             // end of the sources is refused as before, with the output that was there kept
@@ -2352,40 +2653,40 @@ void MuxerManager::applyCutOrigin()
 // Vision enhancement layer) begins at the same picture as the main video rather than at an I-frame of its own. Audio
 // and subtitles keep to the cut time, as before. A video copied from an MP4 file into a Matroska one began at any
 // picture, one that could not be decoded: it begins at a key picture as well.
-bool MuxerManager::keptAfterCutStart(AVPacket& avPacket)
+bool MuxerManager::keptAfterCutStart(MediaPacket& avPacket)
 {
-    auto* video = dynamic_cast<AbstractStreamReader*>(avPacket.codec);
+    auto* video = dynamic_cast<AbstractStreamReader*>(avPacket.producer);
     if (!isCutVideo(video))
         return true;
     findCutLayers(m_metaDemuxer.getStreamInfo());
-    const auto begun = m_cutVideoFrom.find(avPacket.stream_index);
+    const auto begun = m_cutVideoFrom.find(avPacket.trackNo);
     if (begun != m_cutVideoFrom.end())
-        return avPacket.pts >= begun->second;
-    if (m_cutLayers.count(avPacket.stream_index) > 0)
+        return avPacket.presentTime >= begun->second;
+    if (m_cutLayers.count(avPacket.trackNo) > 0)
     {
-        if (m_cutVideoStart < 0 || avPacket.pts < m_cutVideoStart)
+        if (m_cutVideoStart < 0 || avPacket.presentTime < m_cutVideoStart)
             return false;
     }
     else
     {
-        if (!(avPacket.flags & AVPacket::IS_IFRAME))
+        if (!(avPacket.packetFlags & MediaPacket::IS_IFRAME))
             return false;
         if (m_cutVideoStart < 0 && !video->isSecondary())
-            m_cutVideoStart = avPacket.pts;
+            m_cutVideoStart = avPacket.presentTime;
         // The safety net of findCutKeyPictures: said, not hidden
-        const auto key = m_cutKeyFrom.find(avPacket.stream_index);
-        if (key != m_cutKeyFrom.end() && avPacket.pts != key->second)
+        const auto key = m_cutKeyFrom.find(avPacket.trackNo);
+        if (key != m_cutKeyFrom.end() && avPacket.presentTime != key->second)
             LTRACE(LT_WARN, 2,
-                   "Warning: track " << avPacket.stream_index << " has no key picture at "
+                   "Warning: track " << avPacket.trackNo << " has no key picture at "
                                      << floatToTime(static_cast<double>(key->second) / INTERNAL_PTS_FREQ)
                                      << " in the mux; it begins at the one at "
-                                     << floatToTime(static_cast<double>(avPacket.pts) / INTERNAL_PTS_FREQ) << ".");
+                                     << floatToTime(static_cast<double>(avPacket.presentTime) / INTERNAL_PTS_FREQ) << ".");
     }
     // A layer keeps every picture of the main video's from its first one on. With its own first picture as the
     // bound, a layer whose pictures are reordered otherwise than the main video's lost the ones decoded after it and
     // shown before it: the enhancement layer of a Dolby Vision file began 2 pictures after its base layer.
-    m_cutVideoFrom[avPacket.stream_index] =
-        m_cutLayers.count(avPacket.stream_index) > 0 ? m_cutVideoStart : avPacket.pts;
+    m_cutVideoFrom[avPacket.trackNo] =
+        m_cutLayers.count(avPacket.trackNo) > 0 ? m_cutVideoStart : avPacket.presentTime;
     video->onSplitEvent();
     return true;
 }
@@ -2510,6 +2811,7 @@ int MuxerManager::getDefaultSubTrackIdx(SubTrackMode& mode) const
                                       [](auto&& streamInfo)
                                       {
                                           return streamInfo.m_codec[0] == 'S' &&
+                                                 streamInfo.m_codec != igsCodecInfo.programName &&
                                                  !streamInfo.m_addParams.count("srcpgpart") &&
                                                  !streamInfo.m_addParams.count("srcpip");
                                       });

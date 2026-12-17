@@ -40,6 +40,13 @@ class HEVCStreamReader final : public MPEGStreamReader
     // Says once, for a SINGLE LAYER Dolby Vision stream, whether it leaves a picture that a player
     // without Dolby Vision can show. Profile 5 does not.
     void warnIfDvHasNoFallback();
+    // The same, for an output that writes each stream as a track of its own (a Matroska file, a demux): asked of
+    // every stream but an enhancement layer, which its RPU names as one (dvRpuElPresent)
+    void warnIfDvTrackHasNoFallback()
+    {
+        if (m_dvRpuElPresent != 1)
+            warnIfDvHasNoFallback();
+    }
     static int doViLevelFor(unsigned width, uint32_t pixelRate);
     [[nodiscard]] uint32_t doViPixelRate() const;
     CheckStreamRez checkStream(uint8_t* buffer, int len);
@@ -95,17 +102,27 @@ class HEVCStreamReader final : public MPEGStreamReader
     // Each picture is a field (VUI field_seq_flag), for a Matroska output to say so; the disc path is left as it was
     [[nodiscard]] bool fieldCoded() const { return m_sps && m_sps->field_seq_flag; }
     bool m_fieldsOnDiscSaid = false;  // the warning that a disc takes no HEVC fields was given
-    void warnSizeChangeOnDisc();      // at each SPS: a change of the picture size, on a disc
+    void warnSizeChangeOnDisc(const uint8_t* at);  // at each SPS (at: where it lies): a change of the picture size
     unsigned m_firstSpsWidth = 0;
     unsigned m_firstSpsHeight = 0;
     bool m_sizeChangeSaid = false;
     double m_firstSpsFps = 0;  // warnSizeChangeOnDisc: the rate the first SPS gives, to tell a change
     bool m_rateChangeSaid = false;
+    // where in the read buffer the mux wrote an SPS with the rate: an SPS read there again is the one it wrote
+    std::vector<const uint8_t*> m_spsWrittenAt;
+    [[nodiscard]] bool spsWrittenAt(const uint8_t* at) const;
+    void movedInBuffer(const uint8_t* from, std::ptrdiff_t diff);  // the data from there on moved by diff bytes
+    void onShiftBuffer(int offset) override;
+    void onMoveBuffer(std::ptrdiff_t delta) override;
+    bool m_rateFromProbe = false;  // the rate was taken from the stream before it was read, not from fps=
+    bool m_noRoomSaid = false;   // an SPS was left without the rate, the read buffer having no room for it
     bool isIFrame() override { return m_lastIFrame; }
 
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool writeUnitBack(const HevcUnit* unit, uint8_t* buff, uint8_t* nextNal, bool leaveIfNoRoom = false);
     int getFrameDepth() override { return m_frameDepth; }
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     void onSplitEvent() override { m_firstFileFrame = true; }
 

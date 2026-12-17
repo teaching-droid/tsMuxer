@@ -23,7 +23,7 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
 
     ProgramStreamDemuxer(const BufferedReaderManager& readManager);
     void openFile(const std::string& streamName) override;
-    static int readPacket(AVPacket& avPacket) { return 0; }
+    static int readPacket(MediaPacket& avPacket) { return 0; }
     ~ProgramStreamDemuxer() override;
     int simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize) override;
     void getTrackList(std::map<int32_t, TrackInfo>& trackList) override;

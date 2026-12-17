@@ -10,8 +10,8 @@ static constexpr int MLP_HEADER_LEN = 7;
 // Smallest buffer MLPCodec::decodeFrame() can reach a verdict on for a MAJOR SYNC: the 4 byte
 // access unit header plus 132 bits of major sync header, which ends inside byte 20. Below this
 // it can only answer "false", which is not the same as "broken", hence NOT_ENOUGH_BUFFER.
-// Note this does NOT bound isMinorSync(), which walks 4 + 4 * m_substreams bytes; that is why
-// m_substreams is clamped where it is parsed.
+// isMinorSync() walks up to 4 + 4 * m_substreams bytes and stops at end: a major sync that
+// decodeFrame() refuses can leave a count of up to 15.
 static constexpr int MLP_FULL_HEADER_LEN = 21;
 
 enum class MlpSubType
@@ -32,6 +32,10 @@ class MLPCodec
     static int getFrameSize(const uint8_t* buffer);
     bool decodeFrame(uint8_t* buffer, uint8_t* end);
     bool isMinorSync(const uint8_t* buffer, uint8_t* end) const;
+    // The length of the access unit at buffer (MLP_FULL_HEADER_LEN bytes of it held) as a walk over the units reads
+    // it: this codec holds the last major sync the walk passed, known the substream count the reader holds (trusted:
+    // that of the last major sync it decoded). 0 where no unit begins there, -1 where the walk cannot tell.
+    int64_t walkUnit(const uint8_t* buffer, const uint8_t* end, uint8_t known, bool trusted);
     [[nodiscard]] uint64_t getFrameDuration() const;
     static int mlp_samplerate(int ratebits);
 

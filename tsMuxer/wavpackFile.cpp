@@ -3,6 +3,7 @@
 #include "wavpackFile.h"
 
 #include <fs/discImage.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -186,6 +187,7 @@ bool prepareWavpackFile(const std::string& fileName)
         THROW(ERR_SOURCE, "The WavPack file " << name << " is " << fileSize / (1024 * 1024)
                                               << " MiB. tsMuxeR reads a WavPack file into memory, up to "
                                               << MAX_WAVPACK_BYTES / (1024 * 1024) << " MiB.")
+    readFiles::note(name);
     std::vector<uint8_t> data(static_cast<size_t>(fileSize));
     file.read(reinterpret_cast<char*>(data.data()), fileSize);
     data.resize(static_cast<size_t>(file.gcount()));
@@ -295,6 +297,7 @@ bool prepareWavpackFile(const std::string& fileName)
         std::ifstream cfile(sourcePath(correction), std::ios::binary);
         if (cfile)
         {
+            readFiles::note(correction);
             std::vector<uint8_t> cdata((std::istreambuf_iterator<char>(cfile)), std::istreambuf_iterator<char>());
             const auto cframes = readCorrection(cdata);
             size_t c = 0;

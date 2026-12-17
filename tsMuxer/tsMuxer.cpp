@@ -296,9 +296,13 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
                        "Warning: track " << streamIndex << " (" << audio->getCodecInfo().displayName << ") has "
                                          << (freqBad ? "a sample rate of " : "a core at a sample rate of ")
                                          << (freqBad ? freq : coreFreq)
-                                         << " Hz. A Blu-ray disc carries audio at 48, 96 or 192 kHz only, and "
-                                         << "the disc's stream information has no value for this rate, so a player may "
-                                            "refuse the track. Convert the audio to 48 kHz before muxing.");
+                                         << " Hz. "
+                                         // An AVCHD disc is named, without the rates of a Blu-ray disc
+                                         << (m_avchdMode ? "The stream information of an AVCHD disc"
+                                                         : "A Blu-ray disc carries audio at 48, 96 or 192 kHz only, "
+                                                           "and the disc's stream information")
+                                         << " has no value for this rate, so a player may refuse the track. Convert "
+                                            "the audio to 48 kHz before muxing.");
         }
 
     // Which stream is the main one settles the split points, the interleaving and, until this was
@@ -472,7 +476,7 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
                        : dts->getDTSHDMode() == DTSStreamReader::DTSHD_SUBTYPE::DTS_SUBTYPE_UNINITIALIZED
                            ? "DTS"
                            : "DTS-HD High Resolution";
-            else if (ac3 && ac3->isTrueHD())
+            else if (ac3 && ac3->isTrueHD() && !ac3->getDownconvertToAC3())
                 what = "TrueHD";
             else if (ac3 && ac3->isEAC3() && ac3->isAC3() && !ac3->getDownconvertToAC3())
                 what = "Dolby Digital Plus with an AC-3 core";
@@ -480,13 +484,20 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
                 what = "AC-3";
             else if (!dts && !ac3)
                 what = codecName.c_str();
-            if (what && m_bluRayMode)
+            // On an AVCHD disc, DTS, TrueHD and Dolby Digital Plus have a warning of their own (not an AVCHD format),
+            // so only the other tracks are named here.
+            const bool avchdWarned = dts || codecName == "A_MLP" ||
+                                     (ac3 && (ac3->isTrueHD() || ac3->isEAC3()) && !ac3->getDownconvertToAC3());
+            if (what && m_bluRayMode && !(m_avchdMode && avchdWarned))
                 LTRACE(LT_WARN, 2,
                        "Warning: track "
-                           << streamIndex << " (" << what
-                           << ") is marked secondary. A Blu-ray disc's secondary audio is DTS Express or Dolby "
-                              "Digital Plus without an AC-3 core, which the player mixes over the main audio, so a "
-                              "player may not play this track. Leave out \"secondary\" to mux it as primary audio.");
+                           << streamIndex << " (" << what << ") is marked secondary. "
+                           << (m_avchdMode ? "The secondary audio of a Blu-ray disc is DTS Express or Dolby Digital "
+                                             "Plus without an AC-3 core, which an AVCHD disc does not carry"
+                                           : "A Blu-ray disc's secondary audio is DTS Express or Dolby Digital Plus "
+                                             "without an AC-3 core, which the player mixes over the main audio")
+                           << ", so a player may not play this track. Leave out \"secondary\" to mux it as primary "
+                              "audio.");
             tsStreamIndex = 0x1A00 + m_secondaryAudioTrackCnt;
             m_secondaryAudioTrackCnt++;
         }
@@ -515,6 +526,11 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
         }
         tsStreamIndex = (V3_flags & 0x1e ? 0x12A0 : 0x1200) + m_pgsTrackCnt;
         m_pgsTrackCnt++;
+    }
+    else if (codecName == "S_HDMV/IGS")
+    {
+        tsStreamIndex = 0x1400 + m_igsTrackCnt;
+        m_igsTrackCnt++;
     }
     m_extIndexToTSIndex[streamIndex] = tsStreamIndex;
 
@@ -604,6 +620,8 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
     {
         if (codecName == "S_SUP" || codecName == "S_HDMV/PGS" || codecName == "S_TEXT/UTF8")
             m_pesType[tsStreamIndex] = PES_PRIVATE_DATA1;
+        else if (codecName == "S_HDMV/IGS")
+            m_pesType[tsStreamIndex] = PES_PRIVATE_DATA1;
         else
             m_pesType[tsStreamIndex] = PES_INT_SUB_ID;
     }
@@ -665,6 +683,9 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
                                                      codecReader, lang, isSecondary);
     else if (codecName == "S_SUP" || codecName == "S_HDMV/PGS" || codecName == "S_TEXT/UTF8")
         m_pmt.pidList[tsStreamIndex] = PMTStreamInfo(StreamType::SUB_PGS, tsStreamIndex, descrBuffer, descriptorLen,
+                                                     codecReader, lang, isSecondary);
+    else if (codecName == "S_HDMV/IGS")
+        m_pmt.pidList[tsStreamIndex] = PMTStreamInfo(StreamType::SUB_IGS, tsStreamIndex, descrBuffer, descriptorLen,
                                                      codecReader, lang, isSecondary);
     else if (codecName == "A_AC3")
     {
@@ -728,7 +749,8 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
             // Which audio is secondary is the author's choice ("secondary" on the line). But a Blu-ray disc has DTS
             // Express as secondary audio only: as primary audio it goes out as DTS-HD High Resolution, which needs
             // the DTS core that an Express stream does not have. This used to be written without a word.
-            if (m_bluRayMode && !dtsReader->isSecondary() &&
+            // An AVCHD disc has a warning of its own for DTS (not an AVCHD format)
+            if (m_bluRayMode && !m_avchdMode && !dtsReader->isSecondary() &&
                 dtsReader->getDTSHDMode() == DTSStreamReader::DTSHD_SUBTYPE::DTS_SUBTYPE_EXPRESS)
                 LTRACE(LT_WARN, 2,
                        "Warning: track "
@@ -764,7 +786,7 @@ void TSMuxer::intAddStream(const std::string& streamName, const std::string& cod
         THROW(ERR_UNKNOWN_CODEC, "Unsupported codec " << codecName << " for TS/M2TS muxing.")
 
     // cache the downcasts once per stream; muxPacket and writePESPacket run per
-    // AVPacket/PES and previously paid a dynamic_cast each time
+    // MediaPacket/PES and previously paid a dynamic_cast each time
     m_streamInfo[tsStreamIndex].m_mpegReader = dynamic_cast<MPEGStreamReader*>(codecReader);
     m_streamInfo[tsStreamIndex].m_definesDuration = isPrimaryVideo;
     m_streamInfo[tsStreamIndex].m_steadyPace = codecName[0] == 'V' || codecName[0] == 'A';
@@ -813,7 +835,7 @@ bool TSMuxer::doFlush()
         if (m_cbrBitrate != -1 && m_lastPCR != -1)
         {
             const auto cbrPCR = cbrClock();
-            newPCR = FFMAX(newPCR, cbrPCR);
+            newPCR = largerOf(newPCR, cbrPCR);
         }
     }
     return doFlush(newPCR, 0);
@@ -1195,7 +1217,7 @@ void TSMuxer::sendAheadPatch(int64_t pos, const uint8_t* src, int len)
             dst = m_outBuf + (pos - m_outBufPos);
             room = m_outBufPos + m_outBufLen - pos;
         }
-        const int n = static_cast<int>(FFMIN(room, static_cast<int64_t>(len)));
+        const int n = static_cast<int>(smallerOf(room, static_cast<int64_t>(len)));
         memcpy(dst, src, n);
         pos += n;
         src += n;
@@ -1217,7 +1239,7 @@ void TSMuxer::sendAheadRecordPass(const int64_t pcrVal, const int64_t floorPcr, 
     p.muxDts = m_saMuxDts;
     p.hasPcrPacket = hasPcrPacket;
     p.first = m_saFirstPass;
-    p.idle = FFMAX(int64_t(0), pcrVal - floorPcr);
+    p.idle = largerOf(int64_t(0), pcrVal - floorPcr);
     m_saFirstPass = false;
     m_saRecEnd = p.endPos;
     m_saRecOldHi = pcrVal * 300 - pcrGAP;
@@ -1289,17 +1311,17 @@ void TSMuxer::sendAheadFinalizeFront()
         const double bound = n < frames
                                  ? static_cast<double>(prevHi) + (due - static_cast<double>(prevHi)) * frames / (n + 1)
                                  : due - (n + 1 - frames) * aheadGap;
-        latest = FFMIN(latest, bound);
+        latest = smallerOf(latest, bound);
     }
     int64_t cand = p.oldPcr;
     if (latest < std::numeric_limits<double>::infinity())
     {
         const auto latestPcr = static_cast<int64_t>(std::floor((latest + static_cast<double>(p.pcrGap)) / 300.0));
-        cand = FFMIN(cand, FFMAX(latestPcr, p.dtsClock - m_vbvLen));
+        cand = smallerOf(cand, largerOf(latestPcr, p.dtsClock - m_vbvLen));
     }
     // A pass that follows one made earlier may not stretch past the 0.1 s a PCR interval is allowed to take.
     if (!p.first)
-        cand = FFMIN(cand, m_saPrevPcr + FFMAX(PCR_MAX_INTERVAL - PCR_INTERVAL_MARGIN, p.oldPcr - m_saPrevOldPcr));
+        cand = smallerOf(cand, m_saPrevPcr + largerOf(PCR_MAX_INTERVAL - PCR_INTERVAL_MARGIN, p.oldPcr - m_saPrevOldPcr));
     int64_t newPcr = p.oldPcr;
     if (cand < p.oldPcr)
     {
@@ -1313,7 +1335,7 @@ void TSMuxer::sendAheadFinalizeFront()
                 lo =
                     m_saPrevPcr + static_cast<int64_t>(std::ceil(static_cast<double>(p.bits) * 90000.0 / m_maxBitrate));
         }
-        newPcr = FFMAX(lo, cand);
+        newPcr = largerOf(lo, cand);
         if (p.first)
             prevHi -= (p.oldPcr - newPcr) * 300;
     }
@@ -1367,7 +1389,7 @@ void TSMuxer::sendAheadFinalizeFront()
         if (late > 0)
         {
             m_latePictures++;
-            m_worstLateness = FFMAX(m_worstLateness, static_cast<int64_t>(std::ceil(late / 300.0)));
+            m_worstLateness = largerOf(m_worstLateness, static_cast<int64_t>(std::ceil(late / 300.0)));
         }
     }
     m_saDoneEnd = p.endPos;
@@ -1408,7 +1430,7 @@ void TSMuxer::sendAheadFinishAll()
         if (late > 0)
         {
             m_latePictures++;
-            m_worstLateness = FFMAX(m_worstLateness, static_cast<int64_t>(std::ceil(late / 300.0)));
+            m_worstLateness = largerOf(m_worstLateness, static_cast<int64_t>(std::ceil(late / 300.0)));
         }
     }
     m_saPes.clear();
@@ -1557,21 +1579,21 @@ int64_t TSMuxer::pcrForMaxRate(const int64_t newPCR, const int64_t extraFrames, 
             return newPCR;
         const double floorGap = atsGapFloor(isV3() ? BD_READ_RATE_UHD : BD_READ_RATE_HD);
         const int64_t needed = m_prevM2TSPCR + pcrGAP + static_cast<int64_t>(std::ceil(frames * floorGap));
-        return FFMAX(newPCR, (needed + 299) / 300);  // back to the 90 kHz clock, never downwards
+        return largerOf(newPCR, (needed + 299) / 300);  // back to the 90 kHz clock, never downwards
     }
     // A plain transport stream carries no arrival timestamps, so there is no per packet gap to
     // hold. What the ceiling means there is that the clock may not run ahead of the data: the
     // bits written since the last PCR take a known time to arrive at the rate asked for.
     if (!m_m2tsMode)
-        return FFMAX(newPCR, m_lastPCR + static_cast<int64_t>(std::ceil(m_pcrBits * 90000.0 / m_maxBitrate)));
+        return largerOf(newPCR, m_lastPCR + static_cast<int64_t>(std::ceil(m_pcrBits * 90000.0 / m_maxBitrate)));
     const int64_t frames = calcM2tsFrameCnt() + extraFrames;
     // Nothing since the last pass. In 3D that is a block that ends right after a PCR, and the time the block's end is
     // given can be far behind this view's held clock, which may not go back to it.
     if (frames <= 0)
-        return m_interliaveBlockSize > 0 ? FFMAX(newPCR, (m_prevM2TSPCR + pcrGAP + 299) / 300) : newPCR;
+        return m_interliaveBlockSize > 0 ? largerOf(newPCR, (m_prevM2TSPCR + pcrGAP + 299) / 300) : newPCR;
     const int64_t needed = m_prevM2TSPCR + pcrGAP + static_cast<int64_t>(std::ceil(frames * atsGapFloor(m_maxBitrate)));
     const int64_t minPCR = (needed + 299) / 300;  // back to the 90 kHz clock, never downwards
-    return FFMAX(newPCR, minPCR);
+    return largerOf(newPCR, minPCR);
 }
 
 void TSMuxer::processM2TSPCR(const int64_t pcrVal, const int64_t pcrGAP)
@@ -1717,10 +1739,10 @@ void TSMuxer::writeEmptyPacketWithPCR(const int64_t pcrVal)
     writeOutBuffer();
 }
 
-void TSMuxer::buildPesHeader(const uint8_t pesStreamID, AVPacket& avPacket, int pid)
+void TSMuxer::buildPesHeader(const uint8_t pesStreamID, MediaPacket& avPacket, int pid)
 {
-    const int64_t curDts = internalClockToPts(avPacket.dts) + m_timeOffset;
-    const int64_t curPts = internalClockToPts(avPacket.pts) + m_timeOffset;
+    const int64_t curDts = internalClockToPts(avPacket.decodeTime) + m_timeOffset;
+    const int64_t curPts = internalClockToPts(avPacket.presentTime) + m_timeOffset;
     // a time below 0 is written as its low 33 bits, 26.5 hours late: said once, where it was never meant to happen
     if ((curDts < 0 || curPts < 0) && !m_negativeTimeSaid)
     {
@@ -1739,32 +1761,32 @@ void TSMuxer::buildPesHeader(const uint8_t pesStreamID, AVPacket& avPacket, int 
     else
         pesPacket->serialize(curPts, pesStreamID);
     m_lastPESDTS = curDts;
-    m_fullPesDTS = avPacket.dts;
-    m_fullPesPTS = avPacket.pts;
+    m_fullPesDTS = avPacket.decodeTime;
+    m_fullPesPTS = avPacket.presentTime;
     pesPacket->flagsHi |= PES_DATA_ALIGNMENT;
-    // int additionDataSize = avPacket.codec->writePESExtension(pesPacket);
+    // int additionDataSize = avPacket.producer->writePESExtension(pesPacket);
     // AbstractStreamReader is the only BaseAbstractStreamReader subclass, so the
     // per-PES dynamic_cast here was avoidable
-    const auto ast = static_cast<AbstractStreamReader*>(avPacket.codec);
+    const auto ast = static_cast<AbstractStreamReader*>(avPacket.producer);
     if (ast)
         ast->writePESExtension(pesPacket, avPacket);
-    if (avPacket.flags & AVPacket::IS_COMPLETE_FRAME)
+    if (avPacket.packetFlags & MediaPacket::IS_COMPLETE_FRAME)
     {
         // The PES packet length is 16 bits, and only video may leave it open. A longer packet was given a length
         // that had wrapped round, and the stream after it was read from the wrong place. It is refused instead: a
         // subtitle segment of nearly 64 KB is the one way to get here.
-        const int pesLength = avPacket.size + pesPacket->getHeaderLength() - 6;
+        const int pesLength = avPacket.payloadSize + pesPacket->getHeaderLength() - 6;
         if (pesLength > 0xFFFF)
-            THROW(ERR_SOURCE, "A packet of " << avPacket.size << " bytes on track " << avPacket.stream_index
+            THROW(ERR_SOURCE, "A packet of " << avPacket.payloadSize << " bytes on track " << avPacket.trackNo
                                              << " does not fit in one PES packet of a transport stream (at most "
                                              << 0xFFFF - (pesPacket->getHeaderLength() - 6)
                                              << " bytes), so this track cannot be muxed to a transport stream or a "
                                                 "disc. It can be muxed to Matroska.")
-        pesPacket->setPacketLength(avPacket.size + pesPacket->getHeaderLength());
+        pesPacket->setPacketLength(avPacket.payloadSize + pesPacket->getHeaderLength());
     }
 
     PriorityDataInfo tmpPriorityData;
-    const int additionDataSize = avPacket.codec->writeAdditionData(
+    const int additionDataSize = avPacket.producer->writeAdditionData(
         tmpBuffer + pesPacket->getHeaderLength(), tmpBuffer + sizeof(tmpBuffer), avPacket, &tmpPriorityData);
     const int bufLen = pesPacket->getHeaderLength() + additionDataSize;
     m_pesData.resize(bufLen);
@@ -1819,12 +1841,12 @@ void TSMuxer::refuseLongNonVideoPes() const
                                         "muxed to Matroska.")
 }
 
-void TSMuxer::addData(const uint8_t pesStreamID, const int pid, AVPacket& avPacket)
+void TSMuxer::addData(const uint8_t pesStreamID, const int pid, MediaPacket& avPacket)
 {
     if (m_inplacePending)
     {
         // the PES already streams straight into m_outBuf
-        emitInplacePayload(avPacket.data, avPacket.size, (avPacket.flags & AVPacket::PRIORITY_DATA) != 0);
+        emitInplacePayload(avPacket.payload, avPacket.payloadSize, (avPacket.packetFlags & MediaPacket::PRIORITY_DATA) != 0);
         return;
     }
     int beforePesLen = static_cast<int>(m_pesData.size());
@@ -1832,24 +1854,24 @@ void TSMuxer::addData(const uint8_t pesStreamID, const int pid, AVPacket& avPack
     {
         buildPesHeader(pesStreamID, avPacket, pid);
         m_pesPID = pid;
-        m_pesIFrame = avPacket.flags & AVPacket::IS_IFRAME;
-        m_pesSpsPps = avPacket.flags & AVPacket::IS_SPS_PPS_IN_GOP;
+        m_pesIFrame = avPacket.packetFlags & MediaPacket::IS_IFRAME;
+        m_pesSpsPps = avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP;
     }
     const int oldLen = static_cast<int>(m_pesData.size());
     const int pesHeaderLen = oldLen - beforePesLen;
     if (oldLen > 100000000)
         THROW(ERR_SOURCE, "Pes packet len too large ( >100Mb). Bad stream or invalid codec speciffed.")
-    m_pesData.grow(avPacket.size /*+ additionDataSize*/);
+    m_pesData.grow(avPacket.payloadSize /*+ additionDataSize*/);
     uint8_t* dst = m_pesData.data() + oldLen;
     // memcpy(dst, tmpBuffer, additionDataSize);
-    if (avPacket.size > 0)
-        memcpy(dst /*+ additionDataSize*/, avPacket.data, avPacket.size);
-    if (avPacket.flags & AVPacket::PRIORITY_DATA)
+    if (avPacket.payloadSize > 0)
+        memcpy(dst /*+ additionDataSize*/, avPacket.payload, avPacket.payloadSize);
+    if (avPacket.packetFlags & MediaPacket::PRIORITY_DATA)
     {
         if (!m_priorityData.empty() && m_priorityData.rbegin()->first + m_priorityData.rbegin()->second == beforePesLen)
-            m_priorityData.rbegin()->second += avPacket.size + pesHeaderLen;
+            m_priorityData.rbegin()->second += avPacket.payloadSize + pesHeaderLen;
         else
-            m_priorityData.emplace_back(beforePesLen, avPacket.size + pesHeaderLen);
+            m_priorityData.emplace_back(beforePesLen, avPacket.payloadSize + pesHeaderLen);
     }
 
     // 0x10000 + 6 is the largest accumulation whose PES length field still gets patched
@@ -1878,9 +1900,9 @@ void TSMuxer::writePATPMT(const int64_t pcr, const bool force)
     }
 }
 
-bool TSMuxer::isSplitPoint(const AVPacket& avPacket) const
+bool TSMuxer::isSplitPoint(const MediaPacket& avPacket) const
 {
-    if (avPacket.stream_index != m_mainStreamIndex || !(avPacket.flags & AVPacket::IS_IFRAME))
+    if (avPacket.trackNo != m_mainStreamIndex || !(avPacket.packetFlags & MediaPacket::IS_IFRAME))
         return false;
 
     if (m_splitSize > 0)
@@ -1896,7 +1918,7 @@ bool TSMuxer::isSplitPoint(const AVPacket& avPacket) const
         // A key picture that comes exactly at the duration starts the next part, as one at a chapter does below. With
         // ">" it went into the part it ends, and the part waited for the next key picture: a split every 2 s of video
         // with a key picture every second gave parts of 3 s.
-        return (avPacket.pts - m_curFileStartPts) >= m_splitDuration;
+        return (avPacket.presentTime - m_curFileStartPts) >= m_splitDuration;
     }
     if (m_splitByChapters && m_nextChapter < m_chapterPts.size())
     {
@@ -1906,10 +1928,10 @@ bool TSMuxer::isSplitPoint(const AVPacket& avPacket) const
         // given an offset before anything is muxed. The chapters of a --cut-start are counted from the cut, which with
         // --cut-pictures=cover is after the first picture (setChapterOrigin).
         if (m_chapterOrigin >= 0)
-            return avPacket.pts - m_chapterOrigin >= m_chapterPts[m_nextChapter];
+            return avPacket.presentTime - m_chapterOrigin >= m_chapterPts[m_nextChapter];
         if (m_firstPts.empty() || m_firstPts[0] == -1)
             return false;
-        return avPacket.pts - m_firstPts[0] >= m_chapterPts[m_nextChapter];
+        return avPacket.presentTime - m_firstPts[0] >= m_chapterPts[m_nextChapter];
     }
 
     return false;
@@ -2727,26 +2749,26 @@ void TSMuxer::warnPipVideo(MPEGStreamReader* video)
                << ". The disc is written as asked, and a disc player may not play it.");
 }
 
-bool TSMuxer::muxPacket(AVPacket& avPacket)
+bool TSMuxer::muxPacket(MediaPacket& avPacket)
 {
-    if (avPacket.data == nullptr || avPacket.size == 0)
+    if (avPacket.payload == nullptr || avPacket.payloadSize == 0)
     {
         return true;
     }
 
-    if (m_v3VideoPending && avPacket.stream_index == m_v3VideoPendingIndex)
+    if (m_v3VideoPending && avPacket.trackNo == m_v3VideoPendingIndex)
     {
         warnV3Video(m_v3VideoPending);
         m_v3VideoPending = nullptr;
     }
-    if (m_discVideoPending && avPacket.stream_index == m_discVideoPendingIndex)
+    if (m_discVideoPending && avPacket.trackNo == m_discVideoPendingIndex)
     {
         warnDiscVideo(m_discVideoPending);
         m_discVideoPending = nullptr;
     }
     if (!m_pipVideoPending.empty())
         for (auto pip = m_pipVideoPending.begin(); pip != m_pipVideoPending.end(); ++pip)
-            if (pip->first == avPacket.stream_index)
+            if (pip->first == avPacket.trackNo)
             {
                 warnPipVideo(pip->second);
                 m_pipVideoPending.erase(pip);
@@ -2754,17 +2776,17 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
             }
 
 #ifdef _DEBUG
-    // assert (avPacket.dts >= m_lastProcessedDts);
-    m_lastProcessedDts = avPacket.dts;
-    m_lastStreamIndex = avPacket.stream_index;
+    // assert (avPacket.decodeTime >= m_lastProcessedDts);
+    m_lastProcessedDts = avPacket.decodeTime;
+    m_lastStreamIndex = avPacket.trackNo;
 #endif
 
-    const int tsIndex = m_extIndexToTSIndex[avPacket.stream_index];
+    const int tsIndex = m_extIndexToTSIndex[avPacket.trackNo];
     if (tsIndex == 0)
-        THROW(ERR_TS_COMMON, "Unknown track number " << avPacket.stream_index)
+        THROW(ERR_TS_COMMON, "Unknown track number " << avPacket.trackNo)
     StreamInfo& streamInfo = m_streamInfo[tsIndex];  // one map lookup per packet; downcast cached at intAddStream
 
-    if (avPacket.stream_index == m_mainStreamIndex)
+    if (avPacket.trackNo == m_mainStreamIndex)
     {
         if (streamInfo.m_mpegReader)
             m_additionCLPISize = static_cast<int64_t>(INTERNAL_PTS_FREQ / streamInfo.m_mpegReader->getFPS());
@@ -2776,23 +2798,23 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     // audio or subtitle block stretch a title past its last picture. The main stream is still read
     // here so an audio only mux, which has no primary video at all, keeps the length it always had.
     // With a single video track, which is every ordinary mux, this is the same stream as before.
-    if (streamInfo.m_definesDuration || avPacket.stream_index == m_mainStreamIndex)
+    if (streamInfo.m_definesDuration || avPacket.trackNo == m_mainStreamIndex)
     {
-        if (avPacket.duration > 0)
-            *m_lastPts.rbegin() = FFMAX(*m_lastPts.rbegin(), avPacket.pts + avPacket.duration);
+        if (avPacket.shownDuration > 0)
+            *m_lastPts.rbegin() = largerOf(*m_lastPts.rbegin(), avPacket.presentTime + avPacket.shownDuration);
         else
-            *m_lastPts.rbegin() = FFMAX(*m_lastPts.rbegin(), avPacket.pts);
+            *m_lastPts.rbegin() = largerOf(*m_lastPts.rbegin(), avPacket.presentTime);
     }
-    if (m_firstPts[m_firstPts.size() - 1] == -1 /*|| avPacket.pts < m_firstPts[m_firstPts.size()-1]*/)
+    if (m_firstPts[m_firstPts.size() - 1] == -1 /*|| avPacket.presentTime < m_firstPts[m_firstPts.size()-1]*/)
     {
         if (m_firstPts[m_firstPts.size() - 1] == -1)
         {
-            m_curFileStartPts = avPacket.pts;
+            m_curFileStartPts = avPacket.presentTime;
             // The clock starts --vbv-len before the first decoding time. It started that long before the first
             // presentation time, but video with B frames is decoded earlier than it is shown: with a small --vbv-len
             // the first decoding times came before the clock, and those pictures were late. Every PCR moves back by
             // that shift; the presentation and decoding times stay as they were.
-            const int64_t firstDtsShift = internalClockToPts(avPacket.dts);
+            const int64_t firstDtsShift = internalClockToPts(avPacket.decodeTime);
             // ** NO DECODING TIME BELOW 0. ** With a start time below the lead of the B pictures (a plain .ts, whose
             // start can be as low as 0), the first decoding times came before 0 and were written wrapped, 26.5 hours
             // late. The start is raised by that lead, as for a timeshift that starts a track before the mux
@@ -2836,7 +2858,7 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
             m_prevM2TSPCR = (m_fixed_pcr_offset - 100) *
                             300;  // add a little extra delta (100) to prevent 0 bitrate for first several packets
         }
-        m_firstPts[m_firstPts.size() - 1] = avPacket.pts;
+        m_firstPts[m_firstPts.size() - 1] = avPacket.presentTime;
     }
 
     if (m_pcr_delta == -1)
@@ -2855,11 +2877,11 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     }
 
     if (m_minDts == -1)
-        m_minDts = avPacket.dts;
+        m_minDts = avPacket.decodeTime;
 
-    auto newPCR = (avPacket.dts - m_minDts) / INT_FREQ_TO_TS_FREQ + m_fixed_pcr_offset;
+    auto newPCR = (avPacket.decodeTime - m_minDts) / INT_FREQ_TO_TS_FREQ + m_fixed_pcr_offset;
     m_saDtsClock = newPCR;
-    m_saMuxDts = internalClockToPts(avPacket.dts) + m_timeOffset;
+    m_saMuxDts = internalClockToPts(avPacket.decodeTime) + m_timeOffset;
     if (m_lastPCR == -1)
     {
         writePATPMT(newPCR, true);
@@ -2867,13 +2889,13 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     }
 
     bool newPES = false;
-    if (avPacket.dts != streamInfo.m_dts || avPacket.pts != streamInfo.m_pts || tsIndex != m_lastTSIndex ||
-        avPacket.flags & AVPacket::FORCE_NEW_FRAME)
+    if (avPacket.decodeTime != streamInfo.m_dts || avPacket.presentTime != streamInfo.m_pts || tsIndex != m_lastTSIndex ||
+        avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME)
     {
         writePESPacket();
         newPES = true;
-        if (streamInfo.m_dts != static_cast<int64_t>(ULLONG_MAX) && avPacket.dts > streamInfo.m_dts)
-            streamInfo.m_dtsStep = avPacket.dts - streamInfo.m_dts;
+        if (streamInfo.m_dts != static_cast<int64_t>(ULLONG_MAX) && avPacket.decodeTime > streamInfo.m_dts)
+            streamInfo.m_dtsStep = avPacket.decodeTime - streamInfo.m_dts;
         if (m_sendAhead)
             sendAheadAdvance(m_saMuxDts);
     }
@@ -2896,7 +2918,7 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     // packet before, and the jump itself gets no null packets. The warning said "0.0 hours" when the week had been used
     // up by many short gaps; it says so now.
     if (newPES && m_lastPCR != -1 && !m_inplacePending &&
-        (m_interliaveBlockSize == 0 || avPacket.stream_index == m_mainStreamIndex))
+        (m_interliaveBlockSize == 0 || avPacket.trackNo == m_mainStreamIndex))
     {
         constexpr int64_t PCR_FILL_STEP = PCR_MAX_INTERVAL - PCR_MAX_INTERVAL / 10;
         const int64_t gap = newPCR - m_lastPCR;
@@ -2944,23 +2966,23 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
     if (m_cbrBitrate != -1 && m_lastPCR != -1)
     {
         const auto cbrPCR = cbrClock();
-        newPCR = FFMAX(newPCR, cbrPCR);
+        newPCR = largerOf(newPCR, cbrPCR);
     }
 
     if (newPES && m_canSwithBlock && isSplitPoint(avPacket))
     {
-        finishFileBlock(avPacket.pts, newPCR, true);  // goto next file
+        finishFileBlock(avPacket.presentTime, newPCR, true);  // goto next file
     }
     else if (newPES && m_interliaveBlockSize > 0 && m_canSwithBlock &&
              (blockFull() || (m_sublingMuxer && m_sublingMuxer->blockFull())))
     {
-        finishFileBlock(avPacket.pts, newPCR, false);  // interleave SSIF here
+        finishFileBlock(avPacket.presentTime, newPCR, false);  // interleave SSIF here
     }
     else if (!(m_inplacePending && m_midPesPCR) &&
              (newPCR - m_lastPCR >= m_pcr_delta || (newPES && (m_cbrBitrate == -1 || m_maxBitrate != -1) &&
-                                                    newPCR > m_lastPCR && nextPCRChanceTooLate(tsIndex, avPacket.dts))))
+                                                    newPCR > m_lastPCR && nextPCRChanceTooLate(tsIndex, avPacket.decodeTime))))
     {
-        if (m_interliaveBlockSize == 0 || avPacket.stream_index == m_mainStreamIndex)
+        if (m_interliaveBlockSize == 0 || avPacket.trackNo == m_mainStreamIndex)
         {
             if (m_inplacePending)
             {
@@ -2990,8 +3012,8 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
         }
     }
 
-    streamInfo.m_pts = avPacket.pts;
-    streamInfo.m_dts = avPacket.dts;
+    streamInfo.m_pts = avPacket.presentTime;
+    streamInfo.m_dts = avPacket.decodeTime;
     uint8_t pesStreamID = m_pesType[tsIndex];
     if (pesStreamID <= SYSTEM_START_CODE)
     {
@@ -3005,12 +3027,12 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
         reportFrame(avPacket, tsIndex, newPCR, newPES);
     addData(pesStreamID, tsIndex, avPacket);
 
-    if (avPacket.duration > 0)
-        m_endStreamDTS = avPacket.dts + avPacket.duration;
+    if (avPacket.shownDuration > 0)
+        m_endStreamDTS = avPacket.decodeTime + avPacket.shownDuration;
     else if (streamInfo.m_mpegReader)
-        m_endStreamDTS = avPacket.dts + static_cast<int64_t>(INTERNAL_PTS_FREQ / streamInfo.m_mpegReader->getFPS());
+        m_endStreamDTS = avPacket.decodeTime + static_cast<int64_t>(INTERNAL_PTS_FREQ / streamInfo.m_mpegReader->getFPS());
     else
-        m_endStreamDTS = avPacket.dts;
+        m_endStreamDTS = avPacket.decodeTime;
 
     return true;
 }
@@ -3018,16 +3040,16 @@ bool TSMuxer::muxPacket(AVPacket& avPacket)
 // A line of the frames file of the report (--report-frames) for each PES: begun before its data, so the packet count
 // is that of its first packet, in the output file of the split it goes to, and written when the next PES begins, with
 // the bytes of all its packets (a picture comes in several)
-void TSMuxer::reportFrame(const AVPacket& avPacket, const int pid, const int64_t clock, const bool newPES)
+void TSMuxer::reportFrame(const MediaPacket& avPacket, const int pid, const int64_t clock, const bool newPES)
 {
     if (!newPES)
     {
-        m_reportFrameBytes += avPacket.size;
+        m_reportFrameBytes += avPacket.payloadSize;
         return;
     }
     flushReportFrame();
-    const int64_t pts = internalClockToPts(avPacket.pts) + m_timeOffset;
-    const int64_t dts = internalClockToPts(avPacket.dts) + m_timeOffset;
+    const int64_t pts = internalClockToPts(avPacket.presentTime) + m_timeOffset;
+    const int64_t dts = internalClockToPts(avPacket.decodeTime) + m_timeOffset;
     const double time = diagReport::frameTime(pts);
     if (!diagReport::framesWanted(time))
         return;
@@ -3037,12 +3059,12 @@ void TSMuxer::reportFrame(const AVPacket& avPacket, const int pid, const int64_t
         codec = info->second.m_codecReader->getCodecInfo().displayName;
     std::ostringstream head;
     head << "pes	" << m_muxedPacketCnt.size() << '	' << m_muxedPacketCnt[m_muxedPacketCnt.size() - 1]
-         << '	' << pid << '	' << codec << '	' << ((avPacket.flags & AVPacket::IS_IFRAME) ? "key" : "") << '	' << pts
+         << '	' << pid << '	' << codec << '	' << ((avPacket.packetFlags & MediaPacket::IS_IFRAME) ? "key" : "") << '	' << pts
          << '	' << dts << '	' << doubleToStr(time, 6) << '	';
     m_reportFrameHead = head.str();
     m_reportFrameTail = '	' + std::to_string(m_lastPCR) + '	' +
                         doubleToStr(static_cast<double>(dts - clock) / 90.0, 3) + "			";
-    m_reportFrameBytes = avPacket.size;
+    m_reportFrameBytes = avPacket.payloadSize;
 }
 
 void TSMuxer::flushReportFrame()
@@ -3496,7 +3518,7 @@ void TSMuxer::writeOutBuffer()
         else if (m_owner->isAsyncMode())
         {
             // the remainder can exceed one block right after an in-place PES finalized
-            const int newCap = FFMAX(m_writeBlockSize, m_outBufLen - toFileLen) + 1024;
+            const int newCap = largerOf(m_writeBlockSize, m_outBufLen - toFileLen) + 1024;
             const auto newBuf = new uint8_t[newCap];
             memcpy(newBuf, m_outBuf + toFileLen, m_outBufLen - toFileLen);
             m_outBufCapacity = newCap;
@@ -3874,7 +3896,7 @@ void TSMuxer::alignPTS(TSMuxer* otherMuxer)
 {
     if (!m_lastPts.empty() && !otherMuxer->m_lastPts.empty())
     {
-        const int64_t minPTS = FFMIN(*m_lastPts.rbegin(), *otherMuxer->m_lastPts.rbegin());
+        const int64_t minPTS = smallerOf(*m_lastPts.rbegin(), *otherMuxer->m_lastPts.rbegin());
         *m_lastPts.rbegin() = minPTS;
         *otherMuxer->m_lastPts.rbegin() = minPTS;
     }

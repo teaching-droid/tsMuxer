@@ -32,7 +32,7 @@ class AACStreamReader final : public SimplePacketizerReader, public AACCodec
     double getFrameDuration() override { return static_cast<double>(m_samples) * INTERNAL_PTS_FREQ / m_sample_rate; }
     const CodecInfo& getCodecInfo() override { return aacCodecInfo; }
     const std::string getStreamInfo() override;
-    void adjustFrame(AVPacket& avPacket) override;
+    void adjustFrame(MediaPacket& avPacket) override;
 
    public:
     // Matroska writes the frames without their header and the layout once, in CodecPrivate (matroskaMuxer.cpp)

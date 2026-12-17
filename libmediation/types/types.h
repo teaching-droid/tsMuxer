@@ -196,6 +196,10 @@ std::vector<wchar_t> toWide(const char*, int sz = -1);
 std::vector<wchar_t> toWide(const std::string&);
 std::string windowsPath(const std::string&);
 std::string toUtf8(const wchar_t*);
+// A UTF-8 name in UTF-16, without a closing zero
+std::wstring wideName(const std::string& utf8);
+// Whether two names are one file name to Windows: capitals and small letters of any script count as the same
+bool sameFileName(const std::wstring& a, const std::wstring& b);
 #endif
 
 // The system's words for an error, in UTF-8. On Windows the library gives them in the system's own code page where

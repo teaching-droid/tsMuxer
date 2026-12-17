@@ -4,6 +4,7 @@
 
 #include <fs/systemlog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -133,6 +134,7 @@ int HEVCStreamReader::repeatHdrSeiAtIrap(uint8_t* slicePos)
 
     memmove(at + need, at, m_bufEnd - at);
     m_bufEnd += need;
+    movedInBuffer(at, need);
 
     uint8_t* w = at;
     for (int pass = 0; pass < 2; ++pass)
@@ -171,7 +173,10 @@ HEVCStreamReader::~HEVCStreamReader()
 void HEVCStreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
 {
     if (data.fps > 0.0 && m_fps == 0.0)
+    {
         setFPS(data.fps);
+        m_rateFromProbe = true;
+    }
     // Restore what the probe found. Only ever turn these ON: the probe saw more of the stream
     // than the muxer has by header-writing time, so its answer is the better one, but a flag the
     // muxer has already set for itself must not be cleared.
@@ -336,7 +341,10 @@ CheckStreamRez HEVCStreamReader::checkStream(uint8_t* buffer, const int len)
                 // during actual muxing in intDecodeNAL().
                 const double fps = correctFps(m_vps->getFPS());
                 if (fps > 0.0 && m_fps == 0.0)
+                {
                     setFPS(fps);
+                    m_rateFromProbe = true;
+                }
             }
             break;
         }
@@ -350,7 +358,10 @@ CheckStreamRez HEVCStreamReader::checkStream(uint8_t* buffer, const int len)
             m_spsPpsFound = true;
             const double fps = correctFps(getStreamFPS(m_sps));
             if (fps > 0.0 && m_fps == 0.0)
+            {
                 setFPS(fps);
+                m_rateFromProbe = true;
+            }
             break;
         }
         case HevcUnit::NalType::PPS:
@@ -412,7 +423,7 @@ CheckStreamRez HEVCStreamReader::checkStream(uint8_t* buffer, const int len)
         else if (isSlice(nalType) && ((nal[2] & 0x80) || auOpen))
         {
             auOpen = false;
-            m_slice->decodeBuffer(nal, FFMIN(nal + MAX_SLICE_HEADER, nextNal));
+            m_slice->decodeBuffer(nal, smallerOf(nal + MAX_SLICE_HEADER, nextNal));
             int r = m_slice->deserialize(m_sps, m_pps);
             if (!(nal[2] & 0x80))
                 r = UNIT_DAMAGED;
@@ -472,6 +483,11 @@ CheckStreamRez HEVCStreamReader::checkStream(uint8_t* buffer, const int len)
         // emulation-prevention removal and ue(v) decoding. The tempting 4-bit field near the
         // start is vdr_rpu_profile, which distinguishes the profile family (4/5 from 7/8) and is
         // NOT the layer type, so using it labels a genuine minimal layer as full.
+        // ** HDR10+ IS NAMED IN THE LISTING. ** A stream with HDR10+ messages was listed with its Dolby Vision only,
+        // while the line of its output track and the list of titles name HDR10+. It is named in front of the Dolby
+        // Vision, which the base layer row of a dual layer track leaves out.
+        if (m_hdr->isHDR10plus)
+            rez.streamDescr += " HDR10+";
         if (m_hdr->isDVRPU || m_hdr->isDVEL)
         {
             rez.streamDescr += " Dolby Vision";
@@ -590,7 +606,7 @@ int HEVCStreamReader::getTSDescriptor(uint8_t* dstBuff, const bool blurayMode, c
 
             if (nalType == HevcUnit::NalType::SPS)
             {
-                const int toDecode = FFMIN(sizeof(tmpBuffer) - 8, (unsigned)(nextNal - nal));
+                const int toDecode = smallerOf(sizeof(tmpBuffer) - 8, (unsigned)(nextNal - nal));
                 NALUnit::decodeNAL(nal, nal + toDecode, tmpBuffer, sizeof(tmpBuffer));
                 break;
             }
@@ -987,7 +1003,45 @@ void HEVCStreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* ne
     // left exactly as it came in.
     if (!rewritten)
         return;
+    writeUnitBack(unit, buff, nextNal);
+}
 
+bool HEVCStreamReader::addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int)
+{
+    // the SPS of the base layer only: the VPS, the units of another layer and a Dolby Vision enhancement layer
+    // stream (its RPU names an enhancement layer that is not in this stream) are left as they are
+    m_vpsSizeDiff = 0;
+    if (nalUnit != m_sps || m_sps == nullptr || m_sps->nuh_layer_id != 0)
+        return false;
+    // only fps= of the line or the rate of the container is written: a rate the stream gives in a later part, taken
+    // before the stream was read, is not
+    if (m_rateFromProbe)
+        return false;
+    if (m_dvRpuElPresent == 1 && !(m_hdr && m_hdr->isDVEL))
+        return false;
+    // the rate of the container is not written into a stream whose pictures are fields
+    if (m_fpsFromContainer && m_sps->field_seq_flag)
+        return false;
+    if (!m_sps->addTimingInfo(m_fps))
+        return false;
+    // The timing makes the SPS longer. Where the read buffer has no room for it, this SPS is left as it is: the stream
+    // is muxed as it was before the rate was written into it
+    if (!writeUnitBack(m_sps, buff, nextNal, true))
+    {
+        if (!m_noRoomSaid)
+            LTRACE(LT_WARN, 2,
+                   "Warning: HEVC stream (track " << m_streamIndex << "): SPS were left without the frame rate "
+                                                  << m_fps << " where the read buffer had no room for the "
+                                                     "longer parameter set. The times of the pictures are not "
+                                                     "changed by it.");
+        m_noRoomSaid = true;
+        return false;
+    }
+    return true;
+}
+
+bool HEVCStreamReader::writeUnitBack(const HevcUnit* unit, uint8_t* buff, uint8_t* nextNal, const bool leaveIfNoRoom)
+{
     const int oldNalSize = static_cast<int>(nextNal - buff);
     auto tmpBuffer = std::make_unique<uint8_t[]>(unit->nalBufferLen() + 16);
     const int newSpsLen = unit->serializeBuffer(tmpBuffer.get(), tmpBuffer.get() + unit->nalBufferLen() + 16);
@@ -997,12 +1051,57 @@ void HEVCStreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* ne
     if (m_bufEnd && newSpsLen != oldNalSize)
     {
         m_vpsSizeDiff = newSpsLen - oldNalSize;
+        if (m_bufEnd + m_vpsSizeDiff > m_tmpBuffer + m_tmpBufferSize && leaveIfNoRoom)
+        {
+            m_vpsSizeDiff = 0;
+            return false;
+        }
         if (m_bufEnd + m_vpsSizeDiff > m_tmpBuffer + m_tmpBufferSize)
-            THROW(ERR_SOURCE, "Not enough buffer")
+            THROW(ERR_SOURCE, "Track " << m_streamIndex
+                                       << ": its HEVC parameter set could not be written again with the frame rate: "
+                                          "the stream data around it could not be rewritten, as the read buffer has "
+                                          "no room for the longer parameter set.")
         memmove(nextNal + m_vpsSizeDiff, nextNal, m_bufEnd - nextNal);
         m_bufEnd += m_vpsSizeDiff;
+        movedInBuffer(nextNal, m_vpsSizeDiff);
     }
     memcpy(buff, tmpBuffer.get(), newSpsLen);
+    if (unit == m_sps && !spsWrittenAt(buff))
+        m_spsWrittenAt.push_back(buff);
+    return true;
+}
+
+// An SPS is told as one the mux wrote by its place in the read buffer, not by its bytes: a later part of a join can
+// hold an SPS with the very bytes the mux wrote (the same encode given that rate before), and it is a new SPS
+bool HEVCStreamReader::spsWrittenAt(const uint8_t* at) const
+{
+    return std::find(m_spsWrittenAt.begin(), m_spsWrittenAt.end(), at) != m_spsWrittenAt.end();
+}
+
+void HEVCStreamReader::movedInBuffer(const uint8_t* from, const std::ptrdiff_t diff)
+{
+    for (auto& at : m_spsWrittenAt)
+        if (at >= from)
+            at += diff;
+}
+
+void HEVCStreamReader::onMoveBuffer(const std::ptrdiff_t delta)
+{
+    MPEGStreamReader::onMoveBuffer(delta);
+    for (auto& at : m_spsWrittenAt)
+        at += delta;
+}
+
+// the data from offset on goes to the front of the buffer; what lies before it is gone
+void HEVCStreamReader::onShiftBuffer(const int offset)
+{
+    MPEGStreamReader::onShiftBuffer(offset);
+    const uint8_t* kept = m_tmpBuffer + offset;
+    m_spsWrittenAt.erase(std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(),
+                                        [kept](const uint8_t* at) { return at < kept; }),
+                         m_spsWrittenAt.end());
+    for (auto& at : m_spsWrittenAt)
+        at -= offset;
 }
 
 // Both return the DISPLAYED size, i.e. the coded size minus the conformance window, which is what
@@ -1114,12 +1213,15 @@ void HEVCStreamReader::refuseMultiLayer() const
 
 // A disc clip has one picture size. A stream whose size changes inside it (1080p, then 720p) went onto a disc as one
 // clip with the first size in its clip information, without a word. Said once, for a disc only.
-void HEVCStreamReader::warnSizeChangeOnDisc()
+void HEVCStreamReader::warnSizeChangeOnDisc(const uint8_t* at)
 {
     // ** A CHANGE OF THE FRAME RATE, IN EVERY OUTPUT. ** A join of files of different rates (1080p at 24 and at 25 fps)
     // is one stream to the reader, which times all its pictures at one rate: the part after the change played at the
     // wrong speed, out of step with its sound, and the job said it was successful. Said once; a demux writes no times.
-    if (const double fps = m_sps ? m_sps->getFPS() : 0; fps > 0)
+    // An SPS the mux wrote with the rate, read again where it lies (the unit is read again when more data comes), is
+    // no change of the stream's rate: its rate as it came was taken already. Any other SPS is taken, also where its
+    // own rate is that of fps=, or its bytes are those of one the mux wrote.
+    if (const double fps = m_sps ? m_sps->getFPS() : 0; fps > 0 && !spsWrittenAt(at))
     {
         if (m_firstSpsFps == 0)
             m_firstSpsFps = fps;
@@ -1163,6 +1265,10 @@ std::string HEVCStreamReader::emptyTrackReason() const
         return "The stream is HEVC, but it has no video parameter set (VPS), which an HEVC stream carries before its "
                "first picture, so not one picture could be written. The file is damaged or was cut out of a stream "
                "without its parameter sets; take the stream again from its source.";
+    // Pictures came and were left out, none after parameter sets (passPictureLeftOut)
+    if (m_picturesLeftOutBeforeSets > 0)
+        return missingSetsText("HEVC",
+                               {{"VPS", m_vps == nullptr}, {"SPS", m_sps == nullptr}, {"PPS", m_pps == nullptr}});
     return {};
 }
 
@@ -1335,7 +1441,7 @@ void HEVCStreamReader::incTimings()
                                "pictures after them keep their place in time.");
         m_picturesLeftOutBeforeSets = 0;
     }
-    if (StreamReport::wanted && m_reportNalType >= 0)
+    if (StreamReport::counts && m_reportNalType >= 0)
     {
         // slice_type: B 0, P 1, I 2. A picture whose slice header could not be read counts as a P picture. A group
         // begins at an IDR picture (closed) and at a CRA or BLA picture (open). Below the random access pictures an
@@ -1397,7 +1503,7 @@ void HEVCStreamReader::incTimings()
     // pictures shown before the start come on top of them, for the whole stream (periodStart).
     if (delta > m_frameDepth)
     {
-        m_frameDepth = FFMIN(16 + m_shownBeforeStart, delta);
+        m_frameDepth = smallerOf(16 + m_shownBeforeStart, delta);
         LTRACE(LT_INFO, 2,
                "B-pyramid level " << m_frameDepth - 1 << " detected. Shift DTS to " << m_frameDepth << " frames");
     }
@@ -1422,7 +1528,7 @@ int HEVCStreamReader::picturesShownBeforeFirst(uint8_t* nal, uint8_t* end) const
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof)
             return -1;
-        slice.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        slice.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (slice.deserialize(m_sps, m_pps) != 0)
             return leading;
         int diff = static_cast<int>(slice.pic_order_cnt_lsb) - firstLsb;
@@ -1453,7 +1559,7 @@ int HEVCStreamReader::placesOfLeadingPictures(uint8_t* nal, uint8_t* end) const
         uint8_t* next = NALUnit::findNALWithStartCode(nal, end, true);
         if (next == end && !m_eof)
             return -1;
-        slice.decodeBuffer(nal, FFMIN(nal + MAX_SLICE_HEADER, next));
+        slice.decodeBuffer(nal, smallerOf(nal + MAX_SLICE_HEADER, next));
         if (slice.deserialize(m_sps, m_pps) != 0)
             return 0;
         irapLsb = static_cast<int>(slice.pic_order_cnt_lsb);
@@ -1469,7 +1575,7 @@ int HEVCStreamReader::placesOfLeadingPictures(uint8_t* nal, uint8_t* end) const
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof && cur - nal < MAX_AHEAD)
             return -1;
-        slice.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        slice.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (slice.deserialize(m_sps, m_pps) != 0)
             return places;
         int diff = static_cast<int>(slice.pic_order_cnt_lsb) - irapLsb;
@@ -1506,7 +1612,7 @@ int HEVCStreamReader::depthOfPeriod(uint8_t* nal, uint8_t* end, const int firstL
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof && cur - nal < MAX_AHEAD)
             return -1;
-        slice.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        slice.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (slice.deserialize(m_sps, m_pps) != 0)
             return depth;
         int diff = static_cast<int>(slice.pic_order_cnt_lsb) - prevLsb;
@@ -1654,7 +1760,7 @@ int HEVCStreamReader::orderShiftAhead(uint8_t* nal, uint8_t* end) const
         uint8_t* next = NALUnit::findNALWithStartCode(cur, end, true);
         if (next == end && !m_eof && cur - nal < MAX_AHEAD)
             return -1;
-        slice.decodeBuffer(cur, FFMIN(cur + MAX_SLICE_HEADER, next));
+        slice.decodeBuffer(cur, smallerOf(cur + MAX_SLICE_HEADER, next));
         if (slice.deserialize(m_sps, m_pps) != 0)
             return 0;  // a header that cannot be read tells nothing: as before
         const int lsb = static_cast<int>(slice.pic_order_cnt_lsb);
@@ -2022,7 +2128,7 @@ int HEVCStreamReader::intDecodeNAL(uint8_t* buff)
                     const uint8_t* headerEnd = nextNal;
                     if (nextNal < m_bufEnd)
                         headerEnd = nextNal[-4] == 0 ? nextNal - 4 : nextNal - 3;
-                    m_slice->decodeBuffer(curPos, FFMIN(curPos + MAX_SLICE_HEADER, headerEnd));
+                    m_slice->decodeBuffer(curPos, smallerOf(curPos + MAX_SLICE_HEADER, headerEnd));
                     const int taken = firstSliceFlag ? m_slice->deserialize(m_sps, m_pps) : UNIT_DAMAGED;
                     if (taken == 0 || taken == UNIT_DAMAGED)
                     {
@@ -2039,7 +2145,7 @@ int HEVCStreamReader::intDecodeNAL(uint8_t* buff)
                     sliceEnd = nextNal[-4] == 0 ? nextNal - 4 : nextNal - 3;
                 m_pictureByte = byteOf(curPos);
                 m_pictureIrap = nalType >= HevcUnit::NalType::BLA_W_LP && nalType <= HevcUnit::NalType::RSV_IRAP_VCL23;
-                m_slice->decodeBuffer(curPos, FFMIN(curPos + MAX_SLICE_HEADER, sliceEnd));
+                m_slice->decodeBuffer(curPos, smallerOf(curPos + MAX_SLICE_HEADER, sliceEnd));
                 rez = m_slice->deserialize(m_sps, m_pps);
                 if (!firstSliceFlag)
                     rez = UNIT_DAMAGED;  // its own order is not to be trusted: a dependent segment carries none
@@ -2216,7 +2322,7 @@ int HEVCStreamReader::intDecodeNAL(uint8_t* buff)
                 if (rez)
                     return rez;
                 noteSampleAspectRatio(m_sps->sar);
-                warnSizeChangeOnDisc();
+                warnSizeChangeOnDisc(curPos);
                 setsInAu |= 2;
                 m_setsRead |= 2;
                 m_spsPpsFound = setsInAu == 7;
@@ -2338,23 +2444,23 @@ static bool laterOwnDelimiter(uint8_t* auStart, uint8_t* end)
     return false;
 }
 
-int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                         PriorityDataInfo* priorityData)
 {
     uint8_t* curPos = dstBuffer;
     bool audFound = false;
 
-    if (avPacket.size > 4 && avPacket.size < dstEnd - dstBuffer)
+    if (avPacket.payloadSize > 4 && avPacket.payloadSize < dstEnd - dstBuffer)
     {
-        const int offset = avPacket.data[2] == 1 ? 3 : 4;
-        const auto nalType = static_cast<HevcUnit::NalType>((avPacket.data[offset] >> 1) & 0x3f);
+        const int offset = avPacket.payload[2] == 1 ? 3 : 4;
+        const auto nalType = static_cast<HevcUnit::NalType>((avPacket.payload[offset] >> 1) & 0x3f);
         if (nalType == HevcUnit::NalType::AUD)
         {
             // place delimiter at first place
-            memcpy(curPos, avPacket.data, avPacket.size);
-            curPos += avPacket.size;
-            avPacket.size = 0;
-            avPacket.data = nullptr;
+            memcpy(curPos, avPacket.payload, avPacket.payloadSize);
+            curPos += avPacket.payloadSize;
+            avPacket.payloadSize = 0;
+            avPacket.payload = nullptr;
             audFound = true;
         }
     }
@@ -2378,7 +2484,7 @@ int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
         // own delimiter (VPS SPS PPS AUD CRA). A delimiter was written here as well, and every key picture had two: the
         // second began an access unit of the parameter sets alone. The delimiter stays here, first in the access unit
         // as a delimiter must be, and the stream's own after the parameter sets is left out (skipNal).
-        if (avPacket.data >= m_buffer && avPacket.data < m_bufEnd && laterOwnDelimiter(avPacket.data, m_bufEnd))
+        if (avPacket.payload >= m_buffer && avPacket.payload < m_bufEnd && laterOwnDelimiter(avPacket.payload, m_bufEnd))
             m_skipSourceAud = true;
         else if (!m_audInsertReported)
         {
@@ -2401,11 +2507,11 @@ int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVP
     // from one had them only at its first picture: started anywhere else, not one picture decoded. A disc repeats
     // them at every IRAP, as H.264 on a disc already gets them (muxerManager.cpp, setH264SPSCont). An access unit that
     // carries all three of its own is left exactly as it is (intDecodeNAL, setsInAu).
-    const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.flags & AVPacket::IS_IFRAME);
-    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.flags & AVPacket::IS_SPS_PPS_IN_GOP);
+    const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.packetFlags & MediaPacket::IS_IFRAME);
+    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
     if (needInsSpsPps)
     {
-        avPacket.flags |= AVPacket::IS_SPS_PPS_IN_GOP;
+        avPacket.packetFlags |= MediaPacket::IS_SPS_PPS_IN_GOP;
 
         curPos = writeBuffer(m_vpsBuffer, curPos, dstEnd);
         curPos = writeBuffer(m_spsBuffer, curPos, dstEnd);

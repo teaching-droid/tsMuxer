@@ -116,6 +116,10 @@ class NALUnit
     static void write_byte_align_bits(BitStreamWriter& writer);
 
     static int calcNalLenInBits(const uint8_t* nalBuffer, const uint8_t* end);  // for NAL with rbspTrailingBits only
+    // The unescaped unit with skipBits bits at bitPos replaced by the given fields (bit count, value), its trailing
+    // bits written again; empty where the unit does not end in its trailing bits or bitPos lies past its end
+    static std::vector<uint8_t> spliceBits(const uint8_t* nalBuffer, int nalBufferLen, int bitPos, int skipBits,
+                                           const std::vector<std::pair<int, unsigned>>& fields);
 
    protected:
     // GetBitContext getBitContext;
@@ -206,6 +210,7 @@ class SPSUnit final : public NALUnit
     int fixed_frame_rate_flag;
     int num_units_in_tick_bit_pos;
     int pic_struct_present_flag;
+    int num_reorder_frames = -1;  // of the VUI (bitstream_restriction); -1 where it is not given
     unsigned frame_crop_left_offset;
     unsigned frame_crop_right_offset;
     unsigned frame_crop_top_offset;
@@ -261,6 +266,8 @@ class SPSUnit final : public NALUnit
     }
     [[nodiscard]] double getFPS() const;
     void setFps(double fps);
+    // Timing for fps written into an SPS that has none: into its VUI, or a VUI that holds the timing only
+    bool addTimingInfo(double fps);
 
     SPSUnit();
     ~SPSUnit() override = default;
@@ -420,6 +427,7 @@ class SliceUnit final : public NALUnit
     struct FieldHeader
     {
         unsigned firstMb = 0;   // first_mb_in_slice; the rest is read only where it is 0
+        unsigned plane = 0;     // colour_plane_id: a slice of plane 1 or 2 is a further slice of its picture
         unsigned ppsId = 0;     // pic_parameter_set_id
         unsigned frameNum = 0;  // frame_num
         bool field = false;     // field_pic_flag

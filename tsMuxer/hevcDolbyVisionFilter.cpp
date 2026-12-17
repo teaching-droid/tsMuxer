@@ -149,10 +149,10 @@ size_t HevcDolbyVisionFilter::wholePictures()
 
 int HevcDolbyVisionFilter::handOnWhole(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, const size_t size)
 {
-    AVPacket pictures;
-    pictures.data = m_pending.data();
-    pictures.size = static_cast<int32_t>(size);
-    pictures.pts = pictures.dts = AV_NOPTS_VALUE_INTERNAL;
+    MediaPacket pictures;
+    pictures.payload = m_pending.data();
+    pictures.payloadSize = static_cast<int32_t>(size);
+    pictures.presentTime = pictures.decodeTime = TIME_UNSET;
     struct WholeNow
     {
         bool& flag;
@@ -171,12 +171,12 @@ int HevcDolbyVisionFilter::handOnWhole(DemuxedData& demuxedData, const PIDSet& a
     return counted;
 }
 
-int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, AVPacket& avPacket)
+int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, MediaPacket& avPacket)
 {
     // pieces of a transport stream: gathered until they are whole pictures (setPieces)
     if (m_pieces && !m_wholeNow)
     {
-        m_pending.insert(m_pending.end(), avPacket.data, avPacket.data + avPacket.size);
+        m_pending.insert(m_pending.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
         const size_t whole = wholePictures();
         // No picture is this large: where no next picture is found in so much, the track is damaged past use, or it
         // is no HEVC. The pieces were gathered without an end.
@@ -194,14 +194,14 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
         m_firstDemuxCall = false;
     }
 
-    uint8_t* dataEnd = avPacket.data + avPacket.size;
+    uint8_t* dataEnd = avPacket.payload + avPacket.payloadSize;
     // What the track is, told by its first packet with a Dolby Vision NAL: a wrapped enhancement layer NAL makes it
     // a merged dual layer track; an RPU without one makes it single layer, whose second layer is made where a
     // picture for it was given (and which is refused below, as before, where none was).
     if (m_kind == Kind::undecided)
     {
         bool wrapped = false, rpu = false;
-        for (uint8_t* nal = NALUnit::findNextNAL(avPacket.data, dataEnd); nal < dataEnd;)
+        for (uint8_t* nal = NALUnit::findNextNAL(avPacket.payload, dataEnd); nal < dataEnd;)
         {
             if (dataEnd - nal >= 3)
             {
@@ -223,7 +223,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
         // layer.
         else if (!m_layerPicture.empty())
         {
-            for (uint8_t* nal = NALUnit::findNextNAL(avPacket.data, dataEnd); nal < dataEnd;)
+            for (uint8_t* nal = NALUnit::findNextNAL(avPacket.payload, dataEnd); nal < dataEnd;)
             {
                 uint8_t* next = NALUnit::findNALWithStartCode(nal, dataEnd, true);
                 const uint8_t* nalEnd = next;
@@ -238,7 +238,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
     if (m_kind == Kind::made)
         return demuxMade(demuxedData, avPacket);
 
-    uint8_t* curNal = NALUnit::findNextNAL(avPacket.data, dataEnd);
+    uint8_t* curNal = NALUnit::findNextNAL(avPacket.payload, dataEnd);
     int64_t discardSize = 0;
     int64_t handedOn = 0;
 
@@ -271,7 +271,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
                     // A profile 8.1 carrier. What travels inline is the CONVERTED RPU; the disc's
                     // own is in the attachment, found by this picture's timestamp.
                     const int64_t ms =
-                        avPacket.pts == AV_NOPTS_VALUE_INTERNAL ? -1 : avPacket.pts / INTERNAL_PTS_PER_MS;
+                        avPacket.presentTime == TIME_UNSET ? -1 : avPacket.presentTime / INTERNAL_PTS_PER_MS;
                     const int64_t entry = ms < 0 ? -1 : entryForPts(ms);
                     if (entry < 0)
                         THROW(ERR_SOURCE,
@@ -331,7 +331,7 @@ int HevcDolbyVisionFilter::demuxPacket(DemuxedData& demuxedData, const PIDSet& a
     // anywhere: a small file split into its two layers stopped with "the mux stopped before the source was finished"
     // at 97.8 percent, and with one layer at 95 percent, though every picture was muxed. The difference is handed to
     // the container to count as discarded. What is returned stays as it was, as the container reads by it.
-    const int counted = avPacket.size - static_cast<int>(discardSize);
+    const int counted = avPacket.payloadSize - static_cast<int>(discardSize);
     m_reframed += counted - handedOn;
     return counted;
 }
@@ -691,9 +691,9 @@ int64_t HevcDolbyVisionFilter::handOnSlots(DemuxedData& demuxedData, const size_
     return handedOn;
 }
 
-int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacket)
+int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, MediaPacket& avPacket)
 {
-    uint8_t* dataEnd = avPacket.data + avPacket.size;
+    uint8_t* dataEnd = avPacket.payload + avPacket.payloadSize;
     int64_t discardSize = 0;
     int64_t handedOn = 0;
     // ** AN RPU WITHOUT A PICTURE GOES NOWHERE. ** An RPU follows the slices of its picture. One in front of the
@@ -701,7 +701,7 @@ int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacke
     // the layer of its own: one picture too many, and every RPU after it one picture late.
     // m_currentQueued: a picture began in this packet, is in the queue, and nothing of a next one has come
     m_currentQueued = false;
-    for (uint8_t* curNal = NALUnit::findNextNAL(avPacket.data, dataEnd); curNal < dataEnd;)
+    for (uint8_t* curNal = NALUnit::findNextNAL(avPacket.payload, dataEnd); curNal < dataEnd;)
     {
         uint8_t* nextNal = NALUnit::findNALWithStartCode(curNal, dataEnd, true);
         uint8_t* nalEnd = nextNal;
@@ -751,7 +751,7 @@ int HevcDolbyVisionFilter::demuxMade(DemuxedData& demuxedData, AVPacket& avPacke
     handedOn += handOnSlots(demuxedData, HELD_SLOTS);
     ++m_packets;
     // the count of what was read stays whole, as in demuxPacket: the difference goes to the container
-    const int counted = avPacket.size - static_cast<int>(discardSize);
+    const int counted = avPacket.payloadSize - static_cast<int>(discardSize);
     m_reframed += counted - handedOn;
     return counted;
 }

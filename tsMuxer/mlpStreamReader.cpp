@@ -29,6 +29,21 @@ void MLPStreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
         m_bitrate = data.bitrate;
 }
 
+// ** THE TAGS THAT END THE TRACK ARE NOT TRUEHD. ** From a transport stream, an M2TS or a Matroska file the chain of
+// tags behind the last access unit (ID3v1, APE) comes to the reader with the units, and a unit that the end of the
+// data cuts off cannot be told from a whole one whose rest is tag bytes. A unit that reaches into a chain of tags at
+// the end of the data given, or into one that begins in it and that the end of a read block cuts, waits for what comes
+// next (decodeFrame), and where the data ends there, the chain is cut off the last block (cutEndTags): the track comes
+// out as from the file of the codec alone, whose tags are cut off before it is read. Where there is no such chain,
+// nothing waits: the units at the end of a block are sent at once (at the end of a file of a join, or in front of a
+// pause of the track, the next block can come much later).
+void MLPStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bool lastBlock)
+{
+    SimplePacketizerReader::setBuffer(data, dataLen, lastBlock);
+    if (lastBlock)
+        cutEndTags();
+}
+
 int MLPStreamReader::getHeaderLen() { return MLP_HEADER_LEN; }
 
 const std::string MLPStreamReader::getStreamInfo()
@@ -75,7 +90,37 @@ static int coreFrameSize(const uint8_t* buf)
     return (kbps * 320 / 147 + (frmsizecod & 1)) * 2;  // 44.1 kHz, in 16-bit words, the odd codes one word longer
 }
 
+// The length of the AC-3 core frame or the access unit that begins at p, where its header is whole and good: a major
+// sync, or the parity of a minor sync. 0 where none begins there (the walk over the units in beforeTagsGiven).
+// -1 where the walk cannot tell a unit (MLPCodec::walkUnit).
+int64_t MLPStreamReader::unitLength(const uint8_t* const p, const uint8_t* const end) const
+{
+    if (end - p < MLP_FULL_HEADER_LEN)
+        return 0;
+    const int core = coreFrameSize(p);
+    if (core > 0)
+        return core;
+    return m_walkSync.walkUnit(p, end, m_substreams, true);
+}
+
 int MLPStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes)
+{
+    // Only a unit whole in front of a chain of tags at the end of the data given, or of one that the end of that data
+    // cuts, is taken before the last block (see setBuffer); no more than a read block waits
+    uint8_t* const tags = m_lastBlock || end - buff > DEFAULT_FILE_BLOCK_SIZE ? end : beforeTagsGiven(buff, end);
+    if (tags < end)
+    {
+        const int rez = decodeUnit(buff, tags, skipBytes, skipBeforeBytes);
+        if (rez > 0 && rez + skipBytes + skipBeforeBytes <= tags - buff)
+            return rez;
+        skipBytes = 0;
+        skipBeforeBytes = 0;
+        return NOT_ENOUGH_BUFFER;
+    }
+    return decodeUnit(buff, end, skipBytes, skipBeforeBytes);
+}
+
+int MLPStreamReader::decodeUnit(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes)
 {
     skipBytes = 0;
     skipBeforeBytes = 0;
@@ -214,11 +259,27 @@ uint8_t* MLPStreamReader::findFrame(uint8_t* buff, uint8_t* end)
     return frame;
 }
 
-int MLPStreamReader::readPacket(AVPacket& avPacket)
+// ** THE COUNT OF SAMPLES FOLLOWS THE RATE. ** The units are timed by a count of samples (m_totalTHDSamples), turned
+// into time at the rate of the last major sync read (m_samplerate). A later file of a join at another rate changed
+// that rate, and the samples counted at the first rate were then read at the new one: a later file at 48 kHz behind
+// 96 kHz came as late again as the file before it was long (three times as late behind 192 kHz), one at 96 kHz
+// behind 48 kHz came early, over the sound before it. The count is turned to the new rate where it changes, so the
+// time it stands for stays the same.
+void MLPStreamReader::countAtRate()
+{
+    if (m_samplerate <= 0)
+        return;
+    if (m_countRate > 0 && m_countRate != m_samplerate)
+        m_totalTHDSamples = llround(static_cast<double>(m_totalTHDSamples) * m_samplerate / m_countRate);
+    m_countRate = m_samplerate;
+}
+
+int MLPStreamReader::readPacket(MediaPacket& avPacket)
 {
     while (true)
     {
         const int rez = SimplePacketizerReader::readPacket(avPacket);
+        countAtRate();
         if (rez != 0)
             return rez;
 
@@ -238,7 +299,7 @@ int MLPStreamReader::readPacket(AVPacket& avPacket)
             }
         }
         // A major sync that is no access unit is stepped over with a packet of no data, which is no unit to count
-        if (avPacket.size == 0)
+        if (avPacket.payloadSize == 0)
             return 0;
         // A gap the source asks for (addTimeGap) begins at the unit that comes at its time, within half a unit
         while (m_samplerate && !m_thdGaps.empty() &&
@@ -252,14 +313,14 @@ int MLPStreamReader::readPacket(AVPacket& avPacket)
         // m_samplerate stays 0 until a major sync decodes; a stream that never produces one
         // must not divide by it.
         if (m_samplerate)
-            avPacket.dts = avPacket.pts = samplesToInternal(m_totalTHDSamples, m_samplerate);
+            avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, m_samplerate);
 
         m_totalTHDSamples += m_samples;
         return 0;
     }
 }
 
-int MLPStreamReader::flushPacket(AVPacket& avPacket)
+int MLPStreamReader::flushPacket(MediaPacket& avPacket)
 {
     // Core frames with nothing after them at the end of the stream: decodeFrame asks for the access unit that would
     // follow, and what was held was written out as a last TrueHD unit. They are left out as the others are (a core
@@ -288,10 +349,11 @@ int MLPStreamReader::flushPacket(AVPacket& avPacket)
         }
     }
     const int rez = SimplePacketizerReader::flushPacket(avPacket);
+    countAtRate();
     if (rez > 0)
     {
-        if (!(avPacket.flags & AVPacket::PRIORITY_DATA) && m_samplerate)
-            avPacket.pts = avPacket.dts =
+        if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA) && m_samplerate)
+            avPacket.presentTime = avPacket.decodeTime =
                 samplesToInternal(m_totalTHDSamples, m_samplerate);  // replace time to a next HD packet
     }
     return rez;

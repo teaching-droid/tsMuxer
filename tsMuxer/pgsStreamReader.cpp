@@ -575,7 +575,7 @@ bool PGSStreamReader::renderTwoObjects(const int64_t inTime)
                 return false;  // nothing of it is left at this size
             }
             objects[part].top = m_render->padToLeastHeight(m_render->minLine());
-            objects[part].height = static_cast<uint16_t>(FFMAX(8, m_render->renderedHeight()));
+            objects[part].height = static_cast<uint16_t>(largerOf(8, m_render->renderedHeight()));
             objects[part].left = m_render->m_objectLeft;
             objects[part].width = m_render->m_objectWidth;
             objects[part].forced = part == 0;
@@ -612,7 +612,7 @@ bool PGSStreamReader::renderTwoObjects(const int64_t inTime)
     const int64_t drawTime =
         TextToPGSConverter::windowDrawTime(pixels[0]) + TextToPGSConverter::windowDrawTime(pixels[1]);
     const int64_t decodeDuration =
-        FFMAX(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height),
+        largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height),
               decodeTime[0] + decodeTime[1]) +
         drawTime;
     int64_t pts = gridTime(inTime);
@@ -665,7 +665,7 @@ void PGSStreamReader::addObjectBlocks(const int64_t pts, const int64_t dts, cons
     {
         int segment = left;
         if (left >= header + 3)
-            segment = FFMIN(left, header + 3 + AV_RB16(data + header + 1));
+            segment = smallerOf(left, header + 3 + AV_RB16(data + header + 1));
         m_renderedBlocks.emplace_back(pts, dts, segment, data);
         data += segment;
         left -= segment;
@@ -730,8 +730,8 @@ void PGSStreamReader::rescaleRGB(const BitmapInfo* bmpDest, const BitmapInfo* bm
         {
             const int floor_x = static_cast<int>(floor(xDest * xFactor));
             const int floor_y = static_cast<int>(floor(yDest * yFactor));
-            const int ceil_x = FFMIN(bmpRef->Width - 1, floor_x + 1);
-            const int ceil_y = FFMIN(bmpRef->Height - 1, floor_y + 1);
+            const int ceil_x = smallerOf(bmpRef->Width - 1, floor_x + 1);
+            const int ceil_y = smallerOf(bmpRef->Height - 1, floor_y + 1);
             const double fraction_x = xDest * xFactor - floor_x;
             const double fraction_y = yDest * yFactor - floor_y;
             const double one_minus_x = 1.0 - fraction_x;
@@ -788,7 +788,7 @@ void PGSStreamReader::renderTextShow(int64_t inTime)
     if (m_render->m_rleLen == 0)
         m_render->m_objectWidth = 8;
     m_objectWindowTop = m_render->padToLeastHeight(m_render->minLine());
-    m_objectWindowHeight = static_cast<uint16_t>(FFMAX(8, m_render->renderedHeight()));
+    m_objectWindowHeight = static_cast<uint16_t>(largerOf(8, m_render->renderedHeight()));
     m_objectWindowLeft = m_render->m_objectLeft;
     m_objectWindowWidth = m_render->m_objectWidth;
     // ** THE TIMES ARE THOSE OF THE TEXT AND BITMAP PATHS. ** The time is on the frame grid of the video; the plane is
@@ -798,7 +798,7 @@ void PGSStreamReader::renderTextShow(int64_t inTime)
     const int64_t decodeTime = TextToPGSConverter::objectDecodeTime(objectPixels);
     const int64_t drawTime = TextToPGSConverter::windowDrawTime(objectPixels);
     const int64_t decodeDuration =
-        FFMAX(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height), decodeTime) +
+        largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height), decodeTime) +
         drawTime;
     int64_t pts = gridTime(inTime);
     int64_t dts = pts - decodeDuration;
@@ -979,7 +979,7 @@ void PGSStreamReader::warnPesDamage()
 // filter writes are handed out in their place, each as a packet (in pieces where it is long), with the times the
 // filter gave them. A stream drawn at another size is not filtered here: its packets are the drawn ones, and only its
 // forced objects are drawn (renderDisplaySet).
-int PGSStreamReader::readPacket(AVPacket& avPacket)
+int PGSStreamReader::readPacket(MediaPacket& avPacket)
 {
     if (!m_forcedOnly || m_needRescale)
     {
@@ -997,24 +997,29 @@ int PGSStreamReader::readPacket(AVPacket& avPacket)
                 m_forcedOutPos = 0;
                 continue;
             }
-            avPacket.codec = this;
-            avPacket.codecID = CODEC_S_PGS;
-            avPacket.stream_index = m_streamIndex;
-            avPacket.duration = 0;
-            avPacket.flags = 0;
-            // each segment of a demux begins with its own header; in a mux the composition opens the display set
-            if (m_forcedOutPos == 0 && (m_demuxMode || seg.startsSet))
-                avPacket.flags += AVPacket::FORCE_NEW_FRAME;
+            avPacket.producer = this;
+            avPacket.codecNumber = CODEC_S_PGS;
+            avPacket.trackNo = m_streamIndex;
+            avPacket.shownDuration = 0;
+            avPacket.packetFlags = 0;
+            // ** EACH SEGMENT OF THE FORCED PICTURES IS A PES OF ITS OWN. ** Each segment the filter writes begins
+            // a PES of its own in a mux, as each segment of a .sup does, and its own record with its header in a
+            // demux. In a mux only the composition began one, and the segments after it that the filter gave the
+            // same times were added to its PES: the window, palette, object and end segments of a set in one PES,
+            // and an object in two segments of 36 KB in one PES of 72 KB, which a transport stream cannot carry and
+            // the track muxed whole did not have.
+            if (m_forcedOutPos == 0)
+                avPacket.packetFlags += MediaPacket::FORCE_NEW_FRAME;
             const size_t left = seg.data.size() - m_forcedOutPos;
-            avPacket.data = seg.data.data() + m_forcedOutPos;
-            avPacket.size = static_cast<int>((std::min)(left, static_cast<size_t>(MAX_AV_PACKET_SIZE)));
-            avPacket.pts = ptsToInternalClock((std::max)(int64_t{0}, seg.pts));
-            avPacket.dts = ptsToInternalClock((std::max)(int64_t{0}, seg.dts));
-            m_forcedOutPos += static_cast<size_t>(avPacket.size);
+            avPacket.payload = seg.data.data() + m_forcedOutPos;
+            avPacket.payloadSize = static_cast<int>((std::min)(left, static_cast<size_t>(MAX_AV_PACKET_SIZE)));
+            avPacket.presentTime = ptsToInternalClock((std::max)(int64_t{0}, seg.pts));
+            avPacket.decodeTime = ptsToInternalClock((std::max)(int64_t{0}, seg.dts));
+            m_forcedOutPos += static_cast<size_t>(avPacket.payloadSize);
             m_forcedPacket = true;
             return 0;
         }
-        AVPacket in;
+        MediaPacket in;
         const int rez = readSourcePacket(in);
         // The first composition tells whether the stream is drawn at another size, and it is read here: from it on
         // the packets are the drawn ones, handed on as they are. They were taken for segments of the source and
@@ -1027,14 +1032,14 @@ int PGSStreamReader::readPacket(AVPacket& avPacket)
         }
         if (rez != 0)
             return rez;
-        if (in.size <= 0 || in.data == nullptr)
+        if (in.payloadSize <= 0 || in.payload == nullptr)
             continue;
         if (m_forcedIn.empty())
         {
-            m_forcedInPts = internalClockToPts(in.pts);
-            m_forcedInDts = internalClockToPts(in.dts);
+            m_forcedInPts = internalClockToPts(in.presentTime);
+            m_forcedInDts = internalClockToPts(in.decodeTime);
         }
-        m_forcedIn.insert(m_forcedIn.end(), in.data, in.data + in.size);
+        m_forcedIn.insert(m_forcedIn.end(), in.payload, in.payload + in.payloadSize);
         if (m_forcedIn.size() >= 3 && m_forcedIn.size() >= 3u + AV_RB16(m_forcedIn.data() + 1))
         {
             m_forcedFilter.push(m_forcedIn.data(), 3u + AV_RB16(m_forcedIn.data() + 1), m_forcedInPts, m_forcedInDts,
@@ -1044,29 +1049,43 @@ int PGSStreamReader::readPacket(AVPacket& avPacket)
     }
 }
 
-int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
+// ** THE PIECES OF A LONG SEGMENT STAY TOGETHER. ** A segment longer than a packet is handed out in pieces with the
+// same times, and only the first begins a PES, or a record of a demux. A track of a container that had waited for
+// its data and got it between two pieces could be taken between them: the segment was split over two PES, the second
+// beginning inside its data, and a demux wrote a second header into the segment. METADemuxer reads the track on while
+// more of the segment follows: of the source, of a picture drawn again, or of the forced pictures alone. The pieces of
+// the source of a picture drawn again carry no bytes and do not count.
+bool PGSStreamReader::morePiecesFollow() const
 {
-    avPacket.size = 0;
-    avPacket.codec = this;
-    avPacket.codecID = CODEC_S_PGS;
-    avPacket.stream_index = m_streamIndex;
-    avPacket.data = nullptr;
-    avPacket.size = 0;
-    avPacket.flags = 0;
-    avPacket.duration = 0;
+    if (m_forcedPacket)
+        return !m_forcedOut.empty() && m_forcedOutPos < m_forcedOut.front().data.size();
+    return (m_state == State::stMediaPacketFragmented && !m_needRescale) ||
+           (!m_renderedBlocks.empty() && !m_firstRenderedPacket);
+}
+
+int PGSStreamReader::readSourcePacket(MediaPacket& avPacket)
+{
+    avPacket.payloadSize = 0;
+    avPacket.producer = this;
+    avPacket.codecNumber = CODEC_S_PGS;
+    avPacket.trackNo = m_streamIndex;
+    avPacket.payload = nullptr;
+    avPacket.payloadSize = 0;
+    avPacket.packetFlags = 0;
+    avPacket.shownDuration = 0;
 
     if (!m_renderedBlocks.empty())
     {  // rendered data block (rescaled PGS). send it.
         if (m_firstRenderedPacket)
-            avPacket.flags += AVPacket::FORCE_NEW_FRAME;
+            avPacket.packetFlags += MediaPacket::FORCE_NEW_FRAME;
         m_firstRenderedPacket = false;
         PGSRenderedBlock& block = m_renderedBlocks[0];
-        avPacket.data = block.data;
-        avPacket.size = FFMIN(MAX_AV_PACKET_SIZE, block.len);
-        avPacket.pts = block.pts * INT_FREQ_TO_TS_FREQ;
-        avPacket.dts = block.dts * INT_FREQ_TO_TS_FREQ;
-        block.data += avPacket.size;
-        block.len -= avPacket.size;
+        avPacket.payload = block.data;
+        avPacket.payloadSize = smallerOf(MAX_AV_PACKET_SIZE, block.len);
+        avPacket.presentTime = block.pts * INT_FREQ_TO_TS_FREQ;
+        avPacket.decodeTime = block.dts * INT_FREQ_TO_TS_FREQ;
+        block.data += avPacket.payloadSize;
+        block.len -= avPacket.payloadSize;
         if (block.len == 0)
         {
             m_renderedBlocks.erase(m_renderedBlocks.begin());
@@ -1204,7 +1223,7 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
                                                  << ". Scaling method: Bilinear interpolation");
     }
 
-    if (m_state == State::stAVPacketFragmented)
+    if (m_state == State::stMediaPacketFragmented)
     {
         int avLen = static_cast<int>(m_avFragmentEnd - m_curPos);
         if (avLen > MAX_AV_PACKET_SIZE)
@@ -1213,16 +1232,16 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         }
         else
             m_state = State::stParsePES;
-        avPacket.pts = m_lastPTS;
-        avPacket.dts = m_lastDTS;
-        avPacket.data = m_curPos;
-        avPacket.size = m_needRescale ? 0 : avLen;
+        avPacket.presentTime = m_lastPTS;
+        avPacket.decodeTime = m_lastDTS;
+        avPacket.payload = m_curPos;
+        avPacket.payloadSize = m_needRescale ? 0 : avLen;
         m_curPos += avLen;
         m_processedSize += avLen;
         if (m_needRescale)
         {
-            avPacket.dts = FFMAX(0, avPacket.dts);
-            avPacket.pts = FFMAX(0, avPacket.pts);
+            avPacket.decodeTime = largerOf(0, avPacket.decodeTime);
+            avPacket.presentTime = largerOf(0, avPacket.presentTime);
         }
         return 0;
     }
@@ -1313,21 +1332,21 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
             if (m_lastPTS > next && next > m_joinShownPts)
             {
                 m_lastPTS = next;
-                m_lastDTS = FFMIN(m_lastDTS, next);
+                m_lastDTS = smallerOf(m_lastDTS, next);
             }
         }
-        m_maxPTS = FFMAX(m_maxPTS, m_lastPTS);
+        m_maxPTS = largerOf(m_maxPTS, m_lastPTS);
         m_curPos += 10;
         m_processedSize += 10;
         m_state = State::stParsePGS;
-        avPacket.pts = m_lastPTS;
-        avPacket.dts = m_lastDTS;
+        avPacket.presentTime = m_lastPTS;
+        avPacket.decodeTime = m_lastDTS;
         m_isNewFrame = true;
 
         if (m_needRescale)
         {
-            avPacket.dts = FFMAX(0, avPacket.dts);
-            avPacket.pts = FFMAX(0, avPacket.pts);
+            avPacket.decodeTime = largerOf(0, avPacket.decodeTime);
+            avPacket.presentTime = largerOf(0, avPacket.presentTime);
         }
         return 0;
     }
@@ -1380,7 +1399,7 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         {  // pts exists
             m_lastDTS = m_lastPTS =
                 static_cast<int64_t>(static_cast<double>(getTimeValueNano(pesPacket->getPts())) * pesScale);
-            m_maxPTS = FFMAX(m_lastPTS, m_maxPTS);
+            m_maxPTS = largerOf(m_lastPTS, m_maxPTS);
         }
         if ((pesPacket->flagsLo & 0xc0) == 0xc0)  // dts exists
             m_lastDTS = static_cast<int64_t>(static_cast<double>(getTimeValueNano(pesPacket->getDts())) * pesScale);
@@ -1390,19 +1409,19 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
         // a PES of a transport stream (a .sup has none; bytes 00 00 01 at a segment start in a damaged one are none)
         m_pesFramed = m_containerType != ContainerType::ctSUP;
 
-        avPacket.pts = m_lastPTS;
-        avPacket.dts = m_lastDTS;
+        avPacket.presentTime = m_lastPTS;
+        avPacket.decodeTime = m_lastDTS;
         m_isNewFrame = true;
         // m_afterPesByte = *m_curPos;
         if (m_needRescale)
         {
-            avPacket.dts = FFMAX(0, avPacket.dts);
-            avPacket.pts = FFMAX(0, avPacket.pts);
+            avPacket.decodeTime = largerOf(0, avPacket.decodeTime);
+            avPacket.presentTime = largerOf(0, avPacket.presentTime);
         }
         return 0;
     }
 
-    avPacket.data = m_curPos;
+    avPacket.payload = m_curPos;
     if (m_bufEnd - m_curPos < 3)
     {
         m_tmpBufferLen = m_bufEnd - m_curPos;
@@ -1580,12 +1599,12 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
     {
         return NEED_MORE_DATA;
     }
-    avPacket.pts = m_lastPTS;
-    avPacket.dts = m_lastDTS;
+    avPacket.presentTime = m_lastPTS;
+    avPacket.decodeTime = m_lastDTS;
     if (m_isNewFrame)
     {
         if (!m_needRescale)
-            avPacket.flags += AVPacket::FORCE_NEW_FRAME;
+            avPacket.packetFlags += MediaPacket::FORCE_NEW_FRAME;
         m_isNewFrame = false;
     }
 
@@ -1593,30 +1612,30 @@ int PGSStreamReader::readSourcePacket(AVPacket& avPacket)
     if (avLen > MAX_AV_PACKET_SIZE - 3)
     {
         avLen = MAX_AV_PACKET_SIZE - 3;
-        m_state = State::stAVPacketFragmented;
+        m_state = State::stMediaPacketFragmented;
         m_avFragmentEnd = m_curPos + segment_len;
     }
     m_curPos += avLen;
     m_processedSize += 3 + avLen;
-    avPacket.size = 3 + avLen;
+    avPacket.payloadSize = 3 + avLen;
     if (m_needRescale)
     {
         if (!m_renderedBlocks.empty())
         {
-            avPacket.pts = m_renderedBlocks.begin()->pts * INT_FREQ_TO_TS_FREQ;
-            avPacket.dts = m_renderedBlocks.begin()->dts * INT_FREQ_TO_TS_FREQ;
+            avPacket.presentTime = m_renderedBlocks.begin()->pts * INT_FREQ_TO_TS_FREQ;
+            avPacket.decodeTime = m_renderedBlocks.begin()->dts * INT_FREQ_TO_TS_FREQ;
         }
         else
         {
-            avPacket.dts = FFMAX(0, avPacket.dts);
-            avPacket.pts = FFMAX(0, avPacket.pts);
+            avPacket.decodeTime = largerOf(0, avPacket.decodeTime);
+            avPacket.presentTime = largerOf(0, avPacket.presentTime);
         }
-        avPacket.size = 0;  // skip source palette object
+        avPacket.payloadSize = 0;  // skip source palette object
     }
     return 0;
 }
 
-int PGSStreamReader::flushPacket(AVPacket& avPacket) { return 0; }
+int PGSStreamReader::flushPacket(MediaPacket& avPacket) { return 0; }
 
 void PGSStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, bool lastBlock)
 {
@@ -1757,7 +1776,7 @@ uint8_t* PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len, con
     return byPesHeader();
 }
 
-int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                        PriorityDataInfo* priorityData)
 {
     if (!m_demuxMode)
@@ -1774,8 +1793,8 @@ int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPa
         // tick (a decoding time of 0 stands for the presentation time) and shown as soon as it can be decoded; every
         // later set keeps its time.
         // a packet of the forced pictures alone has the times the filter gave it, not those of the segment read last
-        const int64_t pts = m_forcedPacket ? avPacket.pts : m_lastPTS + m_demuxDtsShift;
-        const int64_t dts = m_forcedPacket ? avPacket.dts : m_lastDTS + m_demuxDtsShift;
+        const int64_t pts = m_forcedPacket ? avPacket.presentTime : m_lastPTS + m_demuxDtsShift;
+        const int64_t dts = m_forcedPacket ? avPacket.decodeTime : m_lastDTS + m_demuxDtsShift;
         *data++ = my_htonl(static_cast<uint32_t>(internalClockToPts(pts)));
         *data = my_htonl(static_cast<uint32_t>(internalClockToPts(dts)));
         return 10;

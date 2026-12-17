@@ -15,7 +15,7 @@
 #include "vodCoreException.h"
 #include "vod_common.h"
 
-void VC1StreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& avPacket)
+void VC1StreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     // 01 81 55
 
@@ -27,12 +27,12 @@ void VC1StreamReader::writePESExtension(PESPacket* pesPacket, const AVPacket& av
     pesPacket->m_pesHeaderLen += 3;
 }
 
-int VC1StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+int VC1StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                                        PriorityDataInfo* priorityData)
 {
     // uint8_t* afterPesData = (uint8_t*)pesPacket + pesPacket->getHeaderLength();
     uint8_t* curPtr = dstBuffer;  // afterPesData;
-    if ((m_totalFrameNum > 1 && m_spsFound < 2 && m_frame.pict_type == VC1PictType::I_TYPE) ||
+    if ((m_totalFrameNum > 1 && m_spsFound < 2 && m_frame.picType == Vc1PicType::I_TYPE) ||
         (m_totalFrameNum > 1 && m_firstFileFrame && !m_decodedAfterSeq))
     {
         m_firstFileFrame = false;
@@ -68,17 +68,17 @@ int VC1StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPa
 
 int VC1StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors)
 {
-    for (uint8_t* nal = VC1Unit::findNextMarker(m_buffer, m_bufEnd); nal <= m_bufEnd - 32;
-         nal = VC1Unit::findNextMarker(nal + 4, m_bufEnd))
+    for (uint8_t* nal = Vc1Unit::findNextStartCode(m_buffer, m_bufEnd); nal <= m_bufEnd - 32;
+         nal = Vc1Unit::findNextStartCode(nal + 4, m_bufEnd))
     {
-        const auto unitType = static_cast<VC1Code>(nal[3]);
+        const auto unitType = static_cast<Vc1Code>(nal[3]);
 
-        if (unitType == VC1Code::SEQHDR)
+        if (unitType == Vc1Code::SEQHDR)
         {
-            const uint8_t* nextNal = VC1Unit::findNextMarker(nal + 4, m_bufEnd);
-            VC1SequenceHeader sequence;
-            sequence.vc1_unescape_buffer(nal + 4, nextNal - nal - 4);
-            if (sequence.decode_sequence_header() != 0)
+            const uint8_t* nextNal = Vc1Unit::findNextStartCode(nal + 4, m_bufEnd);
+            Vc1SequenceHeader sequence;
+            sequence.unescapeBuffer(nal + 4, nextNal - nal - 4);
+            if (sequence.readSequence() != 0)
                 return 0;
 
             dstBuff[0] = static_cast<int>(TSDescriptorTag::REGISTRATION);  // descriptor tag
@@ -92,16 +92,16 @@ int VC1StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdm
             const uint8_t profile = static_cast<uint8_t>(sequence.profile) * 16;
             switch (sequence.profile)
             {
-            case Profile::SIMPLE:
+            case Vc1Profile::SIMPLE:
                 dstBuff[7] = profile + 0x11 + (sequence.level >> 1);
                 break;
-            case Profile::MAIN:
+            case Vc1Profile::MAIN:
                 dstBuff[7] = profile + 0x41 + (sequence.level >> 1);
                 break;
-            case Profile::COMPLEX:
+            case Vc1Profile::COMPLEX:
                 dstBuff[1] = 0x04;  // remove profile and level descriptor
                 return 6;           // total descriptor length
-            case Profile::ADVANCED:
+            case Vc1Profile::ADVANCED:
                 dstBuff[7] = profile + 0x61 + sequence.level;
                 break;
             }
@@ -111,7 +111,7 @@ int VC1StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdm
     return 0;
 }
 
-bool VC1StreamReader::skipNal(uint8_t* nal) { return !m_eof && nal[0] == static_cast<uint8_t>(VC1Code::ENDOFSEQ); }
+bool VC1StreamReader::skipNal(uint8_t* nal) { return !m_eof && nal[0] == static_cast<uint8_t>(Vc1Code::ENDOFSEQ); }
 
 CheckStreamRez VC1StreamReader::checkStream(uint8_t* buffer, const int len)
 {
@@ -121,22 +121,22 @@ CheckStreamRez VC1StreamReader::checkStream(uint8_t* buffer, const int len)
     bool spsFound = false;
     bool iFrameFound = false;
     bool pulldown = false;
-    for (uint8_t* nal = VC1Unit::findNextMarker(buffer, end); nal <= end - 32;
-         nal = VC1Unit::findNextMarker(nal + 4, end))
+    for (uint8_t* nal = Vc1Unit::findNextStartCode(buffer, end); nal <= end - 32;
+         nal = Vc1Unit::findNextStartCode(nal + 4, end))
     {
-        const auto unitType = static_cast<VC1Code>(nal[3]);
+        const auto unitType = static_cast<Vc1Code>(nal[3]);
         switch (unitType)
         {
-        case VC1Code::ENDOFSEQ:
-        case VC1Code::SLICE:
-        case VC1Code::USER_SLICE:
-        case VC1Code::FIELD:
-        case VC1Code::USER_FIELD:
+        case Vc1Code::ENDOFSEQ:
+        case Vc1Code::SLICE:
+        case Vc1Code::USER_SLICE:
+        case Vc1Code::FIELD:
+        case Vc1Code::USER_FIELD:
             break;
-        case VC1Code::FRAME:
-        case VC1Code::USER_FRAME:
-            nextNal = VC1Unit::findNextMarker(nal + 4, end);
-            if (m_frame.decode_frame_direct(m_sequence, nal + 4, nextNal) != 0)
+        case Vc1Code::FRAME:
+        case Vc1Code::USER_FRAME:
+            nextNal = Vc1Unit::findNextStartCode(nal + 4, end);
+            if (m_frame.readFrame(m_sequence, nal + 4, nextNal) != 0)
                 break;
             if (m_sequence.pulldown)
             {
@@ -149,21 +149,21 @@ CheckStreamRez VC1StreamReader::checkStream(uint8_t* buffer, const int len)
                     pulldown |= (m_frame.rff > 0) && (m_frame.fcm != 2);
                 }
             }
-            if (m_frame.pict_type == VC1PictType::I_TYPE)
+            if (m_frame.picType == Vc1PicType::I_TYPE)
                 iFrameFound = true;
             break;
-        case VC1Code::ENTRYPOINT:
-        case VC1Code::USER_ENTRYPOINT:
-            nextNal = VC1Unit::findNextMarker(nal + 4, end);
-            m_sequence.vc1_unescape_buffer(nal + 4, nextNal - nal - 4);
-            if (m_sequence.decode_entry_point() != 0)
+        case Vc1Code::ENTRYPOINT:
+        case Vc1Code::USER_ENTRYPOINT:
+            nextNal = Vc1Unit::findNextStartCode(nal + 4, end);
+            m_sequence.unescapeBuffer(nal + 4, nextNal - nal - 4);
+            if (m_sequence.readEntryPoint() != 0)
                 break;
             break;
-        case VC1Code::SEQHDR:
-        case VC1Code::USER_SEQHDR:
-            nextNal = VC1Unit::findNextMarker(nal + 4, end);
-            m_sequence.vc1_unescape_buffer(nal + 4, nextNal - nal - 4);
-            if (m_sequence.decode_sequence_header() != 0)
+        case Vc1Code::SEQHDR:
+        case Vc1Code::USER_SEQHDR:
+            nextNal = Vc1Unit::findNextStartCode(nal + 4, end);
+            m_sequence.unescapeBuffer(nal + 4, nextNal - nal - 4);
+            if (m_sequence.readSequence() != 0)
                 break;
             spsFound = true;
             break;
@@ -187,34 +187,34 @@ int VC1StreamReader::intDecodeNAL(uint8_t* buff)
 
     int rez;
     uint8_t* nextNal;
-    switch (static_cast<VC1Code>(*buff))
+    switch (static_cast<Vc1Code>(*buff))
     {
-    case VC1Code::ENTRYPOINT:
+    case Vc1Code::ENTRYPOINT:
         return decodeEntryPoint(buff);
-    case VC1Code::ENDOFSEQ:
-        nextNal = VC1Unit::findNextMarker(buff, m_bufEnd) + 3;
+    case Vc1Code::ENDOFSEQ:
+        nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd) + 3;
         if (!m_eof && nextNal >= m_bufEnd)
             return NOT_ENOUGH_BUFFER;
         break;
-    case VC1Code::SEQHDR:
+    case Vc1Code::SEQHDR:
         m_spsPpsFound = true;
         rez = decodeSeqHeader(buff);
         if (rez != 0)
             return rez;
-        nextNal = VC1Unit::findNextMarker(buff, m_bufEnd) + 3;
+        nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd) + 3;
         while (true)
         {
             if (nextNal >= m_bufEnd)
                 return NOT_ENOUGH_BUFFER;
-            switch (static_cast<VC1Code>(*nextNal))
+            switch (static_cast<Vc1Code>(*nextNal))
             {
-            case VC1Code::ENTRYPOINT:
+            case Vc1Code::ENTRYPOINT:
                 rez = decodeEntryPoint(nextNal);
                 if (rez != 0)
                     return rez;
                 break;
-            case VC1Code::FRAME:
-            case VC1Code::USER_FRAME:
+            case Vc1Code::FRAME:
+            case Vc1Code::USER_FRAME:
                 rez = decodeFrame(nextNal);
                 if (rez == 0)
                     m_lastDecodedPos = nextNal;
@@ -223,10 +223,10 @@ int VC1StreamReader::intDecodeNAL(uint8_t* buff)
             default:
                 break;
             }
-            nextNal = VC1Unit::findNextMarker(nextNal, m_bufEnd) + 3;
+            nextNal = Vc1Unit::findNextStartCode(nextNal, m_bufEnd) + 3;
         }
-    case VC1Code::FRAME:
-    case VC1Code::USER_FRAME:
+    case Vc1Code::FRAME:
+    case Vc1Code::USER_FRAME:
         m_decodedAfterSeq = false;
         rez = decodeFrame(buff);
         return rez;
@@ -238,25 +238,25 @@ int VC1StreamReader::intDecodeNAL(uint8_t* buff)
 
 int VC1StreamReader::decodeSeqHeader(uint8_t* buff)
 {
-    uint8_t* nextNal = VC1Unit::findNextMarker(buff, m_bufEnd);
+    uint8_t* nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd);
     if (nextNal == m_bufEnd)
     {
         return NOT_ENOUGH_BUFFER;
     }
     const int64_t oldSpsLen = nextNal - buff - 1;
-    m_sequence.vc1_unescape_buffer(buff + 1, oldSpsLen);
-    const int rez = m_sequence.decode_sequence_header();
+    m_sequence.unescapeBuffer(buff + 1, oldSpsLen);
+    const int rez = m_sequence.readSequence();
     if (rez != 0)
         return rez;
 
-    fillAspectBySAR(m_sequence.sample_aspect_ratio.num / static_cast<double>(m_sequence.sample_aspect_ratio.den));
+    fillAspectBySAR(m_sequence.sampleAspect.num / static_cast<double>(m_sequence.sampleAspect.den));
 
     updateFPS(nullptr, buff, nextNal, static_cast<int>(oldSpsLen));
     if (m_spsFound == 0)
     {
         LTRACE(LT_INFO, 2, "Decoding VC-1 stream (track " << m_streamIndex << "): " << m_sequence.getStreamDescr());
     }
-    if (m_sequence.profile != Profile::ADVANCED)
+    if (m_sequence.profile != Vc1Profile::ADVANCED)
         THROW(ERR_VC1_ERR_PROFILE, "Track " << m_streamIndex
                                             << ": only VC-1 of the Advanced profile is supported, and this stream "
                                                "gives another profile. If the file is not VC-1 at all, the codec on "
@@ -264,7 +264,7 @@ int VC1StreamReader::decodeSeqHeader(uint8_t* buff)
                                                "own to see what tsMuxeR makes of it.")
 
     m_spsFound++;
-    nextNal = VC1Unit::findNextMarker(buff, m_bufEnd);
+    nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd);
     m_seqBuffer.clear();
     m_seqBuffer.push_back(0);
     m_seqBuffer.push_back(0);
@@ -277,30 +277,30 @@ int VC1StreamReader::decodeFrame(uint8_t* buff)
 {
     if (!m_spsFound)
         return NALUnit::SPS_OR_PPS_NOT_READY;
-    const int rez = m_frame.decode_frame_direct(m_sequence, buff + 1, m_bufEnd);
+    const int rez = m_frame.readFrame(m_sequence, buff + 1, m_bufEnd);
     if (rez != 0)
         return rez;
 
     int nextBFrameCnt = 0;
     int64_t bTiming = 0;
-    if (m_sequence.max_b_frames > 0 &&
-        (m_frame.pict_type == VC1PictType::I_TYPE || m_frame.pict_type == VC1PictType::P_TYPE))
+    m_readAfter.clear();
+    if (m_sequence.maxBFrames > 0 && (m_frame.picType == Vc1PicType::I_TYPE || m_frame.picType == Vc1PicType::P_TYPE))
     {
-        nextBFrameCnt = getNextBFrames(buff, bTiming);
+        nextBFrameCnt = getNextBFrames(buff, bTiming, &m_readAfter);
         if (nextBFrameCnt == -1)
             return NOT_ENOUGH_BUFFER;
     }
 
-    m_lastIFrame = m_frame.pict_type == VC1PictType::I_TYPE;
+    m_lastIFrame = m_frame.picType == Vc1PicType::I_TYPE;
     m_totalFrameNum++;
-    if (StreamReport::wanted)
+    if (StreamReport::counts)
     {
         // A group begins at an I picture that follows an entry point: closed or open as the entry point says. A BI
         // picture is a B picture coded without reference, and counts as one. Nothing refers to a B picture.
-        const bool intra = m_frame.pict_type == VC1PictType::I_TYPE;
-        const auto type = intra                                      ? StreamReport::Picture::I
-                          : m_frame.pict_type == VC1PictType::P_TYPE ? StreamReport::Picture::P
-                                                                     : StreamReport::Picture::B;
+        const bool intra = m_frame.picType == Vc1PicType::I_TYPE;
+        const auto type = intra                                   ? StreamReport::Picture::I
+                          : m_frame.picType == Vc1PicType::P_TYPE ? StreamReport::Picture::P
+                                                                  : StreamReport::Picture::B;
         const auto group = !intra || m_reportEntry == 0 ? StreamReport::Group::None
                            : m_reportEntry == 1         ? StreamReport::Group::Closed
                                                         : StreamReport::Group::Open;
@@ -343,13 +343,13 @@ int VC1StreamReader::decodeFrame(uint8_t* buff)
             if (!m_sequence.interlace || m_sequence.psf)
             {
                 if (m_frame.rptfrm > 0)
-                    updateBits(m_frame.getBitReader(), m_frame.rptfrmBitPos, 2, 0);
+                    updateBits(m_frame.getBitReader(), m_frame.pulldownBitPos, 2, 0);
                 m_frame.rptfrm = 0;
             }
             else
             {
                 if (m_frame.rff > 0)
-                    updateBits(m_frame.getBitReader(), m_frame.rptfrmBitPos + 1, 1, 0);
+                    updateBits(m_frame.getBitReader(), m_frame.pulldownBitPos + 1, 1, 0);
                 m_frame.rff = 0;
             }
         }
@@ -361,7 +361,7 @@ int VC1StreamReader::decodeFrame(uint8_t* buff)
         */
     }
 
-    if (m_frame.pict_type == VC1PictType::I_TYPE || m_frame.pict_type == VC1PictType::P_TYPE)
+    if (m_frame.picType == Vc1PicType::I_TYPE || m_frame.picType == Vc1PicType::P_TYPE)
     {
         if (m_removePulldown)
             m_curPts = m_curDts + (nextBFrameCnt)*m_pcrIncPerFrame;
@@ -373,19 +373,25 @@ int VC1StreamReader::decodeFrame(uint8_t* buff)
     // ** THE PICTURE AFTER LOST DATA GOES ON AT ITS OWN TIME. ** (MPEGStreamReader::lossMove) After lost packets of a
     // transport stream every picture came early by the pictures lost, to the end, and the sound with it. At the first
     // I picture after the loss the clock goes on at its PES time, and the pictures after it with it, the B pictures
-    // shown before it too.
-    if (const int64_t move = lossMove(byteOf(buff), m_frame.pict_type == VC1PictType::I_TYPE, m_curPts, m_curDts);
+    // shown before it too. In a stream with B pictures, an anchor picture read last before a clean hole of the decoding
+    // times is shown after the hole, and so later by it (anchorHoleMove).
+    m_bPictures = m_bPictures || nextBFrameCnt > 0;
+    for (ReadAfter& picture : m_readAfter) picture.dtsAfter += m_prevDtsInc;
+    int64_t shownMove = 0;
+    if (const int64_t move = lossMove(byteOf(buff), m_frame.picType == Vc1PicType::I_TYPE, m_curPts, m_curDts, nullptr,
+                                      m_bPictures ? &m_readAfter : nullptr, &shownMove);
         move > 0)
     {
         m_curPts += move;
         m_curDts += move;
     }
+    m_curPts += shownMove;
     return 0;
 }
 
 int VC1StreamReader::decodeEntryPoint(uint8_t* buff)
 {
-    const uint8_t* nextNal = VC1Unit::findNextMarker(buff, m_bufEnd);
+    const uint8_t* nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd);
     if (nextNal == m_bufEnd)
         return NOT_ENOUGH_BUFFER;
     // its first two bits: broken link, closed entry
@@ -399,20 +405,22 @@ int VC1StreamReader::decodeEntryPoint(uint8_t* buff)
     return 0;
 }
 
-int VC1StreamReader::getNextBFrames(uint8_t* buffer, int64_t& bTiming) const
+int VC1StreamReader::getNextBFrames(uint8_t* buffer, int64_t& bTiming, std::vector<ReadAfter>* run) const
 {
     int bFrameCnt = 0;
     bTiming = 0;
-    for (uint8_t* nal = VC1Unit::findNextMarker(buffer, m_bufEnd); nal < m_bufEnd - 4;
-         nal = VC1Unit::findNextMarker(nal + 4, m_bufEnd))
+    for (uint8_t* nal = Vc1Unit::findNextStartCode(buffer, m_bufEnd); nal < m_bufEnd - 4;
+         nal = Vc1Unit::findNextStartCode(nal + 4, m_bufEnd))
     {
-        const auto vc1Code = static_cast<VC1Code>(nal[3]);
-        if (vc1Code == VC1Code::FRAME || vc1Code == VC1Code::USER_FRAME)
+        const auto vc1Code = static_cast<Vc1Code>(nal[3]);
+        if (vc1Code == Vc1Code::FRAME || vc1Code == Vc1Code::USER_FRAME)
         {
-            VC1Frame frame;
-            if (frame.decode_frame_direct(m_sequence, nal + 4, m_bufEnd) != 0)
+            Vc1FrameHeader frame;
+            if (frame.readFrame(m_sequence, nal + 4, m_bufEnd) != 0)
                 break;
-            if (frame.pict_type == VC1PictType::I_TYPE || frame.pict_type == VC1PictType::P_TYPE)
+            if (run != nullptr)
+                run->push_back(ReadAfter{byteOf(nal + 3), m_removePulldown ? bFrameCnt * m_pcrIncPerFrame : bTiming});
+            if (frame.picType == Vc1PicType::I_TYPE || frame.picType == Vc1PicType::P_TYPE)
                 return bFrameCnt;
             bFrameCnt++;
 
@@ -431,7 +439,7 @@ int VC1StreamReader::getNextBFrames(uint8_t* buffer, int64_t& bTiming) const
             }
             bTiming += pcrIncVal;
 
-            if (bFrameCnt == m_sequence.max_b_frames)
+            if (bFrameCnt == m_sequence.maxBFrames)
                 return bFrameCnt;
         }
     }
@@ -444,11 +452,11 @@ int VC1StreamReader::getNextBFrames(uint8_t* buffer, int64_t& bTiming) const
 
 uint8_t* VC1StreamReader::findNextFrame(uint8_t* buffer) const
 {
-    for (uint8_t* nal = VC1Unit::findNextMarker(buffer, m_bufEnd); nal < m_bufEnd - 4;
-         nal = VC1Unit::findNextMarker(nal + 4, m_bufEnd))
+    for (uint8_t* nal = Vc1Unit::findNextStartCode(buffer, m_bufEnd); nal < m_bufEnd - 4;
+         nal = Vc1Unit::findNextStartCode(nal + 4, m_bufEnd))
     {
-        const auto vc1Code = static_cast<VC1Code>(nal[3]);
-        if (vc1Code != VC1Code::FIELD && vc1Code != VC1Code::USER_FIELD)
+        const auto vc1Code = static_cast<Vc1Code>(nal[3]);
+        if (vc1Code != Vc1Code::FIELD && vc1Code != Vc1Code::USER_FIELD)
             return nal;
     }
     if (m_eof)
@@ -460,7 +468,7 @@ void VC1StreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nex
 {
     m_sequence.setFPS(m_fps);
     auto tmpBuffer = std::make_unique<uint8_t[]>(oldSpsLen + 16);
-    const int64_t newSpsLen = m_sequence.vc1_escape_buffer(tmpBuffer.get());
+    const int64_t newSpsLen = m_sequence.escapeBuffer(tmpBuffer.get());
     if (newSpsLen != oldSpsLen)
     {
         const int64_t sizeDiff = newSpsLen - oldSpsLen;

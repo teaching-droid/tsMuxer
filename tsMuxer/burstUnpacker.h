@@ -10,7 +10,7 @@
 
 #include "abstractStreamReader.h"
 
-struct AVPacket;
+struct MediaPacket;
 
 // ** CODED SOUND PACKED FOR A DIGITAL OUTPUT IS TAKEN OUT OF THE SAMPLES THAT HOLD IT. ** AC-3, E-AC-3 or DTS made to
 // be played over S/PDIF or HDMI comes in bursts in 16-bit stereo samples: four words in front of each frame, the frame
@@ -269,7 +269,7 @@ class BurstUnpacker
     // of them kept in memory to the end of the track. A burst the reader has passed without a frame now puts its
     // clock behind the samples by its period, less what the clock stood ahead by where it began; the clock is moved
     // on by that much at the next frame it hands on, and a packet without data says it.
-    void afterRead(int rez, AVPacket& avPacket, int64_t at, const Clock& clock, int track, bool quiet,
+    void afterRead(int rez, MediaPacket& avPacket, int64_t at, const Clock& clock, int track, bool quiet,
                    int64_t gapsTakenNs);
     // the bursts handed on whose first frame lies in [from, to) and which began in front of the end of the period
     // before them, of those afterRead has not passed: the frame's byte, and by how many ns (for a reader that keeps

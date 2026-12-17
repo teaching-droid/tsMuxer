@@ -42,7 +42,11 @@ class H264StreamReader final : public MPEGStreamReader
     void setInsertSEI(const SeiMethod value) { m_insertSEIMethod = value; }
     [[nodiscard]] SeiMethod getInsertSEI() const { return m_insertSEIMethod; }
 
-    void setIsSubStream(const bool value) { m_mvcSubStream = value; }
+    void setIsSubStream(const bool value)
+    {
+        m_mvcSubStream = value;
+        m_mvcLine = value;
+    }
     [[nodiscard]] bool isSubStream() const { return m_mvcSubStream; }
 
     [[nodiscard]] int getOffsetSeqCnt() const { return number_of_offset_sequences; }
@@ -51,8 +55,8 @@ class H264StreamReader final : public MPEGStreamReader
     void setStartPTS(const int64_t pts) { m_startPts = pts; }
     [[nodiscard]] bool needSPSForSplit() const override { return true; }
     // Both count the bytes they hand over for the buffer model of insertSEI and forceSEI (hrdAccessUnit)
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    int flushPacket(MediaPacket& avPacket) override;
     // For an output that does not ask for writeAdditionData (Matroska): its units go into the packets (addFrameData)
     void setAddDataInPackets(const bool value) { m_addDataInPackets = value; }
 
@@ -64,13 +68,30 @@ class H264StreamReader final : public MPEGStreamReader
     }
 
    public:
+    // A later file of a join begins at the next setBuffer (a join of elementary streams) or at byte atByte of the
+    // data given (transport streams, Matroska): its SPS is counted as that of a file of its own (countSps)
+    void onJoinedFileStart() override
+    {
+        MPEGStreamReader::onJoinedFileStart();
+        m_spsJoinBytes.push_back(m_bytesGiven);
+    }
+    void addJoinStart(const int64_t atByte) override
+    {
+        MPEGStreamReader::addJoinStart(atByte);
+        m_spsJoinBytes.push_back(atByte);
+    }
+
+   public:
     void checkFileEnd(const std::string& fileName) override;
+    [[nodiscard]] std::string emptyTrackReason() const override;
 
    protected:
     const CodecInfo& getCodecInfo() override;
     int intDecodeNAL(uint8_t* buff) override;
     bool unusableUnit(const uint8_t* unit, const uint8_t* end, int& maxLen) override;
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;
+    bool writeSpsBack(const SPSUnit* sps, uint8_t* buff, uint8_t* nextNal, int oldSpsLen, bool leaveIfNoRoom = false);
     double getStreamFPS(void* curNalUnit) override
     {
         const auto sps = static_cast<SPSUnit*>(curNalUnit);
@@ -97,7 +118,7 @@ class H264StreamReader final : public MPEGStreamReader
         return sps ? !sps->frame_mbs_only_flag || sps->pic_struct_present_flag : getInterlaced();
     }
 
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override;
     // With pulldown a picture is shown for up to 3 frames, and the decoding times have to be moved back by as much
     // time as the pictures shown before them in the order shown take, not by as many frames.
@@ -158,7 +179,7 @@ class H264StreamReader final : public MPEGStreamReader
     bool isIFrame() override { return m_lastIFrame; }
     // virtual bool isIFrame() { return m_lastSliceIDR; }
 
-    bool isPriorityData(AVPacket* packet) override;
+    bool isPriorityData(MediaPacket* packet) override;
     void onShiftBuffer(int offset) override;
     void onMoveBuffer(std::ptrdiff_t delta) override;
     bool skipNal(uint8_t* nal) override;
@@ -197,6 +218,8 @@ class H264StreamReader final : public MPEGStreamReader
     // is counted once, by where it stands in the stream (countSps)
     int64_t m_spsCountedTo = -1;
     void countSps(const uint8_t* nal);
+    // Where each later file of a join of files begins in the data given (byteOf), until its first SPS is counted
+    std::deque<int64_t> m_spsJoinBytes;
     bool m_h264SPSCont;
     bool m_lastSliceIDR;
     uint32_t m_lastSliceSPS;
@@ -242,6 +265,7 @@ class H264StreamReader final : public MPEGStreamReader
     bool orig_vcl_parameters_present_flag;
     bool m_mvcSubStream;
     bool m_mvcPrimaryStream;
+    bool m_mvcLine = false;  // the line names the MVC view (setIsSubStream), not the stream
     bool m_blurayMode;
     int64_t m_startPts;
 
@@ -330,14 +354,14 @@ class H264StreamReader final : public MPEGStreamReader
     int64_t m_hrdAuVclStart = 0;
     int m_hrdAuAdded = 0;      // the bytes writeAdditionData put in front of it
     bool m_hrdVclNal = false;  // the packet handed over last is (a part of) a VCL or filler NAL unit
-    void countHrdBytes(const AVPacket& avPacket, int added);
+    void countHrdBytes(const MediaPacket& avPacket, int added);
     // start, vclStart: m_hrdBytes and m_hrdVclBytes where the access unit begins
     void hrdAccessUnit(const SPSUnit& sps, bool bufferingPeriod, uint32_t cpbRemovalDelay, SEIUnit& sei, int64_t start,
                        int64_t vclStart);
 
     // The picture timing SEI of the second field of a frame (addFieldTiming), from the one of its first field
-    int addFieldTiming(AVPacket& avPacket);
-    int addFrameData(AVPacket& avPacket);
+    int addFieldTiming(MediaPacket& avPacket);
+    int addFrameData(MediaPacket& avPacket);
     // The pictures that arrive late in the buffer model, said once at the end of the stream (hrdWarning)
     void hrdWarning();
     bool m_hrdLowDelay = false;  // late pictures are allowed (low_delay_hrd_flag)
@@ -367,6 +391,13 @@ class H264StreamReader final : public MPEGStreamReader
     bool m_sizeChangeSaid = false;
     double m_firstSpsFps = 0;  // the rate the first SPS gives, to tell a change of it
     bool m_rateChangeSaid = false;
+    // where in the read buffer the mux wrote an SPS with the rate: an SPS read there again is the one it wrote
+    std::vector<const uint8_t*> m_spsWrittenAt;
+    [[nodiscard]] bool spsWrittenAt(const uint8_t* at) const;
+    void noteSpsRate(double fps);  // the rate of an SPS as it came: the first kept, a change warned of
+    void movedInBuffer(const uint8_t* from, std::ptrdiff_t diff);  // the data from there on moved by diff bytes
+    bool m_rateFromProbe = false;  // the rate was taken from the stream before it was read, not from fps=
+    bool m_noRoomSaid = false;   // an SPS was left without the rate, the read buffer having no room for it
     // Whether the two flags above hold a real stream's values yet, as opposed to the
     // constructor's false. Without it the first SPS was compared against the defaults and
     // reported as a change.
@@ -375,6 +406,7 @@ class H264StreamReader final : public MPEGStreamReader
     // of each kind.
     int m_damagedUnitWarnings = 0;
     int m_damagedSliceWarnings = 0;
+    int64_t m_slicesWithoutSets = 0;  // slices read before an SPS and a PPS to read them with (emptyTrackReason)
     // The order of each picture of the GOP so far and of the GOP before, as an offset from its place in decode order,
     // taken where checkPyramid receives it. A picture whose header is damaged takes the offset of the picture at the
     // same place in the GOP before.

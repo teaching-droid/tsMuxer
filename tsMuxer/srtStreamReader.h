@@ -23,8 +23,13 @@ class SRTStreamReader final : public AbstractStreamReader
    public:
     SRTStreamReader();
     ~SRTStreamReader() override;
-    int readPacket(AVPacket& avPacket) override;
-    int flushPacket(AVPacket& avPacket) override;
+    int readPacket(MediaPacket& avPacket) override;
+    // ** THE PIECES OF A DRAWN SEGMENT STAY TOGETHER. ** The subtitles are drawn into PGS by the PGS reader held here,
+    // whose packets readPacket hands out: a segment over 32 KB comes in pieces with the same times, and more of it
+    // follows where that reader says so (a track taken between two pieces split the segment over two PES). Kept as
+    // text, a subtitle is one packet.
+    [[nodiscard]] bool morePiecesFollow() const override { return !m_keepText && m_dstSubCodec->morePiecesFollow(); }
+    int flushPacket(MediaPacket& avPacket) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
     int64_t getProcessedSize() override { return m_processedSize; }
     // the subtitles read: 0 for an empty file or one that holds no subtitle at all
@@ -39,6 +44,12 @@ class SRTStreamReader final : public AbstractStreamReader
     // A subtitle from a container and the start of the next one of its track, where that comes later than its end (in
     // ms as its SRT text gives them; see AbstractDemuxer::takeNextCueStarts)
     void addNextCueStart(const int64_t ms, const int64_t nextMs) { m_nextCueStarts[ms] = nextMs; }
+    // Where the next file of a join of containers plays (in ms as the SRT text gives it): no subtitle of that file
+    // starts before it (see MovDemuxer::addJoint)
+    void addJoint(const int64_t ms) { m_joints.insert(ms); }
+    // A demux: the record readPacket gave last is left out (by a cut), and the next one takes its number, and the
+    // byte order mark where it was the first
+    void recordLeftOut(const MediaPacket& packet);
     CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
                                int containerStreamIndex);
     // Kept as text the track is SRT, in Matroska S_TEXT/UTF8; otherwise it is drawn into PGS
@@ -96,7 +107,7 @@ class SRTStreamReader final : public AbstractStreamReader
     void setBottomOffset(const int offset) const { m_srtRender->setBottomOffset(offset); }
 
    protected:
-    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, AVPacket& avPacket,
+    int writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, MediaPacket& avPacket,
                           PriorityDataInfo* priorityData) override
     {
         // The picture form needs a header in front of each set; text carries everything it needs
@@ -143,8 +154,11 @@ class SRTStreamReader final : public AbstractStreamReader
     bool m_unseenReported = false;
     // a subtitle that ends where or before it starts was said
     bool m_noLengthReported = false;
+    bool m_pastClockReported = false;            // a subtitle past the internal clock is left out (addCue)
+    int m_pastClockCues = 0;                     // kept as text or drawn: subtitles left out as past the internal clock
     std::set<int64_t> m_touchingCues;            // addTouchingCue
     std::map<int64_t, int64_t> m_nextCueStarts;  // addNextCueStart
+    std::set<int64_t> m_joints;                  // addJoint
     int m_srtRecords = 0;                        // demux: SRT records written so far, which numbers the next
     int64_t m_cuesRead = 0;                      // subtitles read from the file
     int64_t m_skippedLines = 0;                  // lines of text that are not part of any subtitle, passed over
@@ -157,8 +171,8 @@ class SRTStreamReader final : public AbstractStreamReader
     void skipNonCueLine();
     void reportSkippedLines();
     bool m_openEndWarned = false;
-    int readTextPacket(AVPacket& avPacket);
-    void startTextPacket(AVPacket& avPacket);
+    int readTextPacket(MediaPacket& avPacket);
+    void startTextPacket(MediaPacket& avPacket);
     bool prepareTextCue(TextCue& cue, int64_t nextStartMs, int64_t& inMs, int64_t& outMs);
     void appendSrtRecord(const std::string& text, int64_t inMs, int64_t outMs);
     int m_processedSize;

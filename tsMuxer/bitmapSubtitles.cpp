@@ -129,14 +129,14 @@ bool BitmapToPgs::addPicture(const int64_t showTime, const int64_t endTime, cons
     // they were as wide as the picture. Every picture starts an epoch, which only its clear continues, so the window
     // may change from one picture to the next: also on each frame of a fade, a move or karaoke that libass draws.
     const uint16_t top = m_pgs->padToLeastHeight(m_pgs->minLine());
-    const auto lines = static_cast<uint16_t>(FFMAX(8, m_pgs->renderedHeight()));
+    const auto lines = static_cast<uint16_t>(largerOf(8, m_pgs->renderedHeight()));
     const uint16_t left = m_pgs->m_objectLeft;
     const uint16_t width = m_pgs->m_objectWidth;
     const double objectPixels = static_cast<double>(lines) * width;
     const int64_t decodeTime = TextToPGSConverter::objectDecodeTime(objectPixels);
     const int64_t drawTime = TextToPGSConverter::windowDrawTime(objectPixels);
     const int64_t decodeDuration =
-        FFMAX(TextToPGSConverter::windowDrawTime(static_cast<double>(m_width) * m_height), decodeTime) + drawTime;
+        largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_width) * m_height), decodeTime) + drawTime;
     const int64_t pts = llround(inSec * 90000.0);
     const int64_t dts = pts - decodeDuration;
     if (m_waitUntilShown)

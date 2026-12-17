@@ -22,7 +22,7 @@ class SingleFileMuxer final : public AbstractMuxer
    public:
     SingleFileMuxer(MuxerManager* owner);
     ~SingleFileMuxer() override;
-    bool muxPacket(AVPacket& avPacket) override;
+    bool muxPacket(MediaPacket& avPacket) override;
     void intAddStream(const std::string& streamName, const std::string& codecName, int streamIndex,
                       const std::map<std::string, std::string>& params, AbstractStreamReader* codecReader) override;
     bool doFlush() override;
@@ -102,15 +102,22 @@ class SingleFileMuxer final : public AbstractMuxer
         bool failed = false;
     };
     std::map<int, ForcedVobSub> m_forcedVobSub;  // by stream index
-    void writeForcedVobSub(int streamIndex, const AVPacket& avPacket);
+    void writeForcedVobSub(int streamIndex, const MediaPacket& avPacket);
     std::map<std::string, int> m_trackNameTmp;
+    std::vector<std::string> m_partNames;  // the finished parts of split .wav files
+    // Whether a file of this job has that name already, in any folder: those of `except` do not count
+    [[nodiscard]] bool nameTaken(const std::string& name, const StreamInfo* except = nullptr) const;
+    // The name a file of the demux has in the end, where the files are written into a temporary folder first
+    [[nodiscard]] std::string finalName(const std::string& name) const;
+    // The next part of a split .wav file: the number goes up past the names of other tracks and of the sources
+    std::string nextPartName(StreamInfo* streamInfo);
     // std::map<int, std::string> m_fileNames;
     // std::map<int, File> m_file;
     // One track can write more than one file, so each index owns a list. Nearly every track has
     // exactly one entry in its list and behaves as it always did.
     std::map<int, std::vector<StreamInfo*>> m_streamInfo;
     void writeOutBuffer(StreamInfo* streamInfo);
-    bool muxPacketTo(StreamInfo* streamInfo, AVPacket& avPacket);
+    bool muxPacketTo(StreamInfo* streamInfo, MediaPacket& avPacket);
 };
 
 class SingleFileMuxerFactory final : public AbstractMuxerFactory
