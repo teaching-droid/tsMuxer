@@ -24,10 +24,10 @@ class DTSStreamReader final : public SimplePacketizerReader
 
     static constexpr uint32_t DTS_HD_PREFIX = 0x64582025;
 
-    DTSStreamReader() : nblks(0), i_frame_size(0), pi_audio_mode(0), pi_bit_rate_index(0), pi_channels_conf(0)
+    DTSStreamReader() : m_nblks(0), m_coreLen(0), m_amode(0), m_rateIdx(0), m_speakers(0)
     {
-        pi_sample_rate_index = 0;
-        pi_bit_rate = 0;
+        m_sfreqIdx = 0;
+        m_coreBitrate = 0;
         m_dts_hd_mode = false;
         m_downconvertToDTS = false;
         m_useNewStyleAudioPES = false;
@@ -36,16 +36,16 @@ class DTSStreamReader final : public SimplePacketizerReader
         m_frameDuration = 0;
         m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_UNINITIALIZED;
         hd_bitDepth = 0;
-        hd_pi_lfeCnt = pi_lfeCnt = 0;
-        hd_pi_channels = pi_channels = 0;
+        m_hdLfeCount = m_lfeCount = 0;
+        m_hdChannels = m_coreChannels = 0;
         m_hdBitrate = 0;
-        hd_pi_sample_rate = pi_sample_rate = 0;
+        m_hdRate = m_coreRate = 0;
         m_isCoreExists = true;
         m_firstCall = true;
-        pi_frame_length = 0;  // populated from extension substream header (nuExSSFrameDurationCode) when core is absent
+        m_frameSamples = 0;  // populated from extension substream header (nuExSSFrameDurationCode) when core is absent
         m_skippingSamples = 0;
         m_dataSegmentLen = 0;
-        core_ext_mask = 0;
+        m_coreExtMask = 0;
         m_dtsEsChannels = 0;
         m_testMode = false;
         m_isDtsX = false;
@@ -59,12 +59,12 @@ class DTSStreamReader final : public SimplePacketizerReader
     [[nodiscard]] bool getDownconvertToDTS() const { return m_downconvertToDTS; }
     [[nodiscard]] DTSHD_SUBTYPE getDTSHDMode() const { return m_hdType; }
     void setNewStyleAudioPES(const bool value) { m_useNewStyleAudioPES = value; }
-    int getFreq() override { return hd_pi_sample_rate ? hd_pi_sample_rate : pi_sample_rate; }
+    int getFreq() override { return m_hdRate ? m_hdRate : m_coreRate; }
     // The core's rate where a DTS-HD part above it has its own. With down-to-dts only the core is written, so the
     // higher rate is not named either.
-    int getCoreFreq() override { return m_isCoreExists && hd_pi_sample_rate ? pi_sample_rate : 0; }
+    int getCoreFreq() override { return m_isCoreExists && m_hdRate ? m_coreRate : 0; }
     int getAltFreq() override { return m_downconvertToDTS && getCoreFreq() ? getCoreFreq() : getFreq(); }
-    uint8_t getChannels() override { return hd_pi_channels ? hd_pi_channels : pi_channels; }
+    uint8_t getChannels() override { return m_hdChannels ? m_hdChannels : m_coreChannels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
     bool isPriorityData(MediaPacket* packet) override;
@@ -115,7 +115,7 @@ class DTSStreamReader final : public SimplePacketizerReader
     int64_t getProcessedSize() override;
 
    protected:
-    int getHeaderLen() override { return DTS_HEADER_SIZE; }
+    int getHeaderLen() override { return CORE_HEADER_BYTES; }
     int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
     uint8_t* findFrame(uint8_t* buff, uint8_t* end) override;
     int wholeFrameSizeAt(const uint8_t* p, const uint8_t* end) override;
@@ -153,25 +153,25 @@ class DTSStreamReader final : public SimplePacketizerReader
     bool m_dts_hd_mode;
     bool m_downconvertToDTS;
     static const CodecInfo m_codecInfo;
-    static constexpr unsigned DTS_HEADER_SIZE = 14;
+    static constexpr unsigned CORE_HEADER_BYTES = 14;
 
     // unsigned int i_audio_mode;
-    int nblks;
-    int i_frame_size;
-    int pi_audio_mode;
-    int pi_sample_rate;
-    int hd_pi_sample_rate;
-    unsigned pi_sample_rate_index;
-    unsigned pi_bit_rate_index;
-    int pi_bit_rate;
-    int pi_frame_length;
-    int pi_channels_conf;
+    int m_nblks;
+    int m_coreLen;
+    int m_amode;
+    int m_coreRate;
+    int m_hdRate;
+    unsigned m_sfreqIdx;
+    unsigned m_rateIdx;
+    int m_coreBitrate;
+    int m_frameSamples;
+    int m_speakers;
 
-    uint8_t pi_channels;
-    int pi_lfeCnt;
+    uint8_t m_coreChannels;
+    int m_lfeCount;
 
-    uint8_t hd_pi_channels;
-    int hd_pi_lfeCnt;
+    uint8_t m_hdChannels;
+    int m_hdLfeCount;
 
     int hd_bitDepth;
     int m_hdBitrate;
@@ -179,7 +179,7 @@ class DTSStreamReader final : public SimplePacketizerReader
     bool m_firstCall;
     int m_skippingSamples;
     int64_t m_dataSegmentLen;
-    int core_ext_mask;
+    int m_coreExtMask;
     int m_dtsEsChannels;
     bool m_testMode;
     bool m_isDtsX;
@@ -192,11 +192,11 @@ class DTSStreamReader final : public SimplePacketizerReader
     int m_coreFrameSize = 0;        // the length of the last core frame read, for frameLayoutKey
     bool m_coreAlone = false;       // the core just read is sent without its extension, which was cut (decodeFrame)
     int64_t m_cutExtensionAt = -1;  // where in the stream the last cut extension was reported as lost
-    int syncInfo16be(const uint8_t* p_buf);
+    // the first core sync in [start, end), any word form, or nullptr
+    static uint8_t* findCoreSync(uint8_t* start, uint8_t* end);
     static const uint8_t* nextFrameInside(const uint8_t* frame, const uint8_t* next, const uint8_t* end);
-    int testSyncInfo16be(const uint8_t* p_buf);
-    static int buf14To16(uint8_t* p_out, const uint8_t* p_in, int i_in, int i_le);
-    static void BufLeToBe(uint8_t* p_out, const uint8_t* p_in, int i_in);
+    // reads the core header at start and keeps its values; the core frame length, or 0 when it is not taken
+    int decodeCoreHeader(const uint8_t* start);
     [[nodiscard]] int getSurroundModeCode() const;
     int decodeHdInfo(uint8_t* buff, const uint8_t* end);
     void probeDtsX(uint8_t* buff, const uint8_t* end);

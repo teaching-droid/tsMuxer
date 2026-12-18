@@ -12,41 +12,52 @@
 #include "pgsStreamReader.h"
 #include "vodCoreException.h"
 
-// static constexpr int DCA_EXT_CORE = 0x001;       ///< core in core substream
-static constexpr int DCA_EXT_XXCH = 0x002;       ///< XXCh channels extension in core substream
-static constexpr int DCA_EXT_X96 = 0x004;        ///< 96/24 extension in core substream
-static constexpr int DCA_EXT_XCH = 0x008;        ///< XCh channel extension in core substream
-static constexpr int DCA_EXT_EXSS_CORE = 0x010;  ///< core in ExSS (extension substream)
-static constexpr int DCA_EXT_EXSS_XBR = 0x020;   ///< extended bitrate extension in ExSS
-static constexpr int DCA_EXT_EXSS_XXCH = 0x040;  ///< XXCh channels extension in ExSS
-static constexpr int DCA_EXT_EXSS_X96 = 0x080;   ///< 96/24 extension in ExSS
-static constexpr int DCA_EXT_EXSS_LBR = 0x100;   ///< low bitrate component in ExSS
-static constexpr int DCA_EXT_EXSS_XLL = 0x200;   ///< lossless extension in ExSS
-static constexpr int DCA_EXT_EXSS_RSV1 = 0x400;  ///< reserved, size only
-static constexpr int DCA_EXT_EXSS_RSV2 = 0x800;  ///< reserved, size only
+// Extension mask bits. The first three are the extensions a core header names; the others are the components an
+// extension substream asset holds.
+static constexpr int CORE_EXT_XXCH = 0x002;
+static constexpr int CORE_EXT_X96 = 0x004;
+static constexpr int CORE_EXT_XCH = 0x008;
+static constexpr int SSMASK_CORE = 0x010;
+static constexpr int SSMASK_XBR = 0x020;
+static constexpr int SSMASK_XXCH = 0x040;
+static constexpr int SSMASK_X96 = 0x080;
+static constexpr int SSMASK_LBR = 0x100;
+static constexpr int SSMASK_XLL = 0x200;
+static constexpr int SSMASK_RES1 = 0x400;
+static constexpr int SSMASK_RES2 = 0x800;
 
-/// Extension components appear inside an asset in this order.
-static constexpr int DCA_EXSS_COMPONENTS[] = {DCA_EXT_EXSS_CORE, DCA_EXT_EXSS_XBR, DCA_EXT_EXSS_XXCH,
-                                              DCA_EXT_EXSS_X96,  DCA_EXT_EXSS_LBR, DCA_EXT_EXSS_XLL};
+// Speaker positions of a core channel arrangement: left, right, centre, rear centre, rear left, rear right, middle
+// left, middle right, low frequency effects, and the mark of a dual mono arrangement
+static constexpr int SPKR_L = 0x001;
+static constexpr int SPKR_R = 0x002;
+static constexpr int SPKR_C = 0x004;
+static constexpr int SPKR_RC = 0x008;
+static constexpr int SPKR_RL = 0x010;
+static constexpr int SPKR_RR = 0x020;
+static constexpr int SPKR_ML = 0x040;
+static constexpr int SPKR_MR = 0x080;
+static constexpr int SPKR_LFE = 0x100;
+static constexpr int SPKR_DUALMONO = 0x200;
+static constexpr int ssComponentOrder[] = {SSMASK_CORE, SSMASK_XBR, SSMASK_XXCH, SSMASK_X96, SSMASK_LBR, SSMASK_XLL};
 
-static constexpr int dca_ext_audio_descr_mask[] = {
-    DCA_EXT_XCH, -1, DCA_EXT_X96, DCA_EXT_XCH | DCA_EXT_X96, -1, -1, DCA_EXT_XXCH, -1,
-};
+// Core sample rate in Hz by SFREQ; 0 where the index gives no rate
+static constexpr int coreSampleRates[16] = {0,     8000, 16000, 32000, 0,     0,     11025, 22050,
+                                            44100, 0,    0,     12000, 24000, 48000, 96000, 192000};
 
-static constexpr int ppi_dts_samplerate[] = {
-    0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 96000, 192000,
-};
+// Core bit rate in bit/s by RATE; 1, 2 and 3 stand for an open, a variable and a lossless rate
+static constexpr int coreBitRates[32] = {32000,   56000,   64000,   96000,   112000,  128000,  192000,  224000,
+                                         256000,  320000,  384000,  448000,  512000,  576000,  640000,  768000,
+                                         896000,  1024000, 1152000, 1280000, 1344000, 1408000, 1411200, 1472000,
+                                         1536000, 1920000, 2048000, 3072000, 3840000, 1,       2,       3};
 
 static constexpr int dtshd_samplerate[] = {
     0x1F40,  0x3E80,  0x7D00, 0x0FA00, 0x1F400, 0x5622,  0x0AC44, 0x15888,
     0x2B110, 0x56220, 0x2EE0, 0x5DC0,  0x0BB80, 0x17700, 0x2EE00, 0x5DC00,
 };
 
-static constexpr int ppi_dts_bitrate[] = {
-    32000,   56000,   64000,   96000,   112000,  128000,  192000,  224000,     256000,         320000,         384000,
-    448000,  512000,  576000,  640000,  768000,  896000,  1024000, 1152000,    1280000,        1344000,        1408000,
-    1411200, 1472000, 1536000, 1920000, 2048000, 3072000, 3840000, 1 /*open*/, 2 /*variable*/, 3 /*lossless*/,
-};
+// Core extension mask by EXT_AUDIO_ID, when EXT_AUDIO is set; -1 for the ids without an extension of their own
+static constexpr int coreExtByAudioId[8] = {CORE_EXT_XCH, -1, CORE_EXT_X96,  CORE_EXT_XCH | CORE_EXT_X96,
+                                            -1,           -1, CORE_EXT_XXCH, -1};
 
 static constexpr int64_t AUPR_HDR = 0x415550522D484452ll;
 static constexpr int64_t AUPRINFO = 0x41555052494E464Fll;
@@ -62,18 +73,60 @@ static constexpr int64_t NAVI_TBL = 0x4E4156492D54424Cll;
 static constexpr int64_t STRMDATA = 0x5354524D44415441ll;
 static constexpr int64_t TIMECODE = 0x54494D45434F4445ll;
 
-static constexpr int AOUT_CHAN_CENTER = 0x1;
-static constexpr int AOUT_CHAN_LEFT = 0x2;
-static constexpr int AOUT_CHAN_RIGHT = 0x4;
-static constexpr int AOUT_CHAN_REARCENTER = 0x10;
-static constexpr int AOUT_CHAN_REARLEFT = 0x20;
-static constexpr int AOUT_CHAN_REARRIGHT = 0x40;
-static constexpr int AOUT_CHAN_MIDDLELEFT = 0x100;
-static constexpr int AOUT_CHAN_MIDDLERIGHT = 0x200;
-static constexpr int AOUT_CHAN_LFE = 0x1000;
-// static constexpr int AOUT_CHAN_DOLBYSTEREO = 0x10000;
-static constexpr int AOUT_CHAN_DUALMONO = 0x20000;
-// static constexpr int AOUT_CHAN_REVERSESTEREO = 0x40000;
+namespace
+{
+// Channel count and speaker set by AMODE 0..14; a count below 0 leaves the count as it is
+struct CoreArrangement
+{
+    int channels;
+    int speakers;
+};
+constexpr CoreArrangement coreArrangements[15] = {
+    {-1, SPKR_C},
+    {-1, SPKR_L | SPKR_R | SPKR_DUALMONO},
+    {2, SPKR_L | SPKR_R},
+    {2, SPKR_L | SPKR_R},
+    {2, SPKR_L | SPKR_R},
+    {3, SPKR_L | SPKR_R | SPKR_C},
+    {3, SPKR_L | SPKR_R | SPKR_RC},
+    {4, SPKR_L | SPKR_R | SPKR_C | SPKR_RC},
+    {4, SPKR_L | SPKR_R | SPKR_RL | SPKR_RR},
+    {5, SPKR_L | SPKR_R | SPKR_C | SPKR_RL | SPKR_RR},
+    {6, SPKR_L | SPKR_R | SPKR_ML | SPKR_MR | SPKR_RL | SPKR_RR},
+    {6, SPKR_L | SPKR_R | SPKR_ML | SPKR_MR | SPKR_RL | SPKR_RR},
+    {7, SPKR_L | SPKR_R | SPKR_C | SPKR_ML | SPKR_MR | SPKR_RL | SPKR_RR},
+    {8, SPKR_L | SPKR_R | SPKR_C | SPKR_ML | SPKR_MR | SPKR_RL | SPKR_RR | SPKR_LFE},
+    {8, SPKR_L | SPKR_R | SPKR_C | SPKR_ML | SPKR_MR | SPKR_RL | SPKR_RR | SPKR_LFE},
+};
+
+// The word forms a core frame can start in
+enum class CoreSync
+{
+    none,
+    be16,  // 7F FE 80 01
+    le16,  // FE 7F 01 80
+    be14,  // 1F FF E8 00 07 Fx
+    le14   // FF 1F 00 E8 Fx 07
+};
+
+// The form of the core sync at p, with avail bytes readable from p. The 16-bit forms need 5 bytes, the 14-bit forms 7.
+CoreSync coreSyncAt(const uint8_t* p, const std::ptrdiff_t avail)
+{
+    if (avail < 5)
+        return CoreSync::none;
+    if (p[0] == 0x7f && p[1] == 0xfe && p[2] == 0x80 && p[3] == 0x01)
+        return CoreSync::be16;
+    if (p[0] == 0xfe && p[1] == 0x7f && p[2] == 0x01 && p[3] == 0x80)
+        return CoreSync::le16;
+    if (avail < 7)
+        return CoreSync::none;
+    if (p[0] == 0x1f && p[1] == 0xff && p[2] == 0xe8 && p[3] == 0x00 && p[4] == 0x07 && (p[5] & 0xf0) == 0xf0)
+        return CoreSync::be14;
+    if (p[0] == 0xff && p[1] == 0x1f && p[2] == 0x00 && p[3] == 0xe8 && (p[4] & 0xf0) == 0xf0 && p[5] == 0x07)
+        return CoreSync::le14;
+    return CoreSync::none;
+}
+}  // namespace
 
 using namespace std;
 
@@ -99,26 +152,26 @@ int DTSStreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, const bo
     // EN 300 468 gives to the default_authority_descriptor, so a receiver did not take it for DTS, nor did tsMuxeR's
     // own reader; and a stream of another frame length, or without a core as DTS Express is, got the registration
     // "DTS " and the values of a core it does not have. Such a stream is left without both.
-    if (!m_isCoreExists || (pi_frame_length != 512 && pi_frame_length != 1024 && pi_frame_length != 2048))
+    if (!m_isCoreExists || (m_frameSamples != 512 && m_frameSamples != 1024 && m_frameSamples != 2048))
         return 0;
     *dstBuff++ = static_cast<int>(TSDescriptorTag::REGISTRATION);  // descriptor tag
     *dstBuff++ = 4;                                                // descriptor length
     *dstBuff++ = 'D';
     *dstBuff++ = 'T';
     *dstBuff++ = 'S';
-    *dstBuff++ = pi_frame_length == 512 ? '1' : pi_frame_length == 1024 ? '2' : '3';
+    *dstBuff++ = m_frameSamples == 512 ? '1' : m_frameSamples == 1024 ? '2' : '3';
 
     BitStreamWriter bitWriter{};
 
     *dstBuff++ = static_cast<uint8_t>(TSDescriptorTag::DVB_DTS);  // descriptor tag;
     *dstBuff++ = 5;                                               // descriptor length
     bitWriter.setBuffer(dstBuff, dstBuff + 5);
-    bitWriter.putBits(4, pi_sample_rate_index);
-    bitWriter.putBits(6, pi_bit_rate_index);
-    bitWriter.putBits(7, nblks);
+    bitWriter.putBits(4, m_sfreqIdx);
+    bitWriter.putBits(6, m_rateIdx);
+    bitWriter.putBits(7, m_nblks);
     bitWriter.putBits(14, len);
     bitWriter.putBits(6, getSurroundModeCode());
-    bitWriter.putBits(1, (pi_channels_conf & AOUT_CHAN_LFE) ? 1 : 0);
+    bitWriter.putBits(1, (m_speakers & SPKR_LFE) ? 1 : 0);
     bitWriter.putBits(2, m_dtsEsChannels ? 1 : 0);  // DTS-EX flag
     bitWriter.flushBits();
 
@@ -146,26 +199,20 @@ void DTSStreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket&
 int DTSStreamReader::getSurroundModeCode() const
 {
     int rez = 0;
-    if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT) &&
-        (pi_channels_conf & AOUT_CHAN_CENTER) && (pi_channels_conf & AOUT_CHAN_REARLEFT) &&
-        (pi_channels_conf & AOUT_CHAN_REARRIGHT))
+    if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R) && (m_speakers & SPKR_C) && (m_speakers & SPKR_RL) &&
+        (m_speakers & SPKR_RR))
         rez = 0x09;
-    else if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT) &&
-             (pi_channels_conf & AOUT_CHAN_REARLEFT) && (pi_channels_conf & AOUT_CHAN_REARRIGHT))
+    else if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R) && (m_speakers & SPKR_RL) && (m_speakers & SPKR_RR))
         rez = 0x08;
-    else if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT) &&
-             (pi_channels_conf & AOUT_CHAN_CENTER) &&
-             ((pi_channels_conf & AOUT_CHAN_REARLEFT) || (pi_channels_conf & AOUT_CHAN_REARRIGHT) ||
-              (pi_channels_conf & AOUT_CHAN_REARCENTER)))
+    else if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R) && (m_speakers & SPKR_C) &&
+             ((m_speakers & SPKR_RL) || (m_speakers & SPKR_RR) || (m_speakers & SPKR_RC)))
         rez = 0x07;
-    else if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT) &&
-             ((pi_channels_conf & AOUT_CHAN_REARLEFT) || (pi_channels_conf & AOUT_CHAN_REARRIGHT) ||
-              (pi_channels_conf & AOUT_CHAN_REARCENTER)))
+    else if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R) &&
+             ((m_speakers & SPKR_RL) || (m_speakers & SPKR_RR) || (m_speakers & SPKR_RC)))
         rez = 0x06;
-    else if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT) &&
-             (pi_channels_conf & AOUT_CHAN_CENTER))
+    else if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R) && (m_speakers & SPKR_C))
         rez = 0x05;
-    else if ((pi_channels_conf & AOUT_CHAN_LEFT) && (pi_channels_conf & AOUT_CHAN_RIGHT))
+    else if ((m_speakers & SPKR_L) && (m_speakers & SPKR_R))
         rez = 0x02;
     return rez;
 }
@@ -264,34 +311,7 @@ uint8_t* DTSStreamReader::findFrame(uint8_t* buff, uint8_t* end)
         return nullptr;
     }
 
-    for (uint8_t* p_buf = buff; p_buf < end - 4; p_buf++)
-    {
-        if (p_buf < end - 6)
-        {
-            if (p_buf[0] == 0xff && p_buf[1] == 0x1f && p_buf[2] == 0x00 && p_buf[3] == 0xe8 &&
-                (p_buf[4] & 0xf0) == 0xf0 && p_buf[5] == 0x07)
-            {
-                return p_buf;
-            }
-            // 14 bits, big endian version of the bitstream
-            if (p_buf[0] == 0x1f && p_buf[1] == 0xff && p_buf[2] == 0xe8 && p_buf[3] == 0x00 && p_buf[4] == 0x07 &&
-                (p_buf[5] & 0xf0) == 0xf0)
-            {
-                return p_buf;
-            }
-        }
-        // 16 bits, big endian version of the bitstream
-        if (p_buf[0] == 0x7f && p_buf[1] == 0xfe && p_buf[2] == 0x80 && p_buf[3] == 0x01)
-        {
-            return p_buf;
-        }
-        // 16 bits, little endian version of the bitstream
-        if (p_buf[0] == 0xfe && p_buf[1] == 0x7f && p_buf[2] == 0x01 && p_buf[3] == 0x80)
-        {
-            return p_buf;
-        }
-    }
-    return nullptr;
+    return findCoreSync(buff, end);
 }
 
 int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
@@ -354,8 +374,8 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
             static constexpr int refClocks[] = {32000, 44100, 48000, 0};
             refClock = refClocks[reader.getBits<uint8_t>(2)];  // nuRefClockCode
             const auto nuExSSFrameDurationCode = reader.getBits<uint8_t>(3) + 1;
-            if (pi_frame_length == 0)
-                pi_frame_length = nuExSSFrameDurationCode << 9;
+            if (m_frameSamples == 0)
+                m_frameSamples = nuExSSFrameDurationCode << 9;
 
             if (reader.getBit())
             {
@@ -403,14 +423,14 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
                 }
                 const auto nuBitResolution = reader.getBits<uint8_t>(5) + 1;
                 const auto nuMaxSampleRate = reader.getBits<uint8_t>(4);
-                hd_pi_channels = reader.getBits<uint8_t>(8) + 1;
+                m_hdChannels = reader.getBits<uint8_t>(8) + 1;
                 uint16_t nuSpkrActivityMask = 0;
                 if (reader.getBit())  // bOne2OneMapChannels2Speakers
                 {
-                    if (hd_pi_channels > 2)
+                    if (m_hdChannels > 2)
                         reader.skipBit();  // bEmbeddedStereoFlag
 
-                    if (hd_pi_channels > 6)
+                    if (m_hdChannels > 6)
                         reader.skipBit();  // bEmbeddedSixChFlag
 
                     if (reader.getBit())  // bSpkrMaskEnabled
@@ -419,26 +439,26 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
                         nuSpkrActivityMask = reader.getBits<uint16_t>(nuNumBits4SAMask);
                     }
                 }
-                hd_pi_sample_rate = dtshd_samplerate[nuMaxSampleRate];
+                m_hdRate = dtshd_samplerate[nuMaxSampleRate];
                 hd_bitDepth = nuBitResolution;
 
                 // Divided by the sample rate, the frames of a 96 kHz stream without a core were timed at half their
                 // length, so its sound ran twice as fast as the picture; and the bitrate of a 96 kHz stream was given
                 // as twice what it is.
                 if (!m_isCoreExists)
-                    m_frameDuration = static_cast<double>(pi_frame_length) * INTERNAL_PTS_FREQ /
-                                      (refClock ? refClock : hd_pi_sample_rate);
+                    m_frameDuration =
+                        static_cast<double>(m_frameSamples) * INTERNAL_PTS_FREQ / (refClock ? refClock : m_hdRate);
 
                 if (m_hdType != DTSHD_SUBTYPE::DTS_SUBTYPE_MASTER_AUDIO && m_frameDuration > 0)
                     m_hdBitrate = lround(INTERNAL_PTS_FREQ / m_frameDuration * hdFrameSize * 8);
 
-                hd_pi_lfeCnt = 0;
+                m_hdLfeCount = 0;
 
                 if ((nuSpkrActivityMask & 0x8) == 0x8)
-                    ++hd_pi_lfeCnt;
+                    ++m_hdLfeCount;
 
                 if ((nuSpkrActivityMask & 0x1000) == 0x1000)
-                    ++hd_pi_lfeCnt;
+                    ++m_hdLfeCount;
             }
         }
         return hdFrameSize;
@@ -666,40 +686,40 @@ static bool parseAssetDescriptor(BitStreamReader& reader, const DtsExssHeader& h
     }
 
     // decoder navigation data: which components are present and how big they are
-    int compSize[std::size(DCA_EXSS_COMPONENTS)] = {};
+    int compSize[std::size(ssComponentOrder)] = {};
     const unsigned codingMode = reader.getBits(2);
     if (codingMode == 0)
     {
         a.extMask = static_cast<int>(reader.getBits(12));
-        if (a.extMask & DCA_EXT_EXSS_CORE)
+        if (a.extMask & SSMASK_CORE)
         {
             compSize[0] = static_cast<int>(reader.getBits(14)) + 1;
             if (reader.getBit())
                 reader.skipBits(2);  // core sample rate and band limit info
         }
-        if (a.extMask & DCA_EXT_EXSS_XBR)
+        if (a.extMask & SSMASK_XBR)
             compSize[1] = static_cast<int>(reader.getBits(14)) + 1;
-        if (a.extMask & DCA_EXT_EXSS_XXCH)
+        if (a.extMask & SSMASK_XXCH)
             compSize[2] = static_cast<int>(reader.getBits(14)) + 1;
-        if (a.extMask & DCA_EXT_EXSS_X96)
+        if (a.extMask & SSMASK_X96)
             compSize[3] = static_cast<int>(reader.getBits(12)) + 1;
-        if (a.extMask & DCA_EXT_EXSS_LBR)
+        if (a.extMask & SSMASK_LBR)
             compSize[4] = parseLbrParameters(reader);
-        if (a.extMask & DCA_EXT_EXSS_XLL)
+        if (a.extMask & SSMASK_XLL)
             compSize[5] = parseXllParameters(reader, h, a);
-        if (a.extMask & DCA_EXT_EXSS_RSV1)
+        if (a.extMask & SSMASK_RES1)
             reader.skipBits(16);
-        if (a.extMask & DCA_EXT_EXSS_RSV2)
+        if (a.extMask & SSMASK_RES2)
             reader.skipBits(16);
     }
     else if (codingMode == 1)
     {
-        a.extMask = DCA_EXT_EXSS_XLL;
+        a.extMask = SSMASK_XLL;
         compSize[5] = parseXllParameters(reader, h, a);
     }
     else if (codingMode == 2)
     {
-        a.extMask = DCA_EXT_EXSS_LBR;
+        a.extMask = SSMASK_LBR;
         compSize[4] = parseLbrParameters(reader);
     }
     else
@@ -713,13 +733,13 @@ static bool parseAssetDescriptor(BitStreamReader& reader, const DtsExssHeader& h
 
     int offset = a.offset;
     int left = a.size;
-    for (size_t i = 0; i < std::size(DCA_EXSS_COMPONENTS); ++i)
+    for (size_t i = 0; i < std::size(ssComponentOrder); ++i)
     {
-        if (!(a.extMask & DCA_EXSS_COMPONENTS[i]))
+        if (!(a.extMask & ssComponentOrder[i]))
             continue;
         if (compSize[i] > left)
             return false;
-        if (DCA_EXSS_COMPONENTS[i] == DCA_EXT_EXSS_XLL)
+        if (ssComponentOrder[i] == SSMASK_XLL)
         {
             a.xllOffset = offset;
             a.xllSize = compSize[i];
@@ -782,7 +802,7 @@ static bool xllTrailerWord(const uint8_t* buf, const int len, uint32_t& word)
         reader.skipBits(nCh);  // residual encoding flags
         reader.skipBits(5);    // PCM bit resolution
         reader.skipBits(5);    // storage bit resolution
-        const int freq = ppi_dts_samplerate[reader.getBits(4)];
+        const int freq = coreSampleRates[reader.getBits(4)];
         chsFreqBands[i] = freq > 96000 ? 2 : 1;
         if (chsFreqBands[i] > nFreqBands)
             nFreqBands = chsFreqBands[i];
@@ -897,7 +917,7 @@ void DTSStreamReader::probeDtsX(uint8_t* buff, const uint8_t* end)
         for (int i = 0; i < h.nAssets; ++i)
         {
             const DtsExssAsset& a = assets[i];
-            if (!(a.extMask & DCA_EXT_EXSS_XLL) || a.xllSize <= 0 || a.xllOffset + a.xllSize > h.frameSize)
+            if (!(a.extMask & SSMASK_XLL) || a.xllSize <= 0 || a.xllOffset + a.xllSize > h.frameSize)
                 continue;
             // A non zero decoding delay means this XLL frame started in an earlier
             // extension substream frame, so its end is not reachable from here.
@@ -932,7 +952,7 @@ void DTSStreamReader::probeDtsX(uint8_t* buff, const uint8_t* end)
 void DTSStreamReader::fillDiscoveryData(StreamDiscoveryData& data)
 {
     SimplePacketizerReader::fillDiscoveryData(data);  // sampleRate, channels
-    data.bitrate = pi_bit_rate;
+    data.bitrate = m_coreBitrate;
     data.bitsPerSample = hd_bitDepth;
 }
 
@@ -940,22 +960,22 @@ void DTSStreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
 {
     if (data.sampleRate > 0)
     {
-        pi_sample_rate = data.sampleRate;
+        m_coreRate = data.sampleRate;
     }
     if (data.channels > 0)
     {
-        pi_channels = static_cast<uint8_t>(data.channels);
+        m_coreChannels = static_cast<uint8_t>(data.channels);
     }
     if (data.bitrate > 0)
     {
-        pi_bit_rate = data.bitrate;
+        m_coreBitrate = data.bitrate;
     }
 }
 
 bool DTSStreamReader::isPriorityData(MediaPacket* packet)
 {
     return packet->payloadSize >= 2 && ((packet->payload[0] == 0x7f && packet->payload[1] == 0xfe) ||
-                                 (packet->payload[0] == 0xfe && packet->payload[1] == 0x7f));
+                                        (packet->payload[0] == 0xfe && packet->payload[1] == 0x7f));
 }
 
 bool DTSStreamReader::isSecondary() { return m_secondary; }
@@ -973,11 +993,11 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
             end = front;
     }
     uint8_t* afterFrameData = buff;
-    i_frame_size = 0;
+    m_coreLen = 0;
     m_coreAlone = false;
     // The sync word, and for a core its 14 byte header, are read before anything else; a frame that starts in the
     // last bytes of a read block was read past the block's end (as the AC-3 header was)
-    if (end - buff < 4 || (m_isCoreExists && end - buff < static_cast<int>(DTS_HEADER_SIZE)))
+    if (end - buff < 4 || (m_isCoreExists && end - buff < static_cast<int>(CORE_HEADER_BYTES)))
         return NOT_ENOUGH_BUFFER;
     if (m_isCoreExists)
     {
@@ -989,146 +1009,10 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         }
         m_state = DTSDecodeState::stDecodeDTS;
 
-        // 14 bits, little endian version of the bitstream
-        if (buff[0] == 0xff && buff[1] == 0x1f && buff[2] == 0x00 && buff[3] == 0xe8 && (buff[4] & 0xf0) == 0xf0 &&
-            buff[5] == 0x07)
-        {
-            uint8_t conv_buf[DTS_HEADER_SIZE];
-            buf14To16(conv_buf, buff, DTS_HEADER_SIZE, 1);
-            i_frame_size = syncInfo16be(conv_buf);
-            i_frame_size = i_frame_size * 8 / 14 * 2;
-        }
-        // 14 bits, big endian version of the bitstream
-        else if (buff[0] == 0x1f && buff[1] == 0xff && buff[2] == 0xe8 && buff[3] == 0x00 && buff[4] == 0x07 &&
-                 (buff[5] & 0xf0) == 0xf0)
-        {
-            uint8_t conv_buf[DTS_HEADER_SIZE];
-            buf14To16(conv_buf, buff, DTS_HEADER_SIZE, 0);
-            i_frame_size = syncInfo16be(conv_buf);
-            i_frame_size = i_frame_size * 8 / 14 * 2;
-        }
-        // 16 bits, big endian version of the bitstream
-        else if (buff[0] == 0x7f && buff[1] == 0xfe && buff[2] == 0x80 && buff[3] == 0x01)
-        {
-            i_frame_size = syncInfo16be(buff);
-        }
-        // 16 bits, little endian version of the bitstream
-        else if (buff[0] == 0xfe && buff[1] == 0x7f && buff[2] == 0x01 && buff[3] == 0x80)
-        {
-            uint8_t conv_buf[DTS_HEADER_SIZE];
-            BufLeToBe(conv_buf, buff, DTS_HEADER_SIZE);
-            i_frame_size = syncInfo16be(buff);
-        }
-        else
+        if (decodeCoreHeader(buff) == 0)
             return 0;
 
-        // ** A LENGTH THE HEADER CANNOT HAVE. ** FSIZE gives a frame of 96 bytes or more and NBLKS 6 blocks of 32
-        // samples or more; smaller values are not DTS. They were taken: a frame of 1 byte was read in data that only
-        // has a sync word in it, which matters most where frames count one by one (goodFramesAnywhere).
-        if (i_frame_size < 96 || nblks < 5)
-            return 0;
-
-        switch (pi_audio_mode & 0xffff)
-        {
-        case 0x0:
-            // Mono
-            pi_channels_conf = AOUT_CHAN_CENTER;
-            break;
-        case 0x1:
-            // Dual-mono = stereo + dual-mono
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_DUALMONO;
-            break;
-        case 0x2:
-        case 0x3:
-        case 0x4:
-            // Stereo
-            pi_channels = 2;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT;
-            break;
-        case 0x5:
-            // 3F
-            pi_channels = 3;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_CENTER;
-            break;
-        case 0x6:
-            // 2F/1R
-            pi_channels = 3;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_REARCENTER;
-            break;
-        case 0x7:
-            // 3F/1R
-            pi_channels = 4;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_CENTER | AOUT_CHAN_REARCENTER;
-            break;
-        case 0x8:
-            // 2F2R
-            pi_channels = 4;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_REARLEFT | AOUT_CHAN_REARRIGHT;
-            break;
-        case 0x9:
-            // 3F2R
-            pi_channels = 5;
-            pi_channels_conf =
-                AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_CENTER | AOUT_CHAN_REARLEFT | AOUT_CHAN_REARRIGHT;
-            break;
-        case 0xA:
-        case 0xB:
-            // 2F2M2R
-            pi_channels = 6;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_MIDDLELEFT | AOUT_CHAN_MIDDLERIGHT |
-                               AOUT_CHAN_REARLEFT | AOUT_CHAN_REARRIGHT;
-            break;
-        case 0xC:
-            // 3F2M2R
-            pi_channels = 7;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_CENTER | AOUT_CHAN_MIDDLELEFT |
-                               AOUT_CHAN_MIDDLERIGHT | AOUT_CHAN_REARLEFT | AOUT_CHAN_REARRIGHT;
-            break;
-        case 0xD:
-        case 0xE:
-            // 3F2M2R/LFE
-            pi_channels = 8;
-            pi_channels_conf = AOUT_CHAN_LEFT | AOUT_CHAN_RIGHT | AOUT_CHAN_CENTER | AOUT_CHAN_MIDDLELEFT |
-                               AOUT_CHAN_MIDDLERIGHT | AOUT_CHAN_REARLEFT | AOUT_CHAN_REARRIGHT | AOUT_CHAN_LFE;
-            break;
-        default:
-            if (pi_audio_mode <= 63)
-            {
-                // User defined
-                pi_channels = 0;
-                pi_channels_conf = 0;
-            }
-            else
-                return 0;
-        }
-
-        if (pi_audio_mode & 0x10000)
-        {
-            (pi_channels)++;
-            pi_channels_conf |= AOUT_CHAN_LFE;
-            pi_lfeCnt = 1;
-        }
-
-        if (pi_sample_rate_index >= std::size(ppi_dts_samplerate))
-        {
-            return 0;
-        }
-        pi_sample_rate = ppi_dts_samplerate[pi_sample_rate_index];
-        if (!pi_sample_rate)
-            return 0;
-
-        if (pi_bit_rate_index >= std::size(ppi_dts_bitrate))
-        {
-            return 0;
-        }
-        pi_bit_rate = ppi_dts_bitrate[pi_bit_rate_index];
-        if (!pi_bit_rate)
-            return 0;
-
-        pi_frame_length = (nblks + 1) * 32;
-        m_frameDuration = static_cast<double>(pi_frame_length) * INTERNAL_PTS_FREQ / pi_sample_rate;
-
-        afterFrameData = buff + i_frame_size;
+        afterFrameData = buff + m_coreLen;
         // ** THE FRAME OF A BURST IS WHOLE WHEN ITS LENGTH IS THERE. ** A core frame waits for four bytes behind it,
         // which tell whether an extension follows. A frame taken out of a burst has none behind it: such a burst holds
         // a core frame alone, and the frames come one by one as their bursts are read. In front of samples without
@@ -1151,20 +1035,20 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         // lost packet took, has no frame inside it and is kept as it always was. Only the 16 bit big endian core is
         // asked: its length is exact, where the 14 bit forms give it rounded, and the little endian form keeps the
         // behaviour it had.
-        m_coreFrameSize = i_frame_size;
+        m_coreFrameSize = m_coreLen;
         if (buff[0] == 0x7f && buff[1] == 0xfe && nextFrameInside(buff, afterFrameData, end) != nullptr)
             return 0;
 
         if (m_testMode && m_dtsEsChannels == 0)
         {
             auto curPtr32 = UnalignedPtr<uint32_t>(buff + 16);
-            const int findSize = smallerOf((int)(end - buff), i_frame_size) / 4 - 4;
+            const int findSize = smallerOf((int)(end - buff), m_coreLen) / 4 - 4;
             for (int i = 0; i < findSize; ++i)
             {
                 if (*curPtr32++ == 0x5a5a5a5a)
                 {
                     const auto exHeader = curPtr32.bytes();
-                    const int dataRest = static_cast<int>(buff + i_frame_size - exHeader);
+                    const int dataRest = static_cast<int>(buff + m_coreLen - exHeader);
                     const int frameSize = (exHeader[0] << 2) + (exHeader[1] >> 6) - 4;  // remove 4 bytes of ext world
                     if (dataRest - frameSize == 0 || dataRest - frameSize == 1)
                     {
@@ -1207,7 +1091,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
                 return 0;
             m_coreAlone = true;
             m_state = DTSDecodeState::stDecodeDTS;
-            skipBytes = static_cast<int>(inside - buff - i_frame_size);
+            skipBytes = static_cast<int>(inside - buff - m_coreLen);
             // The part of the extension is reported with the bytes lost, once: a frame can be decoded twice before
             // it is sent (after a resync), and then stands at the same place in the stream both times. down-to-dts
             // leaves every extension out, and the detection sends nothing.
@@ -1217,7 +1101,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
                 m_cutExtensionAt = at;
                 m_lostBytes += skipBytes;
             }
-            return i_frame_size;
+            return m_coreLen;
         }
         // The whole extension substream frame is known to be in the buffer here,
         // which is what the DTS:X walk needs. It is bounded to the first few
@@ -1229,7 +1113,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
             // Extracting the core means dropping the extension substreams and keeping the core
             // frames interleaved with them. A DTS Express (LBR) track, and any other
             // extension-only stream, has no core substream at all, so this drops EVERY frame:
-            // skipBytes swallows the whole extension and i_frame_size stays 0, which used to
+            // skipBytes swallows the whole extension and m_coreLen stays 0, which used to
             // produce a 0 byte file while still reporting "Mux successful complete". Mixed with
             // other tracks it was worse, leaving a PMT entry with no packets behind it.
             // m_isCoreExists is settled by checkIfOnlyHDDataExists() before any decodeFrame call,
@@ -1239,14 +1123,14 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
                 THROW(ERR_INVALID_CODEC_FORMAT,
                       "down-to-dts: this DTS track has no DTS core to extract, so there is nothing "
                       "to keep. Mux it without down-to-dts to pass the track through unchanged.")
-            skipBytes = static_cast<int>(nextFrame - buff - i_frame_size);
-            return i_frame_size;
+            skipBytes = static_cast<int>(nextFrame - buff - m_coreLen);
+            return m_coreLen;
         }
         m_state = DTSDecodeState::stDecodeHD;
         m_hdFrameLen = static_cast<int>(nextFrame - afterFrameData);
-        return m_isCoreExists ? i_frame_size : m_hdFrameLen;
+        return m_isCoreExists ? m_coreLen : m_hdFrameLen;
     }
-    return i_frame_size;
+    return m_coreLen;
 }
 
 // A core frame gives its length in FSIZE, the extension substream in its own header, the way decodeHdInfo reads it.
@@ -1337,15 +1221,15 @@ void DTSStreamReader::resetDecodeState()
     m_hdFrameLen = 0;
     m_dts_hd_mode = false;
     m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_UNINITIALIZED;
-    nblks = i_frame_size = pi_audio_mode = 0;
-    pi_sample_rate = hd_pi_sample_rate = 0;
-    pi_sample_rate_index = pi_bit_rate_index = 0;
-    pi_bit_rate = pi_frame_length = pi_channels_conf = 0;
-    pi_channels = hd_pi_channels = 0;
-    pi_lfeCnt = hd_pi_lfeCnt = 0;
+    m_nblks = m_coreLen = m_amode = 0;
+    m_coreRate = m_hdRate = 0;
+    m_sfreqIdx = m_rateIdx = 0;
+    m_coreBitrate = m_frameSamples = m_speakers = 0;
+    m_coreChannels = m_hdChannels = 0;
+    m_lfeCount = m_hdLfeCount = 0;
     hd_bitDepth = m_hdBitrate = 0;
     m_dataSegmentLen = 0;
-    core_ext_mask = 0;
+    m_coreExtMask = 0;
     m_dtsEsChannels = 0;
     m_isDtsX = m_isDtsXImax = false;
     m_dtsxFramesProbed = m_dtsxHits = m_dtsxImaxHits = 0;
@@ -1358,101 +1242,89 @@ void DTSStreamReader::resetDecodeState()
 uint64_t DTSStreamReader::frameLayoutKey()
 {
     return SimplePacketizerReader::frameLayoutKey() << 32 | static_cast<uint64_t>(m_coreFrameSize & 0x7fff) << 13 |
-           static_cast<uint64_t>(pi_frame_length & 0x1fff);
+           static_cast<uint64_t>(m_frameSamples & 0x1fff);
 }
 
-int DTSStreamReader::syncInfo16be(const uint8_t* p_buf)
+// The first position in [start, end) where a core frame starts in one of its word forms, or nullptr
+uint8_t* DTSStreamReader::findCoreSync(uint8_t* start, uint8_t* end)
 {
-    nblks = (p_buf[4] & 0x01) << 6 | p_buf[5] >> 2;
-    const int frame_size = (p_buf[5] & 0x03) << 12 | p_buf[6] << 4 | p_buf[7] >> 4;
-    pi_audio_mode = (p_buf[7] & 0x0f) << 2 | p_buf[8] >> 6;
-    pi_sample_rate_index = (p_buf[8] >> 2) & 0x0f;
-    pi_bit_rate_index = (p_buf[8] & 0x03) << 3 | ((p_buf[9] >> 5) & 0x07);
-    const int i_lfe = (p_buf[10] >> 1) & 0x03;
-    if (i_lfe)
-        pi_audio_mode |= 0x10000;
+    for (uint8_t* p = start; end - p > 4; ++p)
+        if (coreSyncAt(p, end - p) != CoreSync::none)
+            return p;
+    return nullptr;
+}
 
-    const int pi_ext_coding = (p_buf[10] >> 4) & 0x01;
-    if (pi_ext_coding)
+// Reads the core header at start (14 bytes there) and keeps its values. Answers the length of the core frame, or 0
+// when the header is not taken. The values read from the header are kept also when it is not taken.
+int DTSStreamReader::decodeCoreHeader(const uint8_t* start)
+{
+    const CoreSync form = coreSyncAt(start, CORE_HEADER_BYTES);
+    if (form == CoreSync::none)
+        return 0;
+    const bool words14 = form == CoreSync::be14 || form == CoreSync::le14;
+
+    // The header as one string of bits: the bytes as they are for the 16-bit forms; for the 14-bit forms the low 14
+    // bits of each 16-bit word, in the byte order of the form
+    const auto bitAt = [start, form, words14](const int pos) -> unsigned
     {
-        const int ext_descr = p_buf[10] >> 5;
-        core_ext_mask = dca_ext_audio_descr_mask[ext_descr];
+        if (!words14)
+            return (start[pos >> 3] >> (7 - (pos & 7))) & 1u;
+        const int word = pos / 14;
+        const unsigned hi = form == CoreSync::be14 ? start[word * 2] : start[word * 2 + 1];
+        const unsigned lo = form == CoreSync::be14 ? start[word * 2 + 1] : start[word * 2];
+        return ((hi << 8 | lo) >> (13 - pos % 14)) & 1u;
+    };
+    const auto field = [&bitAt](const int pos, const int len)
+    {
+        unsigned value = 0;
+        for (int i = 0; i < len; ++i) value = value << 1 | bitAt(pos + i);
+        return value;
+    };
+
+    m_nblks = static_cast<int>(field(39, 7));
+    const int fsizePlusOne = static_cast<int>(field(46, 14)) + 1;
+    const int frameLen = words14 ? fsizePlusOne * 8 / 14 * 2 : fsizePlusOne;
+    m_amode = static_cast<int>(field(60, 6));
+    m_sfreqIdx = field(66, 4);
+    m_rateIdx = field(70, 5);
+    const unsigned extAudioId = field(80, 3);
+    const bool extAudio = field(83, 1) != 0;
+    const unsigned lff = field(85, 2);
+    m_coreExtMask = extAudio ? coreExtByAudioId[extAudioId] : 0;
+
+    if (frameLen < 96 || m_nblks < 5)
+        return 0;
+    if (m_amode >= 15 && lff != 0)
+        return 0;
+
+    if (m_amode < 15)
+    {
+        const CoreArrangement& arrangement = coreArrangements[m_amode];
+        if (arrangement.channels >= 0)
+            m_coreChannels = static_cast<uint8_t>(arrangement.channels);
+        m_speakers = arrangement.speakers;
     }
     else
     {
-        core_ext_mask = 0;
+        m_coreChannels = 0;
+        m_speakers = 0;
     }
-
-    return frame_size + 1;
-}
-
-int DTSStreamReader::testSyncInfo16be(const uint8_t* p_buf)
-{
-    nblks = (p_buf[4] & 0x01) << 6 | p_buf[5] >> 2;
-    const int frame_size = (p_buf[5] & 0x03) << 12 | p_buf[6] << 4 | p_buf[7] >> 4;
-    int test_audio_mode = (p_buf[7] & 0x0f) << 2 | p_buf[8] >> 6;
-    const unsigned test_sample_rate_index = (p_buf[8] >> 2) & 0x0f;
-    const unsigned test_bit_rate_index = (p_buf[8] & 0x03) << 3 | ((p_buf[9] >> 5) & 0x07);
-    const int test_lfe = (p_buf[10] >> 1) & 0x03;
-    if (test_lfe)
-        test_audio_mode |= 0x10000;
-    if (test_audio_mode == pi_audio_mode && test_sample_rate_index == pi_sample_rate_index &&
-        test_bit_rate_index == pi_bit_rate_index)
-        return frame_size + 1;
-    return 0;
-}
-
-int DTSStreamReader::buf14To16(uint8_t* p_out, const uint8_t* p_in, const int i_in, const int i_le)
-{
-    unsigned char tmp, cur = 0;
-    int bits_in, bits_out = 0;
-    int i_out = 0;
-    for (int i = 0; i < i_in; i++)
+    if (lff != 0)
     {
-        if (i % 2)
-        {
-            tmp = p_in[i - i_le];
-            bits_in = 8;
-        }
-        else
-        {
-            tmp = p_in[i + i_le] & 0x3F;
-            bits_in = 8 - 2;
-        }
-
-        if (bits_out < 8)
-        {
-            const int need = (std::min)(8 - bits_out, bits_in);
-            cur <<= need;
-            cur |= (tmp >> (bits_in - need));
-            tmp <<= (8 - bits_in + need);
-            tmp >>= (8 - bits_in + need);
-            bits_in -= need;
-            bits_out += need;
-        }
-        if (bits_out == 8)
-        {
-            p_out[i_out] = cur;
-            cur = 0;
-            bits_out = 0;
-            i_out++;
-        }
-
-        bits_out += bits_in;
-        cur <<= bits_in;
-        cur |= tmp;
+        ++m_coreChannels;
+        m_speakers |= SPKR_LFE;
+        m_lfeCount = 1;
     }
-    return i_out;
-}
 
-void DTSStreamReader::BufLeToBe(uint8_t* p_out, const uint8_t* p_in, const int i_in)
-{
-    for (int i = 0; i < i_in / 2; i++)
-    {
-        const int j = 2 * i;
-        p_out[j] = p_in[j + 1];
-        p_out[j + 1] = p_in[j];
-    }
+    m_coreRate = coreSampleRates[m_sfreqIdx];
+    if (m_coreRate == 0)
+        return 0;
+
+    m_coreBitrate = coreBitRates[m_rateIdx];
+    m_frameSamples = (m_nblks + 1) * 32;
+    m_frameDuration = static_cast<double>(m_frameSamples) * INTERNAL_PTS_FREQ / m_coreRate;
+    m_coreLen = frameLen;
+    return frameLen;
 }
 
 // ** DTS IN OTHER WORD FORMS. ** A DTS stream can be stored in 16-bit words of the other byte order, or with 14 bits of
@@ -1531,27 +1403,6 @@ size_t frameBytesAt(const uint8_t* p, const uint8_t* end, const WordForm form)
 {
     const size_t fsize = frameSize16At(p, end, form);
     return form == WordForm::be16 || form == WordForm::le16 ? fsize : 2 * ((fsize * 8 + 13) / 14);
-}
-
-// A stream of extension substreams alone, as DTS Express is, has no core frame to tell its form. It is taken as 16-bit
-// big-endian when one substream follows another where the size in the header of the first says.
-bool extensionSubstreamsAt(const uint8_t* buff, const uint8_t* end)
-{
-    for (const uint8_t* p = buff; end - p >= 10; ++p)
-    {
-        if (p[0] != 0x64 || p[1] != 0x58 || p[2] != 0x20 || p[3] != 0x25)
-            continue;
-        // the header as decodeHdInfo reads it: a byte, 2 bits, the flag of the long header, then the two sizes
-        const uint64_t bits = static_cast<uint64_t>(p[5]) << 32 | static_cast<uint64_t>(p[6]) << 24 |
-                              static_cast<uint64_t>(p[7]) << 16 | static_cast<uint64_t>(p[8]) << 8 | p[9];
-        const size_t size = (p[5] & 0x20) ? ((bits >> 5) & 0xfffff) + 1 : ((bits >> 13) & 0xffff) + 1;
-        if (static_cast<size_t>(end - p) < size + 4)
-            continue;
-        const uint8_t* next = p + size;
-        if (next[0] == 0x64 && next[1] == 0x58 && next[2] == 0x20 && next[3] == 0x25)
-            return true;
-    }
-    return false;
 }
 }  // namespace
 
@@ -1678,6 +1529,27 @@ void DTSStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
 // ** THE READER SAYS HOW FAR ITS SAMPLES HAVE GOT. ** As the AC-3 reader does (AC3StreamReader::readPacket): the frame
 // behind a passage without bursts waits for the other streams, and while no frame comes, the packet without data
 // carries the time the samples read stand for.
+// A stream of extension substreams alone, as DTS Express is, has no core frame to tell its form. It is taken as 16-bit
+// big-endian when one substream follows another where the size in the header of the first says.
+bool extensionSubstreamsAt(const uint8_t* buff, const uint8_t* end)
+{
+    for (const uint8_t* p = buff; end - p >= 10; ++p)
+    {
+        if (p[0] != 0x64 || p[1] != 0x58 || p[2] != 0x20 || p[3] != 0x25)
+            continue;
+        // the header as decodeHdInfo reads it: a byte, 2 bits, the flag of the long header, then the two sizes
+        const uint64_t bits = static_cast<uint64_t>(p[5]) << 32 | static_cast<uint64_t>(p[6]) << 24 |
+                              static_cast<uint64_t>(p[7]) << 16 | static_cast<uint64_t>(p[8]) << 8 | p[9];
+        const size_t size = (p[5] & 0x20) ? ((bits >> 5) & 0xfffff) + 1 : ((bits >> 13) & 0xffff) + 1;
+        if (static_cast<size_t>(end - p) < size + 4)
+            continue;
+        const uint8_t* next = p + size;
+        if (next[0] == 0x64 && next[1] == 0x58 && next[2] == 0x20 && next[3] == 0x25)
+            return true;
+    }
+    return false;
+}
+
 int DTSStreamReader::readPacket(MediaPacket& avPacket)
 {
     // the gaps by time of a packed track are placed by its samples (BurstUnpacker::keepGaps)
@@ -1817,13 +1689,13 @@ const std::string DTSStreamReader::getStreamInfo()
 {
     std::ostringstream str;
 
-    if (core_ext_mask & DCA_EXT_XCH)
+    if (m_coreExtMask & CORE_EXT_XCH)
         str << "DTS-ES";
-    else if (core_ext_mask & DCA_EXT_X96)
+    else if (m_coreExtMask & CORE_EXT_X96)
         str << "DTS-96/24";
-    if (core_ext_mask & (DCA_EXT_XCH | DCA_EXT_X96))
+    if (m_coreExtMask & (CORE_EXT_XCH | CORE_EXT_X96))
     {
-        if (hd_pi_channels)
+        if (m_hdChannels)
             str << " core ";
         else
             str << " ";
@@ -1831,7 +1703,7 @@ const std::string DTSStreamReader::getStreamInfo()
 
     str << "Bitrate: ";
     // 1/*open*/, 2/*variable*/, 3/*lossless*/
-    switch (pi_bit_rate)
+    switch (m_coreBitrate)
     {
     case 1:
         str << "Open. ";
@@ -1848,27 +1720,27 @@ const std::string DTSStreamReader::getStreamInfo()
         if (!m_isCoreExists && m_hdType == DTSHD_SUBTYPE::DTS_SUBTYPE_MASTER_AUDIO)
             str << "VBR. ";
         else
-            str << (pi_bit_rate + m_hdBitrate) / 1000 << "Kbps  ";
+            str << (m_coreBitrate + m_hdBitrate) / 1000 << "Kbps  ";
     }
 
     // The window offers down-to-dts when this text names a core, so the form without one does not use the word.
     if (m_hdType == DTSHD_SUBTYPE::DTS_SUBTYPE_MASTER_AUDIO)
         str << (m_isCoreExists ? "core + MLP data." : "MLP data only. ");
-    str << "Sample Rate: " << (hd_pi_sample_rate ? hd_pi_sample_rate : pi_sample_rate) / 1000 << "KHz  ";
+    str << "Sample Rate: " << (m_hdRate ? m_hdRate : m_coreRate) / 1000 << "KHz  ";
     str << "Channels: ";
-    if (hd_pi_channels)
+    if (m_hdChannels)
     {
-        if (hd_pi_lfeCnt)
-            str << hd_pi_channels - hd_pi_lfeCnt << '.' << hd_pi_lfeCnt;
+        if (m_hdLfeCount)
+            str << m_hdChannels - m_hdLfeCount << '.' << m_hdLfeCount;
         else
-            str << static_cast<int>(hd_pi_channels);
+            str << static_cast<int>(m_hdChannels);
     }
     else
     {
-        if (pi_lfeCnt)
-            str << (pi_channels + m_dtsEsChannels - pi_lfeCnt) << '.' << pi_lfeCnt;
+        if (m_lfeCount)
+            str << (m_coreChannels + m_dtsEsChannels - m_lfeCount) << '.' << m_lfeCount;
         else
-            str << (pi_channels + m_dtsEsChannels);
+            str << (m_coreChannels + m_dtsEsChannels);
     }
     if (m_dts_hd_mode)
     {
