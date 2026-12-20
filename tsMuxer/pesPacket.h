@@ -132,9 +132,9 @@ struct PESPacket
         m_streamID = streamID;
     }
 
-    [[nodiscard]] uint16_t getPacketLength() const
+    [[nodiscard]] int getPacketLength() const
     {
-        const auto packetLen = static_cast<uint16_t>(m_pesPacketLenHi << 8 | m_pesPacketLenLo);
+        const int packetLen = m_pesPacketLenHi << 8 | m_pesPacketLenLo;
         return packetLen ? packetLen + 6 : 0;
     }
 
@@ -149,7 +149,7 @@ struct PESPacket
         m_pesPacketLenLo = static_cast<uint8_t>(len);
     }
 
-    [[nodiscard]] uint8_t getHeaderLength() const { return m_pesHeaderLen + 9; }
+    [[nodiscard]] int getHeaderLength() const { return m_pesHeaderLen + 9; }
 
     void setHeaderLength(const uint8_t val) { m_pesHeaderLen = val - 9; }
 

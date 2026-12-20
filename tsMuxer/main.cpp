@@ -6638,12 +6638,16 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
     readFiles::stop();
     // each file save-srt writes is held as the output is (KeepOldOutput::lockSaveSrt); --scan writes none
     if (!dryRun::enabled())
+    {
         for (const std::string& name : saved)
             if (!keepOld.lockSaveSrt(name))
                 THROW(ERR_USAGE, "Two tracks write their subtitles with save-srt to the same file "
                                      << name << ". Give each track a file of its own.")
+    }
     else
+    {
         for (const std::string& name : saved) KeepOldOutput::refuseSaveSrtLink(name);
+    }
 }
 
 // ** THE DISC'S TITLE AND PICTURES, BDMV/META/DL (#30). ** A Blu-ray disc muxed from a disc keeps the title and the

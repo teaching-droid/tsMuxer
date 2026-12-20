@@ -82,7 +82,9 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     int m_readerID;
     int m_lastReadRez;
     AbstractReader* m_bufferedReader;
-    uint8_t m_psm_es_type[256];
+    void noteShortPacket() const;
+    uint8_t m_streamTypes[256];  // per stream_id: the stream_type a program stream map last gave it, 0 for none
+    bool m_streamTypeSure[256];  // it came from a map whose CRC is right and that is valid now
 
     std::map<int, int64_t> m_firstPtsTime;
     int64_t m_firstVideoPTS;
@@ -219,8 +221,8 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     void flushSubPictures(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize);
 
     [[nodiscard]] bool isVideoPID(uint32_t pid) const;
-    int mpegps_psm_parse(const uint8_t* buff, const uint8_t* end);
-    int processPES(uint8_t* buff, uint8_t* end, int headerLen, bool mpeg1, int& afterPesHeader);
+    int readStreamMap(const uint8_t* map, const uint8_t* bufEnd);
+    int pesTrackId(uint8_t* pkt, uint8_t* bufEnd, int hdrLength, bool isMpeg1, int& afterHeader);
 };
 
 // The length of a program stream file in 90 kHz ticks
