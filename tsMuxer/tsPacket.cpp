@@ -2917,13 +2917,15 @@ void MPLSParser::parsePlayListMark(uint8_t* buffer, const int len)
     }
 }
 
-int MPLSParser::calcPlayItemID(const MPLSStreamInfo& streamInfo, const uint32_t pts)
+// The clip a mark lies in. Compared on the clock of the playlist (45 kHz), on which the clip's IN_time is written: a
+// mark at the start of a clip whose first picture has an odd time was counted to the clip before.
+int MPLSParser::calcPlayItemID(const MPLSStreamInfo& streamInfo, const uint32_t mark)
 {
     for (size_t i = 0; i < streamInfo.m_index.size(); i++)
     {
         if (!streamInfo.m_index[i].empty())
         {
-            if (streamInfo.m_index[i].begin()->first > pts)
+            if (streamInfo.m_index[i].begin()->first / 2 > mark)
                 return largerOf((int)i, 1) - 1;
         }
     }
@@ -2967,7 +2969,7 @@ void MPLSParser::composePlayListMark(BitStreamWriter& writer)
         if (i.m_playItemID >= 0)
             writer.putBits(16, i.m_playItemID);  // play item ID
         else
-            writer.putBits(16, calcPlayItemID(streamInfo, i.m_markTime * 2));  // play item ID
+            writer.putBits(16, calcPlayItemID(streamInfo, i.m_markTime));  // play item ID
         writer.putBits(32, i.m_markTime);
         writer.putBits(16, 0xffff);  // entry_ES_PID always 0xffff for mark_type 1
         writer.putBits(32, 0);       // duration always 0 for mark_type 1

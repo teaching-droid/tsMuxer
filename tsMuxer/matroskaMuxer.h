@@ -63,9 +63,14 @@ class MatroskaMuxer final : public AbstractMuxer
     void parseMuxOpt(const std::string& opts) override;
     void setChapters(const std::vector<double>& chapters) override { m_chapters = chapters; }
     void setChapterInfo(const std::vector<AVChapter>& info) override { m_chapterInfo = info; }
+    void placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                       const std::vector<AVChapter>& info, const ClosedPauses& pauses) override;
     // --cut-pictures=cover: the output begins this long (internal clock) before --cut-start, at the key picture before
     // it, and its chapters, times from the cut, are moved by as much; the chapter playing at the cut stays at 0
     void setCutOrigin(int64_t before);
+    // Where time 0 of the output, or of the first part of a split, is on the clock of the packets; INT64_MIN: not known
+    // yet
+    [[nodiscard]] int64_t outputStart() const { return m_outputStart; }
     void setSourceExtras(const std::string& title, const std::vector<std::vector<uint8_t>>& attachments,
                          const std::vector<std::vector<uint8_t>>& tags) override;
     void setSourceTrackTags(const std::map<int, std::vector<AbstractDemuxer::SourceTrackTag>>& tags) override;
@@ -79,6 +84,10 @@ class MatroskaMuxer final : public AbstractMuxer
     std::vector<double> m_chapters;        // start times in seconds
     std::vector<AVChapter> m_chapterInfo;  // same order as m_chapters, may be short or empty
     void writeChapters();
+    void putChapters(const std::vector<uint8_t>& body);
+    void rewriteChapters();
+    void moveByCutOrigin();
+    void takeChapterSplits();
 
     // ── Track information collected during intAddStream ──
     struct MkvTrackInfo
@@ -389,9 +398,12 @@ class MatroskaMuxer final : public AbstractMuxer
     AbstractDemuxer::SourceEditions m_sourceEditions;
     std::vector<uint8_t> m_sourceChapterTree;  // setSourceChapterTree
     int64_t m_treeCutStartNs = 0;
+    double m_originBeforeSec = 0.0;    // setCutOrigin, in seconds
     int64_t m_treeOriginBeforeNs = 0;  // setCutOrigin: how long before the cut the output begins
     int64_t m_treeCutEndNs = INT64_MAX;
     bool m_writingPart = false;  // writePartChapters is writing the chapters of one part of a split
+    int64_t m_partFrom = INT64_MAX;  // where the part was opened, and the part before it ends
+    double m_partFromSec = 0;
     double m_partStartSec = 0, m_partEndSec = 0;
     bool m_rightEyeFirst = false;
     bool writeChapterTree();
@@ -498,6 +510,15 @@ class MatroskaMuxer final : public AbstractMuxer
     int64_t m_cuesPos;
     int64_t m_attachmentsPos = 0;
     int64_t m_chaptersPos = 0;
+    int64_t m_chaptersSize = 0;  // of the element at m_chaptersPos
+    ClosedPauses m_pauses;       // placeChapters
+    // How near to a picture a chapter belongs to it, in ns, and what that was where the part before this one ended
+    // (-1: this is the first part)
+    [[nodiscard]] int64_t chapterSlack() const { return m_pauses.empty() ? 500000 : m_pauses.slack(); }
+    int64_t m_partFromSlack{-1};
+    bool m_chaptersPlaced = false;           // placeChapters came: the list in front of the clusters is not the last
+    bool m_chaptersHeld = false;             // putChapters keeps the element and writes nothing
+    std::vector<uint8_t> m_chaptersElement;  // putChapters
     int64_t m_tagsPos = 0;
     // Splitting (--split-size, --split-duration, --split-chapters), as for a transport stream.
     int64_t m_splitSize = 0;      // bytes
@@ -507,7 +528,15 @@ class MatroskaMuxer final : public AbstractMuxer
     int64_t m_muxStartPts = 0;
     bool m_muxStartSet = false;
     std::vector<int64_t> m_chapterSplitPts;  // --split-chapters: the marks, internal clock from the start
+    std::vector<int64_t> m_chapterGiven;     // the same ones without the closed pauses
+    std::vector<double> m_chaptersAsGiven;   // m_chapters without the closed pauses; empty where none was closed
     size_t m_nextChapterSplit = 0;
+    int64_t m_chaptersPassed = INT64_MIN;     // the last key picture a part could begin with
+    int64_t m_chaptersSplit = INT64_MIN;      // the last one a part began with: the chapters up to it are done with
+    [[nodiscard]] int64_t splitSlack() const  // how much before a chapter a part can begin with its picture
+    {
+        return m_pauses.empty() ? 0 : INTERNAL_PTS_FREQ / 1000000 * (m_pauses.slack() / 1000);
+    }
     std::vector<double> m_allChapters;  // a split output's chapters, seconds from the start of the mux
     std::vector<AVChapter> m_allChapterInfo;
     uint64_t m_mainTrackNumber = 0;  // the track whose key frames a split may start at
@@ -538,6 +567,7 @@ class MatroskaMuxer final : public AbstractMuxer
     static constexpr uint8_t VOID_FILLER_BYTE = 0x00;  // what the body of a Void holds
 
     // Timecode tracking
+    int64_t m_outputStart = INT64_MIN;
     int64_t m_firstTimecode;  // the timeline's origin in INTERNAL_PTS_FREQ units (see replayBufferedPackets)
     bool m_firstTimecodeSet;
     int64_t m_durationValueFilePos;  // absolute file position of the Duration float64 value

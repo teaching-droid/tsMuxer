@@ -662,11 +662,36 @@ std::pair<int64_t, int64_t> ScanChecks::longestKeyGap(const Track& track)
     return {keys[at], keys[at + 1] - keys[at]};
 }
 
+namespace
+{
+// The rate as picture and sound are put out, without the pauses closed in both, and the gaps as the source has them
+FrameTimes judgeTrack(const ScanChecks::Source& source)
+{
+    if (!source.timed)
+        return {};
+    if (source.playedTimes.empty() || source.playedTimes == source.times)
+        return FrameTimes::judge(source);
+    ScanChecks::Source other = source;
+    other.kept = true;
+    const FrameTimes gaps = FrameTimes::judge(other);
+    other.kept = source.kept;
+    other.times = std::move(other.playedTimes);
+    FrameTimes times = FrameTimes::judge(other);
+    if (times.gapsKnown && gaps.gapsKnown)
+    {
+        times.gaps = gaps.gaps;
+        times.longestGap = gaps.longestGap;
+        times.longestGapAt = gaps.longestGapAt;
+    }
+    return times;
+}
+}  // namespace
+
 void ScanChecks::videoLines(std::vector<std::string>& out, const Track& track)
 {
     if (track.sourceSet)
     {
-        const FrameTimes times = track.source.timed ? FrameTimes::judge(track.source) : FrameTimes();
+        const FrameTimes times = judgeTrack(track.source);
         out.push_back(line("Frame rate", frameRateText(track.source, times, track.last - track.first)));
         if (times.gapsKnown)
             out.push_back(line("Gaps in the times", times.gaps == 0
@@ -903,7 +928,7 @@ void ScanChecks::toJson(jsonListing::Value& to) const
             continue;
         if (track.sourceSet)
         {
-            const FrameTimes times = track.source.timed ? FrameTimes::judge(track.source) : FrameTimes();
+            const FrameTimes times = judgeTrack(track.source);
             jsonListing::Value& rate = t.object("frameRate");
             rate.text("result", times.result == FrameTimes::Result::Constant
                                     ? times.even ? "constant" : "constant on average"

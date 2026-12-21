@@ -69,6 +69,7 @@ class MPEGStreamReader : public AbstractStreamReader
         setFPS(fps);
         m_fpsFromContainer = true;
     }
+    [[nodiscard]] bool rateFromContainer() const { return m_fpsFromContainer; }
     // Whether the source states that the container's rate is constant (METADemuxer rateIsConstant): asked once, and
     // only where a demux would write that rate into a stream that states none
     [[nodiscard]] bool containerRateConstant()

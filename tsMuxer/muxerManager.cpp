@@ -416,13 +416,10 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
                 // the same way a source language fills in for a missing lang=. An MKV with its
                 // own chapter list used to lose every mark on a remux. --no-chapters turns this
                 // off (see sourceChapters).
-                if (m_chapters.empty())
+                const bool fromSource = m_chapters.empty();
+                takeChapters();
+                if (fromSource)
                 {
-                    // The name comes along with the time. It used to be dropped here, and the
-                    // chapters then came out numbered instead of named.
-                    m_chapterInfo = sourceChapters();
-                    for (const auto& chapter : m_chapterInfo)
-                        m_chapters.push_back(static_cast<double>(chapter.start) / 1e9);
                     // A Matroska output also gets every edition of a Matroska source, and its hidden and nested
                     // chapters, moved by the cut the same way (MatroskaMuxer::setSourceChapterTree). Also when the
                     // default edition shows nothing: its chapters all hidden, the other editions were lost with it.
@@ -436,44 +433,6 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
                                                   m_cutStart > 0 ? toNano(m_cutStart) : 0,
                                                   m_cutEnd > 0 ? toNano(m_cutEnd) : INT64_MAX);
                     }
-                }
-                // Times typed or edited without names (--custom-chapters) where the source names its chapters: a time
-                // that is one of the source's keeps that chapter's name and language. Editing the window's list of a
-                // source's chapters, even to add one, turned every name into "Chapter n".
-                else if (m_chapterInfo.empty())
-                {
-                    const std::vector<AVChapter> source = sourceChapters();
-                    std::vector<AVChapter> named(m_chapters.size());
-                    bool anyNamed = false;
-                    for (size_t i = 0; i < m_chapters.size(); ++i)
-                    {
-                        const auto at = llround(m_chapters[i] * 1e9);
-                        named[i].start = at;
-                        for (const auto& chapter : source)
-                            if (std::llabs(chapter.start - at) <= 1000000 && !chapter.cTitle.empty())
-                            {
-                                named[i] = chapter;
-                                named[i].start = at;
-                                // The end is where the edited list goes on, not where the source's chapter ended:
-                                // 0;4;6;8 over chapters 0-4, 4-8 and 8-10 gave 4-8 and a chapter at 6 inside it, and
-                                // 0;8 a gap from 4 to 8. The last one keeps its end only where it was the source's
-                                // last, which ends with the title.
-                                named[i].end = -1;
-                                if (i + 1 < m_chapters.size())
-                                {
-                                    const auto next = llround(m_chapters[i + 1] * 1e9);
-                                    if (next > at)
-                                        named[i].end = next;
-                                }
-                                else if (std::none_of(source.begin(), source.end(), [&](const AVChapter& later)
-                                                      { return later.start > chapter.start; }))
-                                    named[i].end = chapter.end;
-                                anyNamed = true;
-                                break;
-                            }
-                    }
-                    if (anyNamed)
-                        m_chapterInfo = named;
                 }
                 if (!m_chapters.empty())
                 {
@@ -1085,13 +1044,152 @@ std::vector<AVChapter> MuxerManager::sourceChapters()
 // them back by the cut start and dropped those before it, so it had no mark at its start; a Matroska output did not
 // move them at all, and kept chapters past its end. Both now keep the chapters inside the cut, moved back, with the one
 // playing at the cut start opening the output at 0.
-void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVChapter>& info) const
+void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVChapter>& info)
 {
+    m_givenChapters = times;
+    m_givenChapterInfo = info;
+    cutChapters(times, info);
+}
+
+// The chapters the muxer gets: those given, or the source's own with their names, which used to be dropped here
+void MuxerManager::takeChapters()
+{
+    if (m_chapters.empty())
+    {
+        m_chapterInfo = sourceChapters();
+        for (const auto& chapter : m_chapterInfo) m_chapters.push_back(static_cast<double>(chapter.start) / 1e9);
+        return;
+    }
+    if (!m_chapterInfo.empty())
+        return;
+    // Times typed or edited without names (--custom-chapters) where the source names its chapters: a time that is one
+    // of the source's keeps that chapter's name and language. Editing the window's list of a source's chapters, even to
+    // add one, turned every name into "Chapter n".
+    const std::vector<AVChapter> source = sourceChapters();
+    std::vector<AVChapter> named(m_chapters.size());
+    bool anyNamed = false;
+    for (size_t i = 0; i < m_chapters.size(); ++i)
+    {
+        const auto at = llround(m_chapters[i] * 1e9);
+        named[i].start = at;
+        for (const auto& chapter : source)
+            if (std::llabs(chapter.start - at) <= 1000000 && !chapter.cTitle.empty())
+            {
+                named[i] = chapter;
+                named[i].start = at;
+                // The end is where the edited list goes on, not where the source's chapter ended: 0;4;6;8 over chapters
+                // 0-4, 4-8 and 8-10 gave 4-8 and a chapter at 6 inside it, and 0;8 a gap from 4 to 8. The last one
+                // keeps its end only where it was the source's last, which ends with the title.
+                named[i].end = -1;
+                if (i + 1 < m_chapters.size())
+                {
+                    const auto next = llround(m_chapters[i + 1] * 1e9);
+                    if (next > at)
+                        named[i].end = next;
+                }
+                else if (std::none_of(source.begin(), source.end(),
+                                      [&](const AVChapter& later) { return later.start > chapter.start; }))
+                    named[i].end = chapter.end;
+                anyNamed = true;
+                break;
+            }
+    }
+    if (anyNamed)
+        m_chapterInfo = named;
+}
+
+// ** A CHAPTER MOVES WITH A PAUSE THAT IS CLOSED. ** Picture and sound go on without the pause they share, and the
+// chapters after it kept their times: each came later than its picture by the length of the pause, on a disc, in a
+// Matroska file and in the files of a demux, and a split at the chapters was made that much too late. A pause is known
+// once the demuxer has read past it, mostly before the packets after it are muxed, so the muxer that splits is told in
+// time (of a Matroska source with large pictures now and then some pictures later: the part for a chapter inside the
+// pause begins at the next key picture then); the lists are written again at the end.
+void MuxerManager::followPauses()
+{
+    const auto* mkv = dynamic_cast<const MatroskaMuxer*>(m_mainMuxer.get());
+    const int64_t outputStart = mkv != nullptr ? mkv->outputStart() : INT64_MIN;
+    if (m_pausesNoted == AbstractDemuxer::closedNoted() && m_outputStart == outputStart)
+        return;
+    m_pausesNoted = AbstractDemuxer::closedNoted();
+    m_outputStart = outputStart;
+    ClosedPauses pauses = closedPauses();
+    if (pauses == m_pauses)
+        return;
+    m_pauses = std::move(pauses);
+    m_sourceChapters = readSourceChapters();
+    m_chapters = m_givenChapters;
+    m_chapterInfo = m_givenChapterInfo;
+    cutChapters(m_chapters, m_chapterInfo);
+    m_placedChapters = m_chapters;
+    takeChapters();
+    if (!m_mainMuxer)
+        return;
+    std::vector<double> asGiven = m_placedAsGiven;
+    if (m_givenChapters.empty())
+    {
+        const int64_t start =
+            m_cutStart > 0 ? llround(static_cast<double>(m_cutStart) * 1e9 / static_cast<double>(INTERNAL_PTS_FREQ))
+                           : 0;
+        asGiven.clear();
+        for (const AVChapter& chapter : m_chapterInfo)
+            asGiven.push_back(static_cast<double>(chapter.given - start) / 1e9);
+    }
+    m_mainMuxer->placeChapters(m_chapters, asGiven, m_chapterInfo, m_pauses);
+}
+
+// The chapters without the pauses that are closed. Two that come to the same place by it, as those inside one pause do,
+// are one: the later, which names what follows.
+static void placeInPauses(const ClosedPauses& pauses, std::vector<AVChapter>& chapters, std::vector<double>* times)
+{
+    std::vector<int64_t> before;
+    for (AVChapter& chapter : chapters)
+    {
+        before.push_back(chapter.start);
+        chapter.given = chapter.start;
+        chapter.start = pauses.placed(chapter.start);
+        if (chapter.end >= 0)
+            chapter.end = pauses.placed(chapter.end);
+    }
+    const auto near = [](const int64_t one, const int64_t other) { return std::llabs(one - other) < 1000000; };
+    for (size_t i = chapters.size(); i-- > 1;)
+        if (near(chapters[i].start, chapters[i - 1].start) && !near(before[i], before[i - 1]))
+        {
+            chapters.erase(chapters.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            if (times != nullptr)
+                times->erase(times->begin() + static_cast<std::ptrdiff_t>(i - 1));
+        }
+}
+
+void MuxerManager::cutChapters(std::vector<double>& times, std::vector<AVChapter>& info)
+{
+    m_chaptersPastEnd.clear();
+    std::vector<double> given;  // as they were given, where a pause moves them
+    if (!m_pauses.empty() && !times.empty())
+    {
+        given = times;
+        std::vector<AVChapter> placed = info;
+        placed.resize(times.size());
+        for (size_t i = 0; i < times.size(); ++i) placed[i].start = llround(times[i] * 1e9);
+        placeInPauses(m_pauses, placed, &times);
+        m_placedAsGiven = times;
+        for (size_t i = 0; i < times.size(); ++i) times[i] = static_cast<double>(placed[i].start) / 1e9;
+        if (!info.empty())
+            info = std::move(placed);
+    }
     if (m_cutStart <= 0 && m_cutEnd <= 0)
         return;
     const double start = m_cutStart > 0 ? static_cast<double>(m_cutStart) / INTERNAL_PTS_FREQ : 0.0;
     const double end = m_cutEnd > 0 ? static_cast<double>(m_cutEnd) / INTERNAL_PTS_FREQ : 1e300;
+    std::vector<int64_t> nano;
+    if (!m_pauses.empty())
+        for (const double time : times) nano.push_back(llround(time * 1e9));
+    const int64_t startNano = llround(start * 1e9);
+    const int64_t untilNano = m_pauses.playingUntil(startNano, nano);
+    // (up to this chapter, one that a closed pause left a little after the start is the one playing there)
+    const auto atOrBefore = [&](const size_t i)
+    { return times[i] <= start || (untilNano > startNano && nano[i] <= untilNano); };
     std::vector<double> keptTimes;
+    std::vector<double> keptAsGiven;  // the same ones where a pause moves them, before that
     std::vector<AVChapter> keptInfo;
     int playing = -1;
     // ** A CHAPTER AT OR AFTER THE END OF THE CUT IS SAID TO BE LEFT OUT. ** It was dropped without a word. One line
@@ -1103,7 +1201,7 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
     double firstPastEnd = 0.0;
     for (size_t i = 0; i < times.size(); ++i)
     {
-        if (times[i] <= start)
+        if (atOrBefore(i))
         {
             if (playing < 0 || times[i] > times[playing])
                 playing = static_cast<int>(i);
@@ -1111,6 +1209,8 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
         else if (times[i] < end)
         {
             keptTimes.push_back(times[i] - start);
+            if (!given.empty())
+                keptAsGiven.push_back(m_placedAsGiven[i] - start);
             if (i < info.size())
             {
                 AVChapter moved = info[i];
@@ -1122,17 +1222,33 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
         else if (times[i] >= end && (pastEnd++ == 0 || times[i] < firstPastEnd))
             firstPastEnd = times[i];
     }
+    // (its time as it was given, not as a pause moved it, and the number of those given: two inside one pause are one
+    // now)
+    if (pastEnd > 0 && !given.empty())
+    {
+        std::sort(given.begin(), given.end());
+        const auto first =
+            std::partition_point(given.begin(), given.end(), [&](const double time)
+                                 { return static_cast<double>(m_pauses.placed(llround(time * 1e9))) / 1e9 < end; });
+        if (first != given.end())
+        {
+            firstPastEnd = *first;
+            pastEnd = static_cast<size_t>(given.end() - first);
+        }
+    }
+    // Said at the end of the mux: a pause that is closed can bring one before the end of the cut
     if (listWritten && pastEnd == 1)
-        LTRACE(LT_WARN, 2,
-               "Warning: the chapter at " << floatToTime(firstPastEnd) << " is at or after the end of the cut ("
-                                          << floatToTime(end) << ") and is left out.");
+        m_chaptersPastEnd = "Warning: the chapter at " + floatToTime(firstPastEnd) +
+                            " is at or after the end of the cut (" + floatToTime(end) + ") and is left out.";
     else if (listWritten && pastEnd > 1)
-        LTRACE(LT_WARN, 2,
-               "Warning: " << pastEnd << " chapters, from the one at " << floatToTime(firstPastEnd)
-                           << " on, are at or after the end of the cut (" << floatToTime(end) << ") and are left out.");
+        m_chaptersPastEnd = "Warning: " + std::to_string(pastEnd) + " chapters, from the one at " +
+                            floatToTime(firstPastEnd) + " on, are at or after the end of the cut (" + floatToTime(end) +
+                            ") and are left out.";
     if (playing >= 0)
     {
         keptTimes.insert(keptTimes.begin(), 0.0);
+        if (!given.empty())
+            keptAsGiven.insert(keptAsGiven.begin(), 0.0);
         if (static_cast<size_t>(playing) < info.size())
         {
             AVChapter first = info[playing];
@@ -1142,6 +1258,7 @@ void MuxerManager::moveChaptersByCut(std::vector<double>& times, std::vector<AVC
         }
     }
     times = keptTimes;
+    m_placedAsGiven = std::move(keptAsGiven);
     if (!info.empty())
         info = keptInfo;
 }
@@ -1152,7 +1269,12 @@ std::vector<AVChapter> MuxerManager::readSourceChapters()
     // source's own were taken over, so a Matroska output got them although the window's "No chapters" was chosen.
     if (m_noChapters)
         return {};
-    std::vector<AVChapter> chapters = m_metaDemuxer.getChapters();
+    // The files are opened for them, so they are read once and moved again for each pause
+    if (!m_storedChapters)
+        m_storedChapters = m_metaDemuxer.getChapters();
+    std::vector<AVChapter> chapters = *m_storedChapters;
+    if (!m_pauses.empty())
+        placeInPauses(m_pauses, chapters, nullptr);
     if (m_cutStart <= 0 && m_cutEnd <= 0)
         return chapters;
 
@@ -1162,11 +1284,14 @@ std::vector<AVChapter> MuxerManager::readSourceChapters()
     const int64_t startNano = m_cutStart > 0 ? toNano(m_cutStart) : 0;
     const int64_t endNano = m_cutEnd > 0 ? toNano(m_cutEnd) : std::numeric_limits<int64_t>::max();
 
+    std::vector<int64_t> starts;
+    for (const AVChapter& chapter : chapters) starts.push_back(chapter.start);
+    const int64_t playingUntil = m_pauses.playingUntil(startNano, starts);
     std::vector<AVChapter> kept;
     const AVChapter* playing = nullptr;  // the last chapter that starts at or before the cut start
     for (const AVChapter& chapter : chapters)
     {
-        if (chapter.start <= startNano)
+        if (chapter.start <= playingUntil)
         {
             if (!playing || chapter.start > playing->start)
                 playing = &chapter;
@@ -1238,7 +1363,8 @@ int MuxerManager::getExtraISOBlocks()
     return m_extraIsoBlocks + static_cast<int>((needed - room + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK) + given;
 }
 
-void MuxerManager::writeChapterFile(const std::string& outDirName)
+// again: at the end of the demux, once a pause was closed, over the files written before it; said once, before
+void MuxerManager::writeChapterFile(const std::string& outDirName, const bool again)
 {
     std::vector<AVChapter> chapters = sourceChapters();
     if (chapters.empty())
@@ -1276,14 +1402,18 @@ void MuxerManager::writeChapterFile(const std::string& outDirName)
             return;
         }
     file.close();
-    LTRACE(LT_INFO, 2, "Chapters written to " << shownName << ", " << chapters.size() << " of them");
+    if (!again)
+        LTRACE(LT_INFO, 2, "Chapters written to " << shownName << ", " << chapters.size() << " of them");
 
     // chapters.txt is deliberately left as it is: one bare time per line, because it is meant to be
     // pasted into the window's chapter box and because someone's script may be reading it. It has
     // no room for the names, so they go into a second file in the form other tools read back.
     const std::string xmlName = closeDirPath(toNativeSeparators(outDirName)) + "chapters.xml";
     if (writeChapterXml(xmlName, chapters))
-        LTRACE(LT_INFO, 2, "Chapters with their names written to " << shownOutputName(xmlName));
+    {
+        if (!again)
+            LTRACE(LT_INFO, 2, "Chapters with their names written to " << shownOutputName(xmlName));
+    }
     else
         LTRACE(LT_WARN, 2, "Warning: can't write the chapter list to " << shownOutputName(xmlName));
 }
@@ -1369,6 +1499,7 @@ ScanChecks::Source MuxerManager::pictureSource(const StreamInfo& si, const ScanC
             {
                 source.timed = !kept->times.empty();
                 source.times = kept->times;
+                source.playedTimes = kept->withoutClosed();
                 source.tick = kept->tick;
                 source.said = opened->second.m_demuxer->saidLengths(pid);
             }
@@ -1392,13 +1523,322 @@ void MuxerManager::warnFrameRate(const std::map<int, ScanChecks::Pictures>& pict
     {
         const auto shown = pictures.find(si.m_streamReader->getStreamIndex());
         if (shown == pictures.end() || shown->second.shown.empty() || si.m_isSubStream ||
-            SubTrackFilter::isSubTrack(si.m_pid))
+            SubTrackFilter::isSubTrack(si.m_pid) || shown->second.to < shown->second.from)
             continue;
-        const std::string warning = ScanChecks::rateWarning(shown->first, pictureSource(si, shown->second),
-                                                            shown->second.to - shown->second.from, speedGiven(si));
+        ScanChecks::Source source = pictureSource(si, shown->second);
+        source.times = std::move(source.playedTimes);
+        const std::string warning =
+            ScanChecks::rateWarning(shown->first, source, shown->second.to - shown->second.from, speedGiven(si));
         if (!warning.empty())
             LTRACE(LT_WARN, 2, warning);
     }
+}
+
+const AbstractDemuxer::SourceTimes* MuxerManager::sourceTimes(const StreamInfo& si, std::vector<std::string>& files)
+{
+    files = {si.m_streamName};
+    const auto* container = dynamic_cast<const ContainerToReaderWrapper*>(si.m_dataReader);
+    if (container == nullptr)
+        return nullptr;
+    const auto opened = container->m_demuxers.find(si.m_streamName);
+    if (opened == container->m_demuxers.end() || opened->second.m_demuxer == nullptr)
+        return nullptr;
+    if (const auto* join = dynamic_cast<const FileListIterator*>(opened->second.m_iterator);
+        join != nullptr && !join->getFiles().empty())
+        files = join->getFiles();
+    return opened->second.m_demuxer->getSourceTimes(SubTrackFilter::isSubTrack(si.m_pid) ? si.m_pid >> 16 : si.m_pid);
+}
+
+// Whether timeshift= moves a track of the file this one is from
+bool MuxerManager::isMoved(const StreamInfo& si)
+{
+    const auto* container = dynamic_cast<const ContainerToReaderWrapper*>(si.m_dataReader);
+    if (container == nullptr)
+        return false;
+    const auto opened = container->m_demuxers.find(si.m_streamName);
+    return opened != container->m_demuxers.end() &&
+           (opened->second.m_pictureMoved != 0 || !opened->second.m_moved.empty());
+}
+
+// Whether a picture time is a damaged one: more than 5 s off the latest one, and the next is near that again
+static bool isStray(const int64_t latest, const int64_t time, const int64_t next)
+{
+    constexpr int64_t NEAR = 5000000000;
+    const auto near = [latest](const int64_t t) { return t >= latest - NEAR && t <= latest + NEAR; };
+    return !near(time) && near(next);
+}
+
+// From the first picture shown of a file to the last one: added up over where its clock begins anew (as placesInFile)
+static int64_t shownLength(const std::vector<int64_t>& times, const size_t begin, const size_t end)
+{
+    constexpr int64_t SECOND = 1000000000;
+    int64_t first = times[begin];
+    int64_t latest = first;
+    int64_t last = first;
+    int64_t moved = 0;
+    for (size_t i = begin; i < end; ++i)
+    {
+        const int64_t time = times[i];
+        if (i + 1 < end && isStray(latest, time, times[i + 1]))
+            continue;
+        if (time < latest - 5 * SECOND || time > latest + 60 * SECOND)
+        {
+            moved += latest - time;
+            latest = time;
+        }
+        latest = (std::max)(latest, time);
+        last = (std::max)(last, latest + moved);
+        if (moved == 0)
+            first = (std::min)(first, time);
+    }
+    return last - first;
+}
+
+// Where in the film of a file its pictures at the from of each of these pauses are shown, in ns from its first one: the
+// pauses are in the order of their from, and the times of its pictures are times[begin] to times[end - 1], in decoding
+// order. A clock that begins anew inside the file, as where two recordings were put together, goes on there.
+std::vector<int64_t> MuxerManager::placesInFile(const AbstractDemuxer::SourceTimes& source, const size_t begin,
+                                                const size_t end,
+                                                const std::vector<AbstractDemuxer::SourceTimes::Closed>& pauses)
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t ROUNDING = AbstractDemuxer::SourceTimes::ROUNDING;
+    std::vector<int64_t> places;
+    for (const auto& pause : pauses) places.push_back(pause.from);
+    int64_t first = source.times[begin];  // the earliest before the clock begins anew
+    int64_t latest = first;
+    int64_t moved = 0;
+    for (size_t i = begin; i < end; ++i)
+    {
+        const int64_t time = source.times[i];
+        if (i + 1 < end && isStray(latest, time, source.times[i + 1]))
+            continue;
+        if (time < latest - 5 * SECOND || time > latest + 60 * SECOND)
+        {
+            moved += latest - time;
+            latest = time;
+        }
+        latest = (std::max)(latest, time);
+        if (moved == 0)
+            first = (std::min)(first, time);
+        auto at = std::lower_bound(pauses.begin(), pauses.end(), time - ROUNDING,
+                                   [](const AbstractDemuxer::SourceTimes::Closed& pause, const int64_t from)
+                                   { return pause.from < from; });
+        for (; at != pauses.end() && at->from <= time + ROUNDING; ++at)
+            if (i < at->noted)
+                places[static_cast<size_t>(at - pauses.begin())] = at->from + moved;
+    }
+    for (int64_t& place : places) place -= first;
+    return places;
+}
+
+// ** SUBTITLES KEEP THEIR TIMES WHERE A PAUSE IS CLOSED. ** The picture and the sound go on without the pause they
+// share, and the subtitles after it come later by its length, after one before the start of a cut as well. Said once,
+// at the first pause before the end of what is muxed, where the subtitles are from a file the picture or the sound is
+// from. Without such subtitles nothing is out of step: one line says that the output is shorter.
+void MuxerManager::reportClosedPause() const
+{
+    std::set<std::string> read;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+        if (!si.m_codec.empty() && (si.m_codec[0] == 'V' || si.m_codec[0] == 'A'))
+            read.insert(si.m_streamName);
+    const auto isRead = [&read](const std::string& name)
+    {
+        if (read.count(name) > 0)
+            return true;
+        const std::filesystem::path path(filesystemName(unquoteStr(name)));
+        return std::any_of(read.begin(), read.end(),
+                           [&path](const std::string& other)
+                           {
+                               std::error_code ec;
+                               const std::filesystem::path otherPath(filesystemName(unquoteStr(other)));
+                               return std::filesystem::equivalent(path, otherPath, ec) && !ec;
+                           });
+    };
+    const std::vector<StreamInfo>& tracks = m_metaDemuxer.getStreamInfo();
+    const bool subtitles = std::any_of(
+        tracks.begin(), tracks.end(), [&](const StreamInfo& si)
+        { return !si.m_codec.empty() && si.m_codec[0] == 'S' && si.m_pid != 0 && isRead(si.m_streamName); });
+    constexpr int64_t NEW_FILE = AbstractDemuxer::SourceTimes::NEW_FILE;
+    const auto ns = [](const int64_t time)
+    { return std::llround(static_cast<double>(time) * 1e9 / static_cast<double>(INTERNAL_PTS_FREQ)); };
+    for (const StreamInfo& si : tracks)
+    {
+        std::vector<std::string> files;  // those of the join or the playlist
+        const auto* source = sourceTimes(si, files);
+        if (source == nullptr || source->closed.empty())
+            continue;
+        const std::vector<int64_t> played = source->withoutClosed();
+        // how long the first file goes on before its first picture; with timeshift= the pauses are told from that
+        // picture
+        const int64_t before = isMoved(si) ? 0 : startsAfter(si);
+        int64_t laid = shownFrom(si);  // where the first picture of the file of a join is
+        size_t file = 0;
+        std::string shorter;  // what is said of the first pause inside the output
+        size_t inOutput = 0;  // how many of them there are
+        for (size_t begin = 0; begin < source->times.size(); ++file)
+        {
+            const auto isEnd =
+                std::find(source->times.begin() + static_cast<std::ptrdiff_t>(begin), source->times.end(), NEW_FILE);
+            const auto end = static_cast<size_t>(isEnd - source->times.begin());
+            if (end > begin)
+            {
+                // the first pause of this file: those after it are shown later
+                std::vector<AbstractDemuxer::SourceTimes::Closed> pauses;
+                for (const auto& pause : source->closed)
+                    if (pause.noted >= begin && pause.noted <= end)
+                        pauses.push_back(pause);
+                std::stable_sort(pauses.begin(), pauses.end(),
+                                 [](const auto& one, const auto& other) { return one.from < other.from; });
+                const std::vector<int64_t> places =
+                    pauses.empty() ? std::vector<int64_t>{} : placesInFile(*source, begin, end, pauses);
+                const auto nameOf = [&]
+                {
+                    const size_t part = file < source->files.size() ? source->files[file] : 0;
+                    return unquoteStr(part < files.size() ? files[part] : si.m_streamName);
+                };
+                if (!subtitles && !source->said)
+                {
+                    std::vector<std::pair<int64_t, int64_t>> inOrder;  // where each begins, and its length
+                    for (size_t i = 0; i < places.size(); ++i) inOrder.emplace_back(places[i], pauses[i].length);
+                    std::sort(inOrder.begin(), inOrder.end());
+                    int64_t closed = 0;
+                    for (const auto& [place, length] : inOrder)
+                    {
+                        const int64_t shown = laid + place - closed;
+                        closed += length;
+                        if (shown < ns(m_cutStart) || (m_cutEnd > 0 && shown >= ns(m_cutEnd)))
+                            continue;
+                        if (++inOutput == 1)
+                            shorter = nameOf() + ": a pause of " + std::to_string((length + 500000) / 1000000) +
+                                      " ms at " +
+                                      floatToTime(static_cast<double>(place + (file == 0 ? before : 0)) / 1e9) +
+                                      " in picture and sound was closed; the output is shorter by that much";
+                    }
+                }
+                const auto earliest = std::min_element(places.begin(), places.end());
+                if (subtitles && earliest != places.end() && (m_cutEnd <= 0 || laid + *earliest < ns(m_cutEnd)))
+                {
+                    const auto& found = pauses[static_cast<size_t>(earliest - places.begin())];
+                    LTRACE(LT_WARN, 2,
+                           "Warning: " << nameOf() << ": the pause of " << (found.length + 500000) / 1000000
+                                       << " ms at "
+                                       << floatToTime(static_cast<double>(*earliest + (file == 0 ? before : 0)) / 1e9)
+                                       << " is closed. The subtitles after it come later than the picture by that "
+                                          "much, and by each further pause that is closed.");
+                    return;
+                }
+                laid += shownLength(played, begin, end);
+            }
+            begin = end + 1;
+        }
+        if (inOutput > 0)
+        {
+            LTRACE(LT_INFO, 2, shorter << (inOutput > 1 ? ", and by each further pause that is closed." : "."));
+            return;
+        }
+    }
+}
+
+// The source times of the picture, or of the first track that has some
+const AbstractDemuxer::SourceTimes* MuxerManager::pausedSource(const StreamInfo*& track) const
+{
+    std::vector<std::string> files;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+        if (const auto* source = sourceTimes(si, files))
+        {
+            track = &si;
+            return source;
+        }
+    return nullptr;
+}
+
+// Where the first picture of a track is on the timeline of the cut, in ns
+int64_t MuxerManager::shownFrom(const StreamInfo& track) const
+{
+    const auto from = m_shownFrom.find(track.m_streamReader->getStreamIndex());
+    if (from == m_shownFrom.end())
+        return 0;
+    return std::llround(static_cast<double>(from->second) * 1e9 / static_cast<double>(INTERNAL_PTS_FREQ));
+}
+
+// How long after the first picture or sound of its file it begins, in ns. The timeline of the cut begins with the first
+// picture, but the times of a file and its chapters with whatever comes first: a recording often begins with its sound.
+int64_t MuxerManager::startsAfter(const StreamInfo& track) const
+{
+    const auto from = m_shownFrom.find(track.m_streamReader->getStreamIndex());
+    if (from == m_shownFrom.end())
+        return 0;
+    int64_t first = from->second;
+    for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
+        if (const auto shown = m_shownFrom.find(si.m_streamReader->getStreamIndex());
+            shown != m_shownFrom.end() && si.m_streamName == track.m_streamName && !si.m_codec.empty() &&
+            si.m_codec[0] != 'S')
+            first = (std::min)(first, shown->second);
+    return std::llround(static_cast<double>(from->second - first) * 1e9 / static_cast<double>(INTERNAL_PTS_FREQ));
+}
+
+// Where its first picture is on the timeline the chapters are placed on, in ns: that of the cut after a --cut-start; a
+// disc and the parts of a transport stream count from their first picture, a Matroska file from its first packet
+int64_t MuxerManager::chaptersFrom(const StreamInfo& track) const
+{
+    if (m_cutStart > 0)
+        return shownFrom(track);
+    if (dynamic_cast<TSMuxerFactory*>(&m_factory) != nullptr)
+        return 0;
+    if (const auto from = m_shownFrom.find(track.m_streamReader->getStreamIndex());
+        m_outputStart != INT64_MIN && from != m_shownFrom.end())
+        return std::llround(static_cast<double>(from->second - m_outputStart) * 1e9 /
+                            static_cast<double>(INTERNAL_PTS_FREQ));
+    return startsAfter(track);
+}
+
+// The pauses closed in the file the picture is from, on the timeline of its files one after the other, as the times of
+// the chapters are.
+ClosedPauses MuxerManager::closedPauses() const
+{
+    ClosedPauses result;
+    const StreamInfo* track = nullptr;
+    const AbstractDemuxer::SourceTimes* source = pausedSource(track);
+    if (source == nullptr || source->closed.empty())
+        return result;
+    const std::vector<int64_t> played = source->withoutClosed();
+    int64_t laid = chaptersFrom(*track);  // where the first picture of the file of a join is
+    int64_t picture = INT64_MAX;          // how long one is shown, in the file with the shortest ones
+    for (size_t begin = 0; begin < source->times.size();)
+    {
+        const auto at = [](const std::vector<int64_t>& times, const size_t i)
+        { return times.begin() + static_cast<std::ptrdiff_t>(i); };
+        const auto end = static_cast<size_t>(
+            std::find(at(source->times, begin), source->times.end(), AbstractDemuxer::SourceTimes::NEW_FILE) -
+            source->times.begin());
+        std::vector<AbstractDemuxer::SourceTimes::Closed> pauses;
+        for (const auto& pause : source->closed)
+            if (end > begin && pause.noted >= begin && pause.noted <= end)
+                pauses.push_back(pause);
+        std::stable_sort(pauses.begin(), pauses.end(),
+                         [](const auto& one, const auto& other) { return one.from < other.from; });
+        const std::vector<int64_t> places =
+            pauses.empty() ? std::vector<int64_t>{} : placesInFile(*source, begin, end, pauses);
+        std::vector<std::pair<int64_t, int64_t>> inOrder;  // where each ends, and its length
+        for (size_t i = 0; i < places.size(); ++i)
+            inOrder.emplace_back(laid + places[i] + pauses[i].to - pauses[i].from, pauses[i].length);
+        std::sort(inOrder.begin(), inOrder.end());
+        for (const auto& [to, length] : inOrder) result.add(to, length);
+        if (end > begin)
+        {
+            const int64_t shown = shownLength(played, begin, end);
+            const int64_t each = end - begin > 1 ? shown / static_cast<int64_t>(end - begin - 1) : 0;
+            laid += shown + each;
+            if (each > 0)
+                picture = (std::min)(picture, each);
+            for (const auto& pause : pauses) laid += pause.length;
+        }
+        begin = end + 1;
+    }
+    if (picture != INT64_MAX)
+        result.setPicture(picture);
+    return result;
 }
 
 void MuxerManager::finishScanChecks(ScanChecks& checks, std::map<int, ScanChecks::Pictures>& pictures) const
@@ -1419,6 +1859,7 @@ void MuxerManager::finishScanChecks(ScanChecks& checks, std::map<int, ScanChecks
 
 void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
 {
+    m_metaDemuxer.setCutEnd(m_cutEnd);
     // Run the discovery phase: probe all tracks to collect metadata
     // (channels, sample rate, resolution, codec-private, etc.) before
     // the main mux pipeline starts.  This is self-contained -- all
@@ -1427,6 +1868,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         m_discoveryData = m_metaDemuxer.discoverStreams();
     m_discovered = true;
 
+    if (!m_demuxMode)
+        m_metaDemuxer.settleRates();
     preinitMux(outFileName, fileFactory);
 
     // cover at a --cut-end: on a Blu-ray or AVCHD disc only, whose playlist stops playing at the cut (OUT_time). In a
@@ -1557,6 +2000,14 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             shown != pictures.end() && avPacket.payloadSize > 0 &&
             (shown->second.shown.empty() || shown->second.shown.back() != avPacket.presentTime))
             shown->second.shown.push_back(avPacket.presentTime);
+        if (avPacket.payloadSize > 0)
+        {
+            const auto [from, isNew] = m_shownFrom.try_emplace(avPacket.trackNo, avPacket.presentTime);
+            // a track that begins, or a picture shown before the first: the chapters are placed anew (followPauses)
+            if (isNew || avPacket.presentTime < from->second)
+                m_pausesNoted = 0;
+            from->second = (std::min)(from->second, avPacket.presentTime);
+        }
         if (m_cutStart > 0)
         {
             if (avPacket.presentTime >= m_cutStart)
@@ -1751,6 +2202,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         }
         if (checks)
             checks->packet(avPacket);
+        if ((avPacket.packetFlags & MediaPacket::IS_IFRAME) != 0)
+            followPauses();
         if (m_subStreamIndex.find(avPacket.trackNo) != m_subStreamIndex.end())
             m_subMuxer->muxPacket(avPacket);
         else
@@ -1761,7 +2214,13 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     stopWatch.reset();
     if (const int sig = stopSignal(); sig != 0)
         THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(sig) << " before it was finished.")
+    followPauses();
+    if (m_demuxMode && !m_pauses.empty())
+        writeChapterFile(outFileName, true);
+    if (!m_chaptersPastEnd.empty())
+        LTRACE(LT_WARN, 2, m_chaptersPastEnd);
     warnSubtitlesOutsideVideo(subtitleTimes, videoFrom, videoTo);
+    reportClosedPause();
     if (!m_demuxMode)
         warnFrameRate(pictures);
     if (checks)

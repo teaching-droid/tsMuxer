@@ -88,6 +88,7 @@ add_executable (tsmuxer
   igStreamReader.cpp
   simplePacketizerReader.cpp
   singleFileMuxer.cpp
+  soundFrames.cpp
   srtStreamReader.cpp
   textSubtitles.cpp
   textSubtitlesRender.cpp

@@ -102,10 +102,15 @@ class TSMuxer final : public AbstractMuxer
     void setSplitSize(const int64_t value) { m_splitSize = value; }
     [[nodiscard]] bool isSplitting() const
     {
-        return m_splitSize > 0 || m_splitDuration > 0 || (m_splitByChapters && !m_chapterPts.empty());
+        return m_splitSize > 0 || m_splitDuration > 0 || m_chapterSplitBegun ||
+               (m_splitByChapters && !m_chapterPts.empty());
     }
     void setSplitByChapters(const bool value) { m_splitByChapters = value; }
     void setChapters(const std::vector<double>& chapters) override;
+    void placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                       const std::vector<AVChapter>& info, const ClosedPauses& pauses) override;
+    // How near a chapter is to the picture it belongs to, in ns (ClosedPauses::slack); 0 where no pause was closed
+    [[nodiscard]] int64_t getChapterSlack() const { return m_chapterSlack; }
     void parseMuxOpt(const std::string& opts) override;
 
     void setFileName(const std::string& fileName, FileFactory* fileFactory) override;
@@ -212,6 +217,7 @@ class TSMuxer final : public AbstractMuxer
     void flushTSBuffer();
     void finishFileBlock(int64_t newPts, int64_t newPCR, bool doChangeFile, bool recursive = true);
     void gotoNextFile(int64_t newPts);
+    void passChapters(int64_t pts);
     void startIndexLists(PMTStreamInfo& streamInfo) const;
 
     AbstractOutputStream* m_muxFile;
@@ -237,8 +243,15 @@ class TSMuxer final : public AbstractMuxer
     // are kept as internal clock ticks measured from the first packet, because that is what an
     // MediaPacket's pts is counted in and a transport stream does not start at zero.
     bool m_splitByChapters;
+    // The first file was opened as the first part of a split at the chapters: it stays one where a closed pause moves
+    // the last chapter out of the cut, as a later pause can bring the next one in
+    bool m_chapterSplitBegun = false;
     std::vector<int64_t> m_chapterPts;
+    std::vector<int64_t> m_chapterGiven;  // the same ones without the closed pauses
+    int64_t m_chapterSlack = 0;           // getChapterSlack
     size_t m_nextChapter;
+    int64_t m_chaptersPassed = INT64_MIN;  // the last key picture a part could begin with (passChapters)
+    int64_t m_chaptersSplit = INT64_MIN;   // the last one a part began with: the chapters up to it are done with
 
     bool m_useNewStyleAudioPES;
 

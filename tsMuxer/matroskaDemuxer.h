@@ -34,6 +34,8 @@ class MatroskaDemuxer final : public IOContextDemuxer
     int simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& acceptedPIDs, int64_t& discardSize) override;
     void getTrackList(std::map<int32_t, TrackInfo>& trackList) override;
     std::vector<AVChapter> getChapters() override;
+    // only the reader the mux reads takes a second look at the sound (see TSDemuxer::allowSecondLook)
+    void allowSecondLook() { m_secondLook = true; }
     // The end of the data only once the stream has been demuxed to its end. The last block of a file comes with the
     // end flag, and this demuxer reads it byte by byte and may stop part way through it, its demux block full. The
     // flag was passed on as it stood, and the reader of the track took the data of that call for the last: the rest of
@@ -61,6 +63,10 @@ class MatroskaDemuxer final : public IOContextDemuxer
         return pid >= 1 && pid <= num_tracks && tracks[pid - 1] &&
                (tracks[pid - 1]->type == MatroskaTrackType::VIDEO || tracks[pid - 1]->type == MatroskaTrackType::AUDIO);
     }
+    [[nodiscard]] SoundTimes::Answer soundAround(const HoleAsked& hole, const PIDSet& taken,
+                                                 bool noMore) const override;
+    // (a play timeline is told in its first part only)
+    [[nodiscard]] bool tellsSound() const override { return m_joinRanges.empty() || m_joinPart == 0; }
     int64_t getTrackDelay(const int32_t pid) override
     {
         if (m_firstTimecode.find(pid) == m_firstTimecode.end())
@@ -432,9 +438,54 @@ class MatroskaDemuxer final : public IOContextDemuxer
     {
         int64_t pts;
         uint64_t id;
+        int steps = 0;  // how often the clock of the file went back before it (ClockSteps)
     };
+    ClockSteps m_clockSteps;  // of the first video, on the 90 kHz clock
+    void noteClockStep(int64_t ns);
     PictureHoles<HoleBlock> m_holes{VIDEO_REORDER, 0, INT64_C(2000000000)};
-    int m_holesLeftSaid = 0;  // the warnings of holes left to the rate said (noteVideoBlock)
+    // longer ones, up to 10 s, where the sound runs on
+    PictureHoles<HoleBlock> m_longHoles{VIDEO_REORDER, 0, INT64_C(10000000000)};
+    std::deque<PictureHoles<HoleBlock>::Found> m_holesWaiting;  // holes whose sound is not read yet (handOnHoles)
+    SoundTimes m_soundTimes{INT64_C(1000000000)};
+    PIDSet m_takenPids;  // of the latest simpleDemuxBlock
+    // The marks of the holes whose sound is known (SoundTimes). ended: no more of the file comes
+    void handOnHoles(bool ended);
+    // The files of a join read before this one, and where the times of this one begin (INT64_MIN: not known)
+    std::map<size_t, SoundPart> m_soundParts;
+    static constexpr int FILE_START = 0;  // the key of SoundPart::base: one start for all tracks
+    [[nodiscard]] int64_t partStartNs() const;
+    [[nodiscard]] int64_t partOnTimelineNs() const { return m_joinPartStartKnown ? m_joinPartStartNs : INT64_MIN; }
+    [[nodiscard]] size_t soundFiles() const { return (std::max)(m_joinFiles.size(), size_t{1}); }
+    // The sound at a hole where it lies far later in the file than the picture: a second look at the file reads on to
+    // it, the sound alone, muted, on this thread. Unknown: it could not be made
+    SoundTimes::Answer soundAhead(const PictureHoles<HoleBlock>::Found& found);
+    std::unique_ptr<MatroskaDemuxer> m_ahead;
+    size_t m_aheadPart = 0;  // the file of the join it reads
+    bool m_aheadEnded = false;
+    bool m_secondLook = false;   // the mux's own reader: it may take a second look (allowSecondLook)
+    bool m_aheadLook = false;    // this demuxer is such a second look: it looks no further ahead itself
+    bool m_aheadFailed = false;  // a second look failed: said once, not tried again
+    // The picture bytes handed on when each waiting hole was found. A hole waits for its sound up to
+    // SoundTimes::aheadBytes on; the blocks handed from HOLE_BACK_BYTES before the first waiting hole on are kept for
+    // its marks
+    std::deque<int64_t> m_holesWaitingRead;  // m_processedBytes when each was found
+    std::deque<int64_t> m_holesWaitingByte;
+    static constexpr int64_t HOLE_BACK_BYTES = INT64_C(16) * 1024 * 1024;
+    // the time the sound of another file is measured from: that of the first block of the video, else of a track (0)
+    [[nodiscard]] int64_t fileStartNs() const;
+    bool soundAtHole(const PictureHoles<HoleBlock>::Found& found, int64_t readAt, bool ended,
+                     SoundTimes::Answer& answer, bool left, int steps);
+    // a hole left to the rate, its warning, and m_processedBytes when it was found
+    struct LeftHole
+    {
+        PictureHoles<HoleBlock>::Left at;
+        std::string line;
+        int64_t readAt;
+        int steps;
+    };
+    std::deque<LeftHole> m_leftWaiting;
+    void sayLeftHoles(bool ended);
+    int m_holesLeftSaid = 0;  // the warnings of holes left to the rate said (sayLeftHoles)
     // given the files to read (setFileIterator): the demuxer the mux reads, and not a look at the file, which does not
     // know fps= of the line and so not the rate the reader times the pictures at
     bool m_muxRead = false;
@@ -448,6 +499,10 @@ class MatroskaDemuxer final : public IOContextDemuxer
     static bool takesLossMarks(const MatroskaTrack* track);
     std::vector<TimeJump> takeTimeJumps(int pid) override;
     [[nodiscard]] int64_t heldTail(int pid) const override;
+    [[nodiscard]] bool holeWaits(int pid) const override
+    {
+        return pid == m_gapVideoTrack + 1 && !m_holesWaiting.empty();
+    }
     bool keepJoinSound(int track, int64_t ns, int64_t lengthNs, int64_t leadNs = 0, int64_t padNs = 0,
                        bool readerTrims = false, bool counted = false, bool variable = false);
     static bool isJoinTimedCodec(const MatroskaTrack* track);

@@ -152,7 +152,7 @@ void checkEncryptedInput(const std::string& fileName, const bool m2ts)
         {
             if (!known->second.error.empty())
                 THROW(ERR_SOURCE, known->second.error)
-            if (!known->second.warning.empty() && !known->second.warned && !traceWarnings::silent)
+            if (!known->second.warning.empty() && !known->second.warned && !traceWarnings::quiet())
             {
                 known->second.warned = true;
                 LTRACE(LT_WARN, 2, known->second.warning);

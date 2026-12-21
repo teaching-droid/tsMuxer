@@ -10,6 +10,7 @@
 
 #include "bufferedReaderManager.h"
 #include "ioContextDemuxer.h"
+#include "pictureHoles.h"
 
 class MovDemuxer final : public IOContextDemuxer
 {
@@ -218,10 +219,147 @@ class MovDemuxer final : public IOContextDemuxer
     [[nodiscard]] int64_t trackStartFromVideoNs(int32_t pid) const;
     void longFirstSamples();
     void pictureLengths();
+    // the tracks (by index) with a hole of more than 2 s that the sound of another file may tell of: their lengths are
+    // said once it has (askOtherSound)
+    std::set<int> m_lengthsWait;
     // A hole in the times of a picture track, where no sample is lost (pictureHoles, holeRun): by track, the marks of
     // its samples (the kind, the time), and the samples whose lengths make a clean hole, with the length of the
     // pictures around it
     void pictureHoles();
+    void findHoles(const PIDSet* taken);  // taken: the tracks that are muxed (nullptr: all)
+    // Whether the sound runs on at a hole of the picture times, in ns from the start of the file
+    struct Between;
+    struct SoundPauses;
+    [[nodiscard]] static SoundTimes::Answer soundOver(const std::vector<SoundPauses>& tracks, int64_t from, int64_t to,
+                                                      int64_t length, const Between& between, const PIDSet* taken);
+    [[nodiscard]] SoundTimes::Answer soundAround(const HoleAsked& hole, const PIDSet& taken,
+                                                 bool noMore) const override;
+    [[nodiscard]] bool tellsSound() const override { return !m_moofFound; }
+    bool soundElsewhereMuxed(const PIDSet& taken) override;
+    [[nodiscard]] int64_t firstPictureNs() const;
+    [[nodiscard]] int64_t partStartNs() const;
+    [[nodiscard]] size_t soundFiles() const;
+    // A hole where no sound of this file plays waits for the mux to come to it: the sound of another file tells then
+    // (askOtherSound)
+    struct WaitingHole
+    {
+        int64_t from;  // the times of the pictures around it, from the first one shown, in ns
+        int64_t to;
+        int64_t firstNs;  // and where that one is on the clock of the track
+        int64_t length;
+        bool onlyOver;  // longer than 2 s: kept only where the sound runs on
+        size_t first;   // the sample its marks begin at
+        std::map<size_t, std::pair<int64_t, int64_t>> marks;
+        std::map<size_t, int64_t> lengths;  // of one longer than 2 s: as m_holeSamples
+    };
+    std::map<int, std::deque<WaitingHole>> m_waitingHoles;
+    void askOtherSound(int pid, size_t sample);
+    void findSoundPauses(const PIDSet* taken);
+    // The holes of the picture next to one: where the one before it ends and the one after it begins
+    struct Between
+    {
+        int64_t from = INT64_MIN;
+        int64_t to = INT64_MAX;
+    };
+    // The times of the samples of a sound track
+    struct SoundPauses
+    {
+        struct Run
+        {
+            int64_t from;  // of the first of count samples in a row, in ns, and how long each of them is, in ticks
+            int64_t length;
+            int64_t count;
+            int64_t number;  // of the first, in the track
+        };
+        struct Sample
+        {
+            int64_t number;
+            int64_t time;
+        };
+        // The samples on one side of a hole, those with nearly one time as one: the first of each, and the last; all:
+        // how many there are, as a long row is thinned out
+        struct Side
+        {
+            std::vector<Sample> first;
+            std::vector<Sample> last;
+            int64_t all = 0;
+        };
+        // The line under the times of the earliest samples: a step for each sample, through one of them
+        struct Line
+        {
+            double step;
+            Sample through;
+            [[nodiscard]] double at(const int64_t number) const
+            {
+                return static_cast<double>(through.time) + static_cast<double>(number - through.number) * step;
+            }
+        };
+        // What the lines under a side tell: that of the first samples and that of the last ones, and how far off they
+        // may be
+        struct Told
+        {
+            Line first;
+            Line last;
+            double off;
+        };
+        [[nodiscard]] int64_t timeOf(const Run& run, int64_t k) const;
+        [[nodiscard]] int64_t firstFrom(const Run& run, int64_t time) const;
+        [[nodiscard]] Sample sampleFrom(int64_t time) const;
+        struct Place
+        {
+            size_t run;
+            int64_t k;
+        };
+        [[nodiscard]] Place placeOf(int64_t number) const;
+        Sample groupAt(Place& place, int64_t usual) const;
+        [[nodiscard]] Side side(int64_t from, int64_t to) const;
+        static bool lineUnder(const Sample* first, const Sample* last, Line& line);
+        [[nodiscard]] bool evenBy(Side& side, bool after, Told& told) const;
+        [[nodiscard]] bool pausesBy(int64_t from, int64_t to, int64_t length, const Between& between) const;
+        // How late the samples are against as many whole frames of the codec, from some place on (in ns)
+        struct Level
+        {
+            int64_t time;
+            double late;
+        };
+        void findLevels();
+        [[nodiscard]] double lateOf(const Sample& sample) const
+        {
+            return static_cast<double>(sample.time) - static_cast<double>(sample.number) * frame;
+        }
+        [[nodiscard]] bool leastLate(int64_t from, int64_t to, double& late) const;
+        [[nodiscard]] bool levelStays(int64_t from, int64_t to, double least) const;
+        [[nodiscard]] SoundTimes::Answer at(int64_t from, int64_t to, int64_t length, const Between& between) const;
+        double frame = 0;           // how long a frame of the codec is, in ns (0: not known)
+        std::vector<Level> levels;  // the least late samples of each two seconds
+        int track = 0;
+        int64_t timeScale = 0;
+        int64_t end = 0;
+        int64_t tick = 0;  // of the track, in ns
+        int64_t count = 0;
+        std::vector<Run> runs;
+    };
+    // The holes of a picture track: when each begins and how much longer it is than its pictures, in ns
+    struct HoleLengths
+    {
+        std::vector<std::pair<int64_t, int64_t>> holes;
+        void limit(int64_t from, int64_t to, Between& between) const;
+    };
+    std::vector<HoleLengths> m_pictureHoles;
+    std::vector<SoundPauses> m_soundPauses;
+    int64_t m_pictureStartNs = 0;  // firstPictureNs
+    // The files of a join read before this one: their sound, for the holes of another file that is read behind it
+    struct SoundOfFile
+    {
+        std::vector<SoundPauses> sound;
+        std::vector<HoleLengths> holes;
+        int64_t pictureStart;
+        int64_t start;  // on the timeline of the join
+    };
+    std::vector<SoundOfFile> m_soundParts;
+    bool m_holeFound = false;       // one in the picture's times, kept or not (findHoles)
+    bool m_soundElsewhere = false;  // soundElsewhereMuxed
+    static double frameOf(const struct MovTrack* st, const std::vector<SoundPauses::Run>& runs, int64_t timeScale);
     void keepSourceTimes(int pid) override;
     void noteTableTimes(int pid);
     void holeRun(int trackIndex);

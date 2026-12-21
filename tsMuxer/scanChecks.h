@@ -43,6 +43,7 @@ class ScanChecks
         int64_t from = INT64_MIN;    // the first and the last of them that is muxed
         int64_t to = INT64_MAX;
         std::vector<int64_t> times;  // in ns, in the order of the file; FrameTimes::NEW_CLOCK between two files
+        std::vector<int64_t> playedTimes;  // the same without the pauses that are closed in picture and sound
         int64_t tick = 1;            // what one time may be off by, in ns
         double fps = 0.0;            // the rate of the output, 0 where it is not known
         int64_t pictures = 0;        // counted by the reader, 0 where it does not count

@@ -9248,8 +9248,10 @@ static int runTsMuxer(int argc, char** argv)
                 if (subMuxer)
                     mainMuxer->alignPTS(subMuxer);
 
+                std::vector<double> chaptersAsGiven;
+                muxerManager.takePlacedChapters(customChapterList, chaptersAsGiven);
                 blurayHelper.createMPLSFile(mainMuxer, subMuxer, autoChapterLen, customChapterList, dt, firstMplsOffset,
-                                            muxerManager.isMvcBaseViewR());
+                                            muxerManager.isMvcBaseViewR(), chaptersAsGiven);
 
                 if (insertBlankPL && mainMuxer && !subMuxer)
                 {

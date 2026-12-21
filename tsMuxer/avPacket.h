@@ -31,6 +31,8 @@ struct AVChapter
     // Where the chapter ends, in nanoseconds on the same clock as start; -1 where the source did not say (a Matroska
     // ChapterTimeEnd is optional). Whatever moves start moves this too.
     int64_t end = -1;
+    // Its start before the closed pauses moved it (MuxerManager, placeInPauses), and before a cut
+    int64_t given = 0;
     std::string cTitle;
     // The language the title is written in, as the source spelled it. Empty where the source did
     // not say, which Matroska allows: ChapterLanguage has a default rather than being required.

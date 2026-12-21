@@ -1005,7 +1005,7 @@ const PMTStreamInfo* streamByIndex(const int index, const PIDListMap& pidList)
 
 bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int autoChapterLen,
                                   const vector<double>& customChapters, DiskType dt, int mplsOffset,
-                                  bool isMvcBaseViewR) const
+                                  bool isMvcBaseViewR, const vector<double>& chaptersAsGiven) const
 {
     int64_t firstPts = *(mainMuxer->getFirstPts().begin());
     int64_t lastPts = *(mainMuxer->getLastPts().rbegin());
@@ -1039,9 +1039,24 @@ bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int aut
         // A chapter after the end of the title, and one on the same tick of the playlist's clock as the chapter before
         // it, got no mark of its own without a word. They still get none, and a warning says so.
         const double titleEnd = static_cast<double>(mplsParser.OUT_time - chapterOrigin / 2) / 45000.0;
-        bool lastAtStart = true;
-        for (auto& i : customChapters)
+        // The clip that begins with the picture of a chapter gets its mark, also where a closed pause put the chapter a
+        // little before that picture (ClosedPauses::slack): the last one before it, unless the next is as near to that
+        // picture
+        const int64_t slack = mainMuxer->getChapterSlack() / 1000 * 45 / 1000;
+        const std::vector<int64_t> clipStarts = mainMuxer->getFirstPts();
+        const auto atClipStart = [&](const int64_t time, const double next)
         {
+            for (const int64_t start : clipStarts)
+                if (time < start / 2 && start / 2 - time < slack && next >= static_cast<double>(start / 2 + slack))
+                    return start / 2;
+            return time;
+        };
+        bool lastAtStart = true;
+        for (const double& i : customChapters)
+        {
+            // a warning names the time the chapter was given at, where a closed pause moved it
+            const double named =
+                chaptersAsGiven.size() == customChapters.size() ? chaptersAsGiven[&i - customChapters.data()] : i;
             // Checked before it becomes a 32-bit count of 1/45,000 s. A time of 26.5 hours or more is past
             // the end of any playlist, and it used to wrap round to a mark near the start (26:30:48.718
             // became 0:05). A time before the start, or one that is not a number, gets no mark either.
@@ -1051,12 +1066,16 @@ bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int aut
                 continue;
             // On the clip's clock; one before the start of the playlist (the chapter playing at a --cut-start, when the
             // playlist starts after it) is at the start
-            const int64_t given = pastEnd ? 0 : static_cast<int64_t>(ticks) + chapterOrigin / 2;
+            const size_t after = &i - customChapters.data() + 1;
+            const double next = after < customChapters.size()
+                                    ? customChapters[after] * 45000.0 + static_cast<double>(chapterOrigin / 2)
+                                    : 1e300;
+            const int64_t given = pastEnd ? 0 : atClipStart(static_cast<int64_t>(ticks) + chapterOrigin / 2, next);
             const int64_t mark = (std::max)(given, static_cast<int64_t>(mplsParser.IN_time));
             if (pastEnd || mark > mplsParser.OUT_time)
             {
                 LTRACE(LT_WARN, 2,
-                       "Warning: the chapter at " << floatToTime(i) << " is after the end of the title ("
+                       "Warning: the chapter at " << floatToTime(named) << " is after the end of the title ("
                                                   << floatToTime(titleEnd) << ") and is left out.");
                 continue;
             }
@@ -1068,7 +1087,7 @@ bool BlurayHelper::createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int aut
                 mplsParser.m_marks.emplace_back(-1, static_cast<uint32_t>(mark));
             else if (!atStart && !lastAtStart)
                 LTRACE(LT_WARN, 2,
-                       "Warning: the chapter at " << floatToTime(i)
+                       "Warning: the chapter at " << floatToTime(named)
                                                   << " falls on the same tick of the playlist's clock (1/45000 s) as "
                                                      "the one before it, and the two become one chapter mark.");
             lastAtStart = atStart;

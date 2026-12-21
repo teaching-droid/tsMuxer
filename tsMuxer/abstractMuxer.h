@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "closedPauses.h"
 #include "metaDemuxer.h"
 
 class MuxerManager;
@@ -41,6 +42,12 @@ class AbstractMuxer
     // language the source gave them. Empty, or shorter than the list of times, means the muxer
     // names the rest itself. Only Matroska has anywhere to put either.
     virtual void setChapterInfo(const std::vector<AVChapter>& info) {}
+    // Both again during the mux, once a pause of the source was closed: the chapters after it have moved. asGiven: the
+    // times without the pauses.
+    virtual void placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                               const std::vector<AVChapter>& info, const ClosedPauses& pauses)
+    {
+    }
     // What a Matroska source carries for a Matroska output (see AbstractDemuxer::getTitle and the two after it).
     virtual void setSourceExtras(const std::string& title, const std::vector<std::vector<uint8_t>>& attachments,
                                  const std::vector<std::vector<uint8_t>>& tags)

@@ -4,10 +4,12 @@
 #define PICTURE_HOLES_H_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -55,6 +57,7 @@ class PictureHoles
         int64_t from = 0;  // the last time shown before it, and the first one after it
         int64_t to = 0;
         int64_t step = 0;  // the step of the times around it
+        int64_t longerBy = 0;  // how much longer it is than its pictures at that step
         // up to four pictures before it, in decoding order; of a clean hole, then those read after its first picture
         // after it but shown before it
         std::vector<Picture> before;
@@ -129,14 +132,21 @@ class PictureHoles
     // stretch was handed back as uneven, whose warning set the count at that rate against the source's times and gave
     // a length the rate had spread already (153 ms early where the video was in step at the end), as was a stretch
     // more than half a frame off (80 ms early where the picture stood 33 ms off). Each such hole is told here, for the
-    // warning of its demuxer: the first time shown after it and how long it is (-1: such a stretch, whose length the
-    // rate spreads; one at a time, in their order; false: none).
-    bool leftToRate(int64_t& to, int64_t& length)
+    // warning of its demuxer: the times shown before and after it and how long it is (-1: such a stretch, whose length
+    // the rate spreads; one at a time, in their order; false: none).
+    struct Left
+    {
+        int64_t from;
+        int64_t to;
+        int64_t length;
+        bool runsOff;      // the pictures around it are not timed at their step either
+        int64_t longerBy;  // than the step of the times, exactly
+    };
+    bool leftToRate(Left& left)
     {
         if (m_left.empty())
             return false;
-        to = m_left.front().first;
-        length = m_left.front().second;
+        left = m_left.front();
         m_left.pop_front();
         return true;
     }
@@ -416,9 +426,9 @@ class PictureHoles
     // whether a sign of a damaged time lies within the window of pictures before from or after to
     [[nodiscard]] bool signNear(const int64_t from, const int64_t to) const
     {
-        const int64_t near = static_cast<int64_t>(m_window) * m_step;
+        const int64_t margin = static_cast<int64_t>(m_window) * m_step;
         for (const int64_t at : m_signs)
-            if (at != INT64_MIN && at >= from - near && at <= to + near)
+            if (at != INT64_MIN && at >= from - margin && at <= to + margin)
                 return true;
         return false;
     }
@@ -518,13 +528,22 @@ class PictureHoles
     bool fill(Found& found, const int64_t from, const int64_t to, const bool clean, const Limit& limit) const
     {
         // the first picture in decoding order shown after the stretch, and those before the first shown in it
+        // (one that more pictures read after it are shown before than the window holds has a damaged time, and the
+        // reader went on there at that time)
+        std::vector<bool> damaged(m_recent.size());
+        size_t shownBefore = 0;
+        for (size_t i = m_recent.size(); i-- > 0;)
+        {
+            damaged[i] = m_recent[i].pts > from && shownBefore > m_window;
+            shownBefore += m_recent[i].pts <= from ? 1 : 0;
+        }
         size_t first = m_recent.size();
         size_t start = m_recent.size();
         for (size_t i = 0; i < m_recent.size(); ++i)
         {
-            if (start == m_recent.size() && m_recent[i].pts > from)
+            if (start == m_recent.size() && m_recent[i].pts > from && !damaged[i])
                 start = i;
-            if (m_recent[i].pts >= to)
+            if (m_recent[i].pts >= to && !damaged[i])
             {
                 first = i;
                 break;
@@ -539,18 +558,13 @@ class PictureHoles
         found.from = from;
         found.to = to;
         found.step = m_step;
-        if (limit.shownFrom == INT64_MIN)
-            found.before.assign(m_recent.begin() + static_cast<std::ptrdiff_t>(beforeEnd >= 4 ? beforeEnd - 4 : 0),
-                                m_recent.begin() + static_cast<std::ptrdiff_t>(beforeEnd));
-        else
-        {
-            found.before.clear();
-            for (size_t i = beforeEnd; i > 0 && found.before.size() < 4; --i)
-                if (m_recent[i - 1].pts >= limit.shownFrom && m_recent[i - 1].pts != limit.leftOut)
-                    found.before.insert(found.before.begin(), m_recent[i - 1]);
-            if (found.before.empty())
-                return false;
-        }
+        found.longerBy = to - from - (clean ? 1 : m_stretch) * m_step;
+        found.before.clear();
+        for (size_t i = beforeEnd; i > 0 && found.before.size() < 4; --i)
+            if (m_recent[i - 1].pts >= limit.shownFrom && m_recent[i - 1].pts != limit.leftOut && !damaged[i - 1])
+                found.before.insert(found.before.begin(), m_recent[i - 1]);
+        if (found.before.empty())
+            return false;
         // A B picture can be read after the first picture after a clean hole and still be shown before it. The reader
         // moves its clock at that first picture, and such a picture, counted from it, came a frame or more late, into
         // the hole: it is marked as one before the hole, and the reader takes the move off it again
@@ -560,8 +574,8 @@ class PictureHoles
                 if (m_recent[i].pts <= from && m_recent[i].pts >= limit.shownFrom && m_recent[i].pts != limit.leftOut)
                     found.before.push_back(m_recent[i]);
         found.after.clear();
-        for (size_t i = first; i < m_recent.size() && m_recent[i].pts < limit.upTo; ++i)
-            if (m_recent[i].pts >= to)
+        for (size_t i = first; i < m_recent.size() && (m_recent[i].pts < limit.upTo || damaged[i]); ++i)
+            if (m_recent[i].pts >= to && !damaged[i])
                 found.after.push_back(m_recent[i]);
         return !found.after.empty();
     }
@@ -604,15 +618,13 @@ class PictureHoles
     std::vector<std::pair<int64_t, int64_t>> m_holeSteps;
     std::vector<int> m_gaps;
     std::deque<Found> m_pending;
-    // the holes left to the rate and not told yet (leftToRate): the first time shown after each and its length (-1:
-    // an uneven stretch)
-    std::deque<std::pair<int64_t, int64_t>> m_left;
+    std::deque<Left> m_left;  // the holes left to the rate and not told yet (leftToRate)
     static constexpr size_t LEFT = 64;
     void leaveToRate(const int64_t from, const int64_t to, const bool uneven = false)
     {
         const int64_t frames = (to - from + m_step / 2) / m_step;
         if (m_left.size() < LEFT)
-            m_left.emplace_back(to, uneven ? -1 : (frames - 1) * m_step);
+            m_left.push_back({from, to, uneven ? -1 : (frames - 1) * m_step, runsOffRate(), to - from - m_step});
     }
     // whether the even run began where a stretch longer than MAX_STRETCH or the longest hole was left (until it has
     // run AFTER_RUN steps); the end of the last clean hole handed back and the time of its first picture after it
@@ -680,6 +692,784 @@ class PictureHoles
         m_signs.push_back(readBefore);
         while (m_signs.size() > SIGNS) m_signs.pop_front();
     }
+};
+
+// How many times of a picture have to go on from each other for a step to count, and how many of a sound track, whose
+// PES are shorter: a few damaged ones are none
+constexpr int STEP_SURE = 3;
+constexpr int SOUND_STEP_SURE = 8;
+
+// ** THE CLOCK OF THE PICTURE GOES BACK WITHIN A FILE. ** As where two recordings were put together. The sound beside
+// it goes back too, some data before or after it, and a pause after the step has to be looked for in the sound after
+// its own. The times of a picture as they are read tell the step; the unit is that of the 90 kHz clock.
+struct ClockSteps
+{
+    int64_t last = INT64_MIN;  // the last time that goes on from those before
+    int64_t from = INT64_MIN;  // that before the last step back
+    int count = 0;             // how often the clock went back, in this file and in those this one runs on from
+    int inFile = 0;            // and in this file
+    size_t file = 0;
+
+    enum class Change
+    {
+        None,
+        Back,
+        Undone  // the times are on their way again: some were damaged, and it was no step
+    };
+
+    Change note(const int64_t time, const size_t inWhich)
+    {
+        if (file != inWhich)
+            inFile = 0;
+        file = inWhich;
+        ++m_since;
+        const int64_t off = last == INT64_MIN ? 0 : std::llabs(time - last);
+        if (const int64_t apart = m_agree > 0 ? std::llabs(time - m_other) : INT64_MAX; apart <= SECOND && apart < off)
+        {
+            m_other = time;
+            return ++m_agree < STEP_SURE ? Change::None : step(time);
+        }
+        m_agree = off <= SECOND ? 0 : 1;
+        if (m_agree > 0)
+            m_other = time;
+        else
+        {
+            last = time;
+            ++m_run;
+        }
+        return Change::None;
+    }
+
+   private:
+    static constexpr int64_t SECOND = 90000;
+    static constexpr int DAMAGED = 25 + STEP_SURE;  // so many pictures at most
+
+    // the times go on from another one now
+    Change step(const int64_t time)
+    {
+        const int64_t before = last;
+        const bool sure = m_run >= STEP_SURE;  // (the first times of a file can be damaged too)
+        const bool returns = m_since <= DAMAGED && time > m_leftAt && time < m_leftAt + 2 * SECOND;
+        last = time;
+        m_agree = 0;
+        m_run = STEP_SURE;
+        if (returns)
+        {
+            m_since = DAMAGED;
+            if (!m_wentBack || inFile == 0)
+                return Change::None;
+            --count;
+            --inFile;
+            return Change::Undone;
+        }
+        if (!sure)
+            return Change::None;
+        m_leftAt = before;
+        m_since = STEP_SURE;
+        m_wentBack = time < before;
+        if (!m_wentBack)
+            return Change::None;
+        from = before;
+        ++count;
+        ++inFile;
+        return Change::Back;
+    }
+
+    int64_t m_other = INT64_MIN;  // the last of the times that go on elsewhere, and how many they are
+    int m_agree = 0;
+    int m_run = 0;                 // how many go on from each other
+    int64_t m_leftAt = INT64_MIN;  // the time before the last step, back or on, and how many pictures ago that was
+    int m_since = DAMAGED;
+    bool m_wentBack = false;
+};
+
+// ** WHERE THE SOUND PAUSES WITH THE PICTURE, THE HOLE IS CLOSED. ** The reader of a sound track counts its frames, and
+// a short pause of the sound is closed by it. Where a recording was paused, the times of the picture and of the sound
+// step on alike: kept in the picture alone, the hole put every picture after it late against the sound. This holds the
+// times of the sound tracks of a file and tells whether the sound ran on at a hole of the picture.
+class SoundTimes
+{
+   public:
+    enum class Answer
+    {
+        None,    // no sound plays there
+        Silent,  // nor does one here, but a track goes on at its own time after a long silence
+        RunsOn,  // a track runs on, or none plays there and one begins after the hole at its own time
+        Paused,  // every track that plays there pauses by at least half of the hole, within a second of it
+        Unknown  // the sound is not read that far yet
+    };
+
+    explicit SoundTimes(const int64_t second) : m_second(second) {}
+
+    void reset() { m_tracks.clear(); }
+
+    // The next PES or block of a track; lost: the count of its packets lost so far. Its reader goes on at the time of
+    // the source after a loss, so a step with one in it is no pause (but see lossKnown); closes: the reader does not go
+    // on so after this loss, and closes the pause. before: how long the sound is that the data since the last call
+    // holds (0: not known). A time that steps by more than a second counts once the next ones go on from it: where they
+    // go on from the one before it, it was damaged, and was taken for a pause.
+    void note(const int track, const int64_t time, const int64_t lost, const int64_t before = 0,
+              const bool closes = false)
+    {
+        Track& sound = m_tracks[track];
+        const bool afterLoss = lost != sound.lost && !closes;  // (sound.loss: before a time that was not kept)
+        sound.lost = lost;
+        if (sound.times.empty())
+        {
+            sound.push({time, 0, sound.loss || afterLoss});
+            sound.loss = false;
+            return;
+        }
+        int64_t& holds = sound.doubt.empty() ? sound.times.back().holds : sound.doubt.back().holds;
+        holds = before > 0 && holds >= 0 ? holds + before : -1;
+        const int64_t last = sound.times.back().time;
+        const int64_t off = std::llabs(time - soundEnd(sound.times.back()));
+        const int64_t other = sound.doubt.empty() ? last : sound.doubt.back().time;
+        const int64_t apart = sound.doubt.empty() ? off : std::llabs(time - soundEnd(sound.doubt.back()));
+        const bool goesOn = off <= m_second && (sound.doubt.empty() || off <= apart);
+        if (goesOn && !sound.paused(time, m_second))
+        {
+            sound.leaveOut();
+            sound.loss = sound.loss || afterLoss;
+            if (time <= last)
+                return;
+            sound.push({time, 0, sound.loss});
+            sound.loss = false;
+            return;
+        }
+        if (apart <= m_second && time <= other)
+        {
+            sound.loss = sound.loss || afterLoss;
+            return;
+        }
+        if (goesOn)
+            sound.settle(m_second);
+        sound.doubt.push_back({time, 0, sound.loss || afterLoss});
+        sound.loss = false;
+        if (sound.agree(m_second) || sound.doubt.size() >= MOST_IN_DOUBT)
+            sound.settle(m_second);
+        // (the times of a track can lie more than a second apart; the last one stays in doubt)
+        else if (apart > m_second && sound.doubt.size() > 1 && sound.doubt.front().time > last &&
+                 std::is_sorted(sound.doubt.begin(), sound.doubt.end(),
+                                [](const Time& a, const Time& b) { return a.time < b.time; }))
+            sound.settle(m_second, true);
+    }
+
+    // Packets of a track were lost before the time last noted, and whether its reader goes on at the time of the source
+    // is told later (lossKnown)
+    void lossWaits(const int track, const int64_t time)
+    {
+        if (Track& sound = m_tracks[track]; sound.lossAt == INT64_MIN)
+            sound.lossAt = time;
+    }
+    // It does, and all the steps since the loss are kept, or, with closes, it goes on from its count of the frames, and
+    // they are pauses as any
+    void lossKnown(const int track, const bool closes)
+    {
+        const auto found = m_tracks.find(track);
+        if (found == m_tracks.end() || found->second.lossAt == INT64_MIN)
+            return;
+        Track& sound = found->second;
+        if (closes)
+        {
+            for (Time& next : sound.doubt) next.afterLoss = next.afterLoss && next.time < sound.lossAt;
+            sound.times.noLossFrom(sound.lossAt);
+            sound.loss = false;
+        }
+        else
+        {
+            for (Time& next : sound.doubt) next.afterLoss = next.afterLoss || next.time >= sound.lossAt;
+            sound.times.lossFrom(sound.lossAt);
+        }
+        sound.lossAt = INT64_MIN;
+    }
+
+    // The clock of the picture went back for the count-th time, from a time on, and is at another one now: the tracks
+    // taken that stand nearer to the first one have not come to their own step yet
+    template <typename Taken>
+    void stepBack(const int64_t from, const int64_t now, const int count, const Taken& taken)
+    {
+        for (auto& [track, sound] : m_tracks)
+            if (!sound.times.empty() && taken(track))
+            {
+                const int64_t at = sound.times.back().time;
+                if (!sound.awaited.empty() || std::llabs(at - from) < std::llabs(at - now))
+                    sound.awaited.push_back(from);
+                sound.steps = count - static_cast<int>(sound.awaited.size());
+            }
+    }
+    // There was no such step: the last one
+    template <typename Taken>
+    void noStep(const int count, const Taken& taken)
+    {
+        for (auto& [track, sound] : m_tracks)
+            if (taken(track))
+            {
+                if (!sound.awaited.empty())
+                    sound.awaited.pop_back();
+                sound.steps = (std::min)(sound.steps, count);
+            }
+    }
+    // No more of the file comes. A track that has not come to its own step runs on without one, or ended before it
+    template <typename Taken>
+    void noMoreSteps(const int count, const Taken& taken)
+    {
+        for (auto& [track, sound] : m_tracks)
+            if (taken(track) && !sound.awaited.empty())
+            {
+                if (sound.times.back().time > sound.awaited.front() + m_second)
+                    sound.steps = count;
+                sound.awaited.clear();
+            }
+    }
+    [[nodiscard]] bool behind(const int track) const
+    {
+        const auto sound = m_tracks.find(track);
+        return sound != m_tracks.end() && !sound->second.awaited.empty();
+    }
+
+    // length: how much longer the step from the picture shown at from to the one at to is than the others; taken:
+    // whether a track counts; noMore: no more is waited for, the tracks read past the hole tell alone;
+    // reading: the track being read now, not ended even where it lies far before the hole (-1: not told); steps: how
+    // often the clock of the picture went back before the hole, the sound is asked for after as many steps of its own;
+    // elsewhere: that picture is one of another file, and nothing but its own times told the sound of the steps
+    template <typename Taken>
+    [[nodiscard]] Answer over(const int64_t from, const int64_t to, const int64_t length, const Taken& taken,
+                              const bool noMore = false, const int reading = -1, const int steps = 0,
+                              const bool elsewhere = false) const
+    {
+        bool paused = false;
+        bool unknown = false;
+        bool silent = false;
+        bool begins = false;
+        for (const auto& [track, read] : m_tracks)
+        {
+            if (read.times.empty() || !taken(track))
+                continue;
+            Track whole;
+            if (noMore && !read.doubt.empty())
+            {
+                whole = read;
+                whole.settle(m_second);
+            }
+            const Track& sound = noMore && !read.doubt.empty() ? whole : read;
+            if (sound.steps < steps && (elsewhere ? !noMore : !sound.awaited.empty()))
+            {
+                unknown = true;
+                continue;
+            }
+            if (sound.steps < steps)
+                continue;  // it ended before the step, or its file knows none
+            if (const Times* before = sound.earlierOver(from, to, steps); before != nullptr)
+            {
+                const Answer then = judge(*before, from, to, length, to);
+                if (then == Answer::RunsOn)
+                    return then;
+                paused = paused || then == Answer::Paused;
+                silent = silent || then == Answer::Silent;
+                if (then != Answer::Unknown)
+                    continue;
+            }
+            if (sound.times.back().time < from - 10 * m_second)
+            {
+                unknown = unknown || track == reading || reading == EVERY_TRACK;
+                continue;
+            }
+            if (sound.times.front().time > from && !sound.restarted)
+            {
+                begins = true;
+                continue;
+            }
+            // (once for a hole: each PES or block on the way would be a look at all the steps around it)
+            if (!noMore && ((reading != -1 && sound.times.back().time < to + m_second) ||
+                            (sound.lossAt != INT64_MIN && sound.lossAt <= to + m_second &&
+                             sound.times.back().time < to + LOSS_TOLD * m_second)))
+            {
+                unknown = true;
+                continue;
+            }
+            const Answer then = judge(sound.times, from, to, length, to + m_second);
+            if (then == Answer::RunsOn)
+                return then;
+            paused = paused || then == Answer::Paused;
+            silent = silent || then == Answer::Silent;
+            unknown = unknown || then == Answer::Unknown;
+        }
+        if (unknown && !(noMore && paused))
+            return Answer::Unknown;
+        return paused ? Answer::Paused : begins ? Answer::RunsOn : silent ? Answer::Silent : Answer::None;
+    }
+
+    // reading of over: every track, not one. A demuxer that does not know which track it reads, while more of the file
+    // comes, takes a track read to more than 10 s before a hole as behind it, and not as ended (MatroskaDemuxer)
+    static constexpr int EVERY_TRACK = -2;
+
+    // How far the picture is read past a hole before a second look at the file reads on to its sound (64 MiB). A test
+    // build may set it lower, so that small files reach the second look.
+    static int64_t aheadBytes()
+    {
+#ifdef TSMUXER_TEST_HOOKS
+        if (const char* bytes = std::getenv("TSMUXER_TEST_AHEAD_BYTES"); bytes != nullptr)
+            return std::atoll(bytes);
+#endif
+        return int64_t{64} * 1024 * 1024;
+    }
+
+    [[nodiscard]] bool seen(const int track) const { return m_tracks.count(track) != 0; }
+
+    // The time a track is read to (INT64_MIN: nothing of it yet)
+    [[nodiscard]] int64_t readTo(const int track) const
+    {
+        const auto sound = m_tracks.find(track);
+        return sound == m_tracks.end() || sound->second.times.empty() ? INT64_MIN : sound->second.times.back().time;
+    }
+
+    // A time on a clock that begins anew after a period: in the period the times of a track are in, where it lies among
+    // them, else in the one nearest to them
+    [[nodiscard]] int64_t inPeriod(const int track, const int64_t time, const int64_t period) const
+    {
+        const auto sound = m_tracks.find(track);
+        if (sound == m_tracks.end() || sound->second.times.empty())
+            return time;
+        const int64_t low = sound->second.times.front().time;
+        const int64_t high = sound->second.times.back().time;
+        const int64_t after = low + ((time - low) % period + period) % period;  // the first such time from low on
+        if (after <= high || (time > low - period / 2 && time < high + period / 2))
+            return after <= high ? after : time;
+        return after - high < low - (after - period) ? after : after - period;
+    }
+
+    // Whether a track was read past a time, after so many steps back of its clock
+    template <typename Taken>
+    [[nodiscard]] bool passed(const int64_t time, const Taken& taken, const int steps = 0) const
+    {
+        for (const auto& [track, sound] : m_tracks)
+            if (!sound.times.empty() && taken(track) &&
+                (((steps == 0 ? !sound.restarted : sound.steps == steps) && sound.times.back().time >= time) ||
+                 (steps > 0 && sound.steps > steps) || sound.earlierOver(time, time, steps) != nullptr))
+                return true;
+        return false;
+    }
+
+   private:
+    static constexpr int64_t NEAR_HOLE = 30;  // seconds
+    static constexpr int64_t LOSS_TOLD = 3;   // seconds after a hole within which a loss beside it is waited for
+    // a longer step is a silence that is kept, and the sound goes on at its own time after it (TSDemuxer::soundPause,
+    // MatroskaDemuxer::soundPause)
+    static constexpr int64_t KEPT_PAUSE = 10;  // seconds
+    static constexpr size_t EARLIER = 8;
+    struct Time
+    {
+        int64_t time;
+        int64_t holds;  // how long the sound is that begins here and before the next time (0, -1: not known)
+        bool afterLoss;
+    };
+    // Where the sound of a PES ends, as far as it is known
+    static int64_t soundEnd(const Time& pes) { return pes.time + (std::max)(pes.holds, int64_t{0}); }
+    static constexpr size_t MOST_IN_DOUBT = 64;
+    // The times of a track, all of them: a file of its own can be read minutes ahead of the picture. Those that step on
+    // evenly, holding as much sound, are one run: a film of TrueHD has a thousand a second.
+    class Times
+    {
+       public:
+        [[nodiscard]] bool empty() const { return m_empty; }
+        [[nodiscard]] const Time& front() const { return m_first; }
+        [[nodiscard]] const Time& back() const { return m_last; }
+        [[nodiscard]] Time& back() { return m_last; }
+
+        void clear()
+        {
+            m_runs.clear();
+            m_empty = true;
+        }
+
+        void push_back(const Time& next)
+        {
+            if (m_empty)
+                m_first = next;
+            else
+                store(m_last);
+            m_last = next;
+            m_empty = false;
+        }
+
+        // None of those from a time on comes after a loss
+        void noLossFrom(const int64_t from)
+        {
+            if (m_empty)
+                return;
+            m_last.afterLoss = m_last.afterLoss && m_last.time < from;
+            for (auto run = m_runs.rbegin(); run != m_runs.rend() && run->time >= from; ++run) run->afterLoss = false;
+        }
+
+        // All of those from a time on do
+        void lossFrom(const int64_t from)
+        {
+            if (m_empty)
+                return;
+            std::vector<Time> later;
+            while (!m_runs.empty())
+            {
+                Run& run = m_runs.back();
+                const int64_t time = run.time + (run.count - 1) * run.step;
+                if (time < from)
+                    break;
+                later.push_back({time, run.holds, true});
+                if (--run.count == 0)
+                    m_runs.pop_back();
+            }
+            for (auto next = later.rbegin(); next != later.rend(); ++next) store(*next);
+            m_last.afterLoss = m_last.afterLoss || m_last.time >= from;
+        }
+
+        // Those from a time on up to three past another one; before: how many of them lie before that one
+        [[nodiscard]] std::vector<Time> between(const int64_t from, const int64_t to, size_t& before) const
+        {
+            std::vector<Time> result;
+            before = 0;
+            const auto take = [&](const Time& next)
+            {
+                if (next.time < from)
+                    return true;
+                if (next.time < to)
+                    ++before;
+                result.push_back(next);
+                return result.size() < before + 3;
+            };
+            auto run = std::upper_bound(m_runs.begin(), m_runs.end(), from,
+                                        [](const int64_t time, const Run& r) { return time < r.time; });
+            if (run != m_runs.begin())
+                --run;
+            for (; run != m_runs.end(); ++run)
+            {
+                const int64_t skipped =
+                    run->step > 0 && run->time < from ? (std::min)((from - run->time) / run->step, run->count - 1) : 0;
+                for (int64_t i = skipped; i < run->count; ++i)
+                    if (!take({run->time + i * run->step, run->holds, i == 0 && run->afterLoss}))
+                        return result;
+            }
+            if (!m_empty)
+                take(m_last);
+            return result;
+        }
+
+       private:
+        struct Run
+        {
+            int64_t time;  // of the first one
+            int64_t step;
+            int64_t holds;
+            int64_t count;
+            bool afterLoss;  // the first one
+        };
+
+        void store(const Time& next)
+        {
+            if (!m_runs.empty())
+                if (Run& run = m_runs.back(); !next.afterLoss && next.holds == run.holds)
+                    if (const int64_t step = next.time - run.time - run.step * (run.count - 1);
+                        run.count == 1 || step == run.step)
+                    {
+                        run.step = step;
+                        ++run.count;
+                        return;
+                    }
+            m_runs.push_back({next.time, 0, next.holds, 1, next.afterLoss});
+        }
+
+        std::vector<Run> m_runs;  // all but the last one, whose sound is still counted
+        Time m_first{};
+        Time m_last{};
+        bool m_empty = true;
+    };
+    struct Track
+    {
+        Times times;
+        std::vector<Time> doubt;  // those after them that step by more than a second, not sure yet
+        int count = 0;            // how many times it has, up to SOUND_STEP_SURE
+        int64_t lost = 0;
+        bool loss = false;           // packets were lost since the last one kept
+        int64_t lossAt = INT64_MIN;  // the first time after a loss of which it is not known what the reader does
+        bool restarted = false;      // the times began anew within the file
+        int steps = 0;               // how often its clock went back
+        // the times from which on that of the picture went back and this one not yet (stepBack)
+        std::vector<int64_t> awaited;
+        struct Run
+        {
+            Times times;
+            int steps;
+        };
+        std::vector<Run> earlier;  // those before, up to EARLIER runs
+
+        void push(const Time& next)
+        {
+            times.push_back(next);
+            count = (std::min)(count + 1, SOUND_STEP_SURE);
+        }
+        // So many times that go on from each other are right; fewer do where a PES holds much sound
+        static bool sure(const size_t many, const int64_t length, const int64_t second)
+        {
+            return many >= SOUND_STEP_SURE || (many >= STEP_SURE && length >= second);
+        }
+        // Whether the last of those in doubt are so many
+        [[nodiscard]] bool agree(const int64_t second) const
+        {
+            size_t first = doubt.size() - 1;
+            while (first > 0 && std::llabs(doubt[first].time - soundEnd(doubt[first - 1])) <= second) --first;
+            return sure(doubt.size() - first, doubt.back().time - doubt[first].time, second);
+        }
+
+        // The times in doubt are right, but for one or two alone that neither go on nor pause from those before them
+        // or to those after them. lastWaits: one or two at the end stay in doubt
+        void settle(const int64_t second, const bool lastWaits = false)
+        {
+            const auto pauses = [second](const int64_t a, const int64_t b)
+            { return b > a && b <= a + NEAR_HOLE * second; };
+            for (size_t i = 0, end = 0; i < doubt.size(); i = end)
+            {
+                for (end = i + 1;
+                     end < doubt.size() && std::llabs(doubt[end].time - soundEnd(doubt[end - 1])) <= second;)
+                    ++end;
+                if (lastWaits && end == doubt.size() && end - i <= 2)
+                {
+                    doubt.erase(doubt.begin(), doubt.begin() + static_cast<std::ptrdiff_t>(i));
+                    return;
+                }
+                const bool goesOn =
+                    end < doubt.size() && std::llabs(doubt[end].time - soundEnd(times.back())) <= second;
+                // (between two steps back that are awaited there can be as few)
+                if (end - i > 2 || end == doubt.size() || awaited.size() > 1 ||
+                    (!goesOn &&
+                     (pauses(times.back().time, doubt[i].time) || pauses(doubt[end - 1].time, doubt[end].time))))
+                    keep(i, end, second);
+                else
+                    leave(i, end);
+            }
+            doubt.clear();
+        }
+        void keep(const size_t first, const size_t end, const int64_t second)
+        {
+            for (size_t i = first; i < end; ++i)
+            {
+                Time next = doubt[i];
+                next.afterLoss = next.afterLoss || loss;
+                loss = false;
+                const int64_t last = soundEnd(times.back());
+                if (next.time < last - second || next.time > last + NEAR_HOLE * second)
+                {
+                    // (the first times of a file can be damaged too)
+                    if (!awaited.empty() || !earlier.empty() || count >= STEP_SURE)
+                    {
+                        // (a hole before that step can still be waiting for its answer)
+                        if (earlier.size() == EARLIER)
+                            earlier.erase(earlier.begin());
+                        earlier.push_back({std::move(times), steps});
+                        restarted = true;
+                        if (next.time < last)
+                        {
+                            ++steps;
+                            if (!awaited.empty())
+                                awaited.erase(awaited.begin());
+                        }
+                    }
+                    times = Times();
+                    count = 0;
+                }
+                push(next);
+            }
+        }
+
+        // Whether the times in doubt are right, those of the sound after a pause or a step back, where one comes that
+        // lies near those before them: so many that go on from each other are not damaged, nor are fewer while a step
+        // back is awaited, or where their sound would not fit in before that time
+        [[nodiscard]] bool paused(const int64_t time, const int64_t second) const
+        {
+            if (doubt.empty())
+                return false;
+            int64_t goesOnAt = soundEnd(times.back());
+            for (const Time& next : doubt) goesOnAt = next.holds > 0 ? goesOnAt + next.holds : INT64_MIN / 2;
+            const size_t many = doubt.size();
+            if (awaited.empty() && time >= goesOnAt - second / 10 && many < SOUND_STEP_SURE / 2 &&
+                !sure(many, doubt.back().time - doubt.front().time, second))
+                return false;
+            for (size_t i = 1; i < doubt.size(); ++i)
+                if (std::llabs(doubt[i].time - soundEnd(doubt[i - 1])) > second)
+                    return false;
+            return true;
+        }
+
+        // The times in doubt were damaged
+        void leaveOut()
+        {
+            leave(0, doubt.size());
+            doubt.clear();
+        }
+        // Their sound is that of the last one before them
+        void leave(const size_t first, const size_t end)
+        {
+            int64_t& holds = times.back().holds;
+            for (size_t i = first; i < end; ++i)
+            {
+                holds = holds >= 0 && doubt[i].holds >= 0 ? holds + doubt[i].holds : -1;
+                loss = loss || doubt[i].afterLoss;
+            }
+        }
+
+        // the first of the earlier runs that reaches over a hole (nullptr: none), after so many steps back (0: any)
+        [[nodiscard]] const Times* earlierOver(const int64_t from, const int64_t to, const int after) const
+        {
+            for (const Run& run : earlier)
+                if ((after == 0 || run.steps == after) && run.times.front().time <= from && run.times.back().time >= to)
+                    return &run.times;
+            return nullptr;
+        }
+    };
+
+    // Whether a run of times of a track pauses at a hole; readTo: how far it has to be read for the answer that it runs
+    // on
+    [[nodiscard]] Answer judge(const Times& sound, const int64_t from, const int64_t to, const int64_t length,
+                               const int64_t readTo) const
+    {
+        // the times up to NEAR_HOLE seconds before and after the hole, and a few more
+        size_t high = 0;
+        const std::vector<Time> times = sound.between(from - NEAR_HOLE * m_second, to + NEAR_HOLE * m_second, high);
+        const int64_t usual = usualStep(times, high, from, to);
+        const int64_t offSound = stepsOffSound(times, high, from, to);
+        int64_t pause = 0;
+        size_t begins = 0;  // the PES from which and to which the steps are added up
+        size_t ends = 0;
+        bool quiet = false;
+        // (a silence around a step of the picture of more than 2 s is not kept but closed, as a shorter one is)
+        const bool jump = to - from > 2 * m_second;
+        const auto around = [&](const size_t i) { return times[i].time > from && times[i - 1].time < to; };
+        const auto kept = [&](const size_t i)
+        { return times[i].time - times[i - 1].time > KEPT_PAUSE * m_second && !(jump && around(i)); };
+        for (size_t i = high; i-- > 1 && times[i].time > from;) quiet = quiet || (around(i) && kept(i));
+        for (size_t i = high; i-- > 1 && times[i].time > from - m_second;)
+            if (times[i - 1].time < to + m_second && !times[i].afterLoss && !kept(i))
+            {
+                const int64_t step = times[i].time - times[i - 1].time;
+                const int64_t holds = times[i - 1].holds;
+                pause += offSound >= 0 && holds > 0 ? step - holds : (std::max)(step - usual, int64_t{0});
+                begins = i - 1;
+                ends = (std::max)(ends, i);
+            }
+        if (offSound >= 0 && ends > 0)
+            pause += lateness(times, 0, begins, begins + 2) - lateness(times, begins, ends, ends, to);
+        pause -= (std::max)(offSound, int64_t{0});
+        if (sound.front().time > from || usual <= 0)
+            return Answer::Unknown;
+        if (quiet)
+            return Answer::Silent;
+        if (pause * 2 >= length)
+            return Answer::Paused;
+        return sound.back().time >= readTo ? Answer::RunsOn : Answer::Unknown;
+    }
+
+    // The longest step of the first high times away from the hole, pauses left out (0: not known)
+    [[nodiscard]] int64_t usualStep(const std::vector<Time>& times, const size_t high, const int64_t from,
+                                    const int64_t to) const
+    {
+        std::vector<int64_t> steps;
+        for (size_t i = 1; i < high; ++i)
+            if (times[i].time <= from - m_second || times[i - 1].time >= to + m_second)
+                steps.push_back(times[i].time - times[i - 1].time);
+        if (steps.empty())
+            for (size_t i = 1; i < high; ++i) steps.push_back(times[i].time - times[i - 1].time);
+        if (steps.empty())
+            return 0;
+        const auto middle = steps.begin() + static_cast<std::ptrdiff_t>(steps.size() / 2);
+        std::nth_element(steps.begin(), middle, steps.end());
+        const int64_t median = *middle;
+        int64_t usual = median;
+        for (const int64_t step : steps)
+            if (step <= 2 * median)
+                usual = (std::max)(usual, step);
+        return usual;
+    }
+
+    // Where it is known how much sound the PES of a track hold, a long step is a pause by what its sound does not fill:
+    // they may hold as many frames as fit a size, and a short pause that comes again may be no longer than a usual
+    // step. How far the steps are off the sound in them away from the hole, as the times of a recorder may be (three
+    // times the middle one); -1: the sound is not known, or its count does not fit the times: neither the middle step
+    // nor the mean one does. (A pause moves the mean; times that go back by more than a PES, of which the later ones
+    // are kept, move the middle.)
+    [[nodiscard]] int64_t stepsOffSound(const std::vector<Time>& times, const size_t high, const int64_t from,
+                                        const int64_t to) const
+    {
+        int64_t all = 0;  // of the sound known, and in how many PES
+        int64_t known = 0;
+        int64_t allOff = 0;
+        std::vector<int64_t> off;
+        for (size_t i = 1; i < high; ++i)
+        {
+            const int64_t holds = times[i - 1].holds;
+            if (holds <= 0)
+                continue;
+            all += holds;
+            ++known;
+            if (!times[i].afterLoss && (times[i].time <= from - m_second || times[i - 1].time >= to + m_second))
+            {
+                off.push_back(times[i].time - times[i - 1].time - holds);
+                allOff += off.back();
+            }
+        }
+        if (known == 0)
+            return -1;
+        if (off.empty())
+            return 0;
+        const auto middle = off.begin() + static_cast<std::ptrdiff_t>(off.size() / 2);
+        std::nth_element(off.begin(), middle, off.end());
+        const int64_t mean = allOff / static_cast<int64_t>(off.size());
+        if (std::llabs(*middle) * 8 > all / known && std::llabs(mean) * 8 > all / known)
+            return -1;
+        for (int64_t& step : off) step = std::llabs(step);
+        std::nth_element(off.begin(), middle, off.end());
+        return *middle * 3;
+    }
+
+    // How much later the PES at stands than the sound in the PES around it puts it, against the middle one of up to
+    // five: two before it and as many after it, up to last, or where last is at itself, four before it. None before
+    // first, none that begins before the time notBefore, and none past a loss or a PES whose sound is not known.
+    [[nodiscard]] static int64_t lateness(const std::vector<Time>& times, const size_t first, const size_t at,
+                                          const size_t last, const int64_t notBefore = INT64_MIN)
+    {
+        std::array<int64_t, 5> late{};
+        size_t count = 1;
+        const auto step = [&](const size_t i) { return times[i].time - times[i - 1].time - times[i - 1].holds; };
+        const auto told = [&](const size_t i) { return !times[i].afterLoss && times[i - 1].holds > 0; };
+        int64_t apart = 0;
+        for (size_t i = at; i > first && count < (last > at ? 3U : 5U) && told(i); --i)
+        {
+            if (times[i - 1].time < notBefore)
+                break;
+            apart += step(i);
+            late[count++] = apart;
+        }
+        apart = 0;
+        const size_t before = count - 1;
+        for (size_t i = at + 1; i <= last && i <= at + before && i < times.size() && told(i); ++i)
+        {
+            apart -= step(i);
+            late[count++] = apart;
+        }
+        if (count % 2 == 0)
+            --count;
+        const auto middle = late.begin() + static_cast<std::ptrdiff_t>(count / 2);
+        std::nth_element(late.begin(), middle, late.begin() + static_cast<std::ptrdiff_t>(count));
+        return *middle;
+    }
+
+    int64_t m_second;
+    std::map<int, Track> m_tracks;
+};
+
+// The sound of a file of a join that is read, kept for the holes of another file: that one may be read behind it
+struct SoundPart
+{
+    std::shared_ptr<const SoundTimes> times;  // (none: the file after it runs on from it, and is being read)
+    std::map<int, int64_t> base;              // by track: its first picture, or where it has none, its sound
+    int64_t start = INT64_MIN;                // on the timeline of the join (INT64_MIN: not known)
 };
 
 #endif  // PICTURE_HOLES_H_

@@ -840,7 +840,7 @@ struct MPLSParser
     static int composeUHD_metadata(uint8_t* buffer, int bufferSize, const MPLSStreamInfo& mainStream);
     MPLSStreamInfo& getMainStream();
     MPLSStreamInfo& getMVCDependStream();
-    static int calcPlayItemID(const MPLSStreamInfo& streamInfo, uint32_t pts);
+    static int calcPlayItemID(const MPLSStreamInfo& streamInfo, uint32_t mark);
     [[nodiscard]] int pgTextIndexToFullIndex(int value) const;
     void parseSubPathEntryExtension(uint8_t* data, uint32_t dataLen);
     void chooseRepresentativeStnTable();

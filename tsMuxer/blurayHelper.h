@@ -34,8 +34,8 @@ class BlurayHelper final : public FileFactory
     // The disc's title and pictures into BDMV/META/DL (#30); nothing when meta is empty
     void writeDiscMeta(const DiscMeta& meta) const;
     bool createMPLSFile(TSMuxer* mainMuxer, TSMuxer* subMuxer, int autoChapterLen,
-                        const std::vector<double>& customChapters, DiskType dt, int mplsOffset,
-                        bool isMvcBaseViewR) const;
+                        const std::vector<double>& customChapters, DiskType dt, int mplsOffset, bool isMvcBaseViewR,
+                        const std::vector<double>& chaptersAsGiven = {}) const;
 
     [[nodiscard]] std::string m2tsFileName(int num) const;
     [[nodiscard]] std::string ssifFileName(int num) const;

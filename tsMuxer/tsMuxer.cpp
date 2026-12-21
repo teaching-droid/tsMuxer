@@ -1946,16 +1946,28 @@ bool TSMuxer::isSplitPoint(const MediaPacket& avPacket) const
 // only produce one split.
 void TSMuxer::setChapters(const std::vector<double>& chapters)
 {
-    m_chapterPts.clear();
     m_nextChapter = 0;
-    for (const double seconds : chapters)
-    {
-        if (seconds <= 0.0)
-            continue;
-        m_chapterPts.push_back(static_cast<int64_t>(seconds * INTERNAL_PTS_FREQ));
-    }
-    std::sort(m_chapterPts.begin(), m_chapterPts.end());
-    m_chapterPts.erase(std::unique(m_chapterPts.begin(), m_chapterPts.end()), m_chapterPts.end());
+    takeSplitChapters(chapters, chapters, INTERNAL_PTS_FREQ, m_chapterPts, m_chapterGiven);
+}
+
+// The chapters the output was split at are counted anew: one that was split at can be the chapter playing at the start
+// of the cut now and no longer in the list, and the next one was passed over for it. An output that began with no
+// chapter inside it to split at was opened under its own name, and a .ssif was let through as one that is not split. A
+// chapter that the pause brings in before the end of the cut does not split it.
+void TSMuxer::placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                            const std::vector<AVChapter>& info, const ClosedPauses& pauses)
+{
+    if (!m_bluRayMode && !isSplitting())
+        return;
+    const int64_t waiting = chapterWaitedFor(m_chapterGiven, m_nextChapter, INTERNAL_PTS_FREQ);
+    takeSplitChapters(chapters, asGiven, INTERNAL_PTS_FREQ, m_chapterPts, m_chapterGiven);
+    m_nextChapter =
+        nextChapterToSplit(m_chapterPts, m_chapterGiven, m_chaptersSplit, m_chaptersPassed, waiting, INTERNAL_PTS_FREQ);
+    m_chapterSlack = pauses.slack();
+    const int64_t slack = INTERNAL_PTS_FREQ / 1000000 * (m_chapterSlack / 1000);
+    for (int64_t& chapter : m_chapterPts)
+        if (chapter > 2 * slack)
+            chapter -= slack;
 }
 
 int TSMuxer::getFirstFileNum() const
@@ -2005,6 +2017,15 @@ void TSMuxer::startIndexLists(PMTStreamInfo& streamInfo) const
         streamInfo.m_index.resize(parts);
 }
 
+// A key picture a part can begin with is reached (nextChapterToSplit)
+void TSMuxer::passChapters(const int64_t pts)
+{
+    if (!m_splitByChapters || m_firstPts.empty() || m_firstPts[0] == -1)
+        return;
+    const int64_t origin = m_chapterOrigin >= 0 ? m_chapterOrigin : m_firstPts[0];
+    m_chaptersPassed = pts - origin + INTERNAL_PTS_FREQ / 1000000 * (m_chapterSlack / 1000);
+}
+
 void TSMuxer::gotoNextFile(const int64_t newPts)
 {
     // Step past every chapter this part has already reached. More than one can fall inside a
@@ -2014,6 +2035,8 @@ void TSMuxer::gotoNextFile(const int64_t newPts)
     {
         const int64_t origin = m_chapterOrigin >= 0 ? m_chapterOrigin : m_firstPts[0];
         while (m_nextChapter < m_chapterPts.size() && newPts - origin >= m_chapterPts[m_nextChapter]) m_nextChapter++;
+        passChapters(newPts);
+        m_chaptersSplit = m_chaptersPassed;
     }
 
     // 2. CloseCurrentFile
@@ -2969,6 +2992,9 @@ bool TSMuxer::muxPacket(MediaPacket& avPacket)
         newPCR = largerOf(newPCR, cbrPCR);
     }
 
+    if (newPES && m_canSwithBlock && avPacket.trackNo == m_mainStreamIndex &&
+        (avPacket.packetFlags & MediaPacket::IS_IFRAME))
+        passChapters(avPacket.presentTime);
     if (newPES && m_canSwithBlock && isSplitPoint(avPacket))
     {
         finishFileBlock(avPacket.presentTime, newPCR, true);  // goto next file
@@ -3918,6 +3944,7 @@ vector<int64_t> TSMuxer::getLastPts() const
 void TSMuxer::setFileName(const std::string& fileName, FileFactory* fileFactory)
 {
     m_curFileNum = 0;
+    m_chapterSplitBegun = m_splitByChapters && !m_chapterPts.empty();
     AbstractMuxer::setFileName(fileName, fileFactory);
     m_outFileName = getNextName(fileName);
     const string ext = strToUpperCase(extractFileExt(m_outFileName));

@@ -2884,12 +2884,7 @@ void MatroskaMuxer::writeDeferredHeader()
     // not go looking for them later.
     if (isSplitting())
     {
-        m_allChapters = m_chapters;
-        m_allChapterInfo = m_chapterInfo;
-        for (const double seconds : m_chapters)
-            if (seconds > 0.0)
-                m_chapterSplitPts.push_back(static_cast<int64_t>(seconds * INTERNAL_PTS_FREQ));
-        std::sort(m_chapterSplitPts.begin(), m_chapterSplitPts.end());
+        takeChapterSplits();
         // The lowest numbered video track, or audio track when there is no video, or the lowest numbered track. A
         // subtitle track first in the meta decided the split of a sound-only output, so parts were cut where a
         // subtitle began, and a part could be as long as the gap between two subtitles.
@@ -3011,12 +3006,34 @@ int64_t atomStart(const EbmlNode& atom)
     return 0;
 }
 
-// The atoms of one level that fall into [winStart, winEnd) of the source's clock, moved so that origin is 0. With
-// keepPlaying, the last atom that starts at or before winStart is kept as well, starting at winStart: the chapter
-// playing where a cut begins, as MuxerManager::readSourceChapters keeps it. An end is clipped to the window; where
-// nothing of an atom is left it is dropped, and an ordered edition, which needs every end, drops it altogether.
-void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t winStart, const int64_t winEnd,
-               const bool keepPlaying, const bool ordered, const int64_t slack)
+// What moveAtoms keeps of the source's chapters, on the source's clock in ns
+struct AtomWindow
+{
+    int64_t origin;  // this time is 0 in the output
+    int64_t start;   // the window
+    int64_t end;
+    int64_t playingUntil;  // the last atom up to here is the one playing where a cut begins; INT64_MIN: none is
+    int64_t startSlack;    // how much before the start an atom still belongs to the window
+    int64_t endSlack;      // and how much before the end one belongs to the next window
+    bool atStart;          // an atom less than startSlack after the origin is at the origin
+};
+
+// The times of all atoms, those inside others too
+void atomStarts(const std::vector<EbmlNode>& nodes, std::vector<int64_t>& starts)
+{
+    for (const EbmlNode& n : nodes)
+        if (n.id == kIdChapterAtom)
+        {
+            starts.push_back(atomStart(n));
+            atomStarts(n.children, starts);
+        }
+}
+
+// The atoms of one level that fall into the window, moved so that its origin is 0. Where a cut begins, the last atom
+// that starts at or before the cut is kept as well, at the start: the chapter playing there, as
+// MuxerManager::readSourceChapters keeps it. An end is clipped to the window; where nothing of an atom is left it is
+// dropped, and an ordered edition, which needs every end, drops it altogether.
+void moveAtoms(std::vector<EbmlNode>& nodes, const AtomWindow& w, const bool ordered)
 {
     // The chapter playing at the cut, and apart from it the hidden one in effect there: a hidden chapter is not what a
     // player shows, so it must not take the place of the one it does
@@ -3028,16 +3045,18 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t
         return false;
     };
     int playing = -1, playingHidden = -1;
+    const bool keepPlaying = w.playingUntil != INT64_MIN;
     if (keepPlaying)
         for (int i = 0; i < static_cast<int>(nodes.size()); ++i)
         {
-            if (nodes[i].id != kIdChapterAtom || atomStart(nodes[i]) > winStart)
+            if (nodes[i].id != kIdChapterAtom || atomStart(nodes[i]) > w.playingUntil)
                 continue;
             int& which = hidden(nodes[i]) ? playingHidden : playing;
             if (which < 0 || atomStart(nodes[i]) >= atomStart(nodes[which]))
                 which = i;
         }
     std::vector<EbmlNode> kept;
+    bool oneAtStart = false;
     for (int i = 0; i < static_cast<int>(nodes.size()); ++i)
     {
         EbmlNode& n = nodes[i];
@@ -3047,12 +3066,16 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t
             continue;
         }
         const int64_t start = atomStart(n);
-        const bool inside =
-            keepPlaying ? start > winStart && start < winEnd : start >= winStart - slack && start < winEnd - slack;
+        const bool inside = keepPlaying ? start > w.playingUntil && start < w.end
+                                        : start >= w.start - w.startSlack && start < w.end - w.endSlack;
         if (!inside && i != playing && i != playingHidden)
             continue;
         // The chapter playing where the cut begins opens the output, which may begin before the cut
-        const int64_t newStart = i == playing || i == playingHidden ? 0 : (std::max)(start, winStart) - origin;
+        int64_t newStart =
+            i == playing || i == playingHidden ? 0 : (std::max)(int64_t{0}, (std::max)(start, w.start) - w.origin);
+        if (w.atStart && newStart < w.startSlack && !oneAtStart)
+            newStart = 0;
+        oneAtStart = oneAtStart || newStart == 0;
         bool drop = false;
         std::vector<EbmlNode> children;
         for (EbmlNode& c : n.children)
@@ -3061,7 +3084,7 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t
                 setUint(c, static_cast<uint64_t>((std::max)(int64_t{0}, newStart)));
             else if (c.id == kIdChapterTimeEnd)
             {
-                const int64_t end = (std::min)(static_cast<int64_t>(uintOf(c.body)), winEnd) - origin;
+                const int64_t end = (std::min)(static_cast<int64_t>(uintOf(c.body)), w.end) - w.origin;
                 if (end <= newStart)
                 {
                     drop = ordered;
@@ -3074,7 +3097,7 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const int64_t origin, const int64_t
         if (drop)
             continue;
         n.children = std::move(children);
-        moveAtoms(n.children, origin, winStart, winEnd, keepPlaying, ordered, slack);
+        moveAtoms(n.children, w, ordered);
         kept.push_back(std::move(n));
     }
     nodes = std::move(kept);
@@ -3121,11 +3144,39 @@ void MatroskaMuxer::setSourceChapterTree(const std::vector<uint8_t>& chapters, c
     }
 }
 
+// The times of the chapters without the pauses that are closed. A chapter of another file (ChapterSegmentUUID) keeps
+// its times, which are those of that file. The checksum an edition may carry is not right any more, and is left out.
+static void placeAtoms(std::vector<EbmlNode>& nodes, const ClosedPauses& pauses)
+{
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const EbmlNode& n) { return n.id == 0xBF; }),
+                nodes.end());
+    for (EbmlNode& n : nodes)
+    {
+        if (n.id == kIdChapterAtom &&
+            std::any_of(n.children.begin(), n.children.end(), [](const EbmlNode& c) { return c.id == 0x6E67; }))
+            continue;
+        if (n.id == kIdChapterTimeStart || n.id == kIdChapterTimeEnd)
+            setUint(n, static_cast<uint64_t>(pauses.placed(static_cast<int64_t>(uintOf(n.body)))));
+        else if (n.id == kIdEditionEntry || n.id == kIdChapterAtom)
+            placeAtoms(n.children, pauses);
+    }
+}
+
 void MatroskaMuxer::setCutOrigin(const int64_t before)
 {
-    const double seconds = static_cast<double>(before) / static_cast<double>(INTERNAL_PTS_FREQ);
-    const auto ns = static_cast<int64_t>(seconds * 1e9 + 0.5);
+    m_originBeforeSec = static_cast<double>(before) / static_cast<double>(INTERNAL_PTS_FREQ);
+    m_treeOriginBeforeNs = static_cast<int64_t>(m_originBeforeSec * 1e9 + 0.5);
+    moveByCutOrigin();
+}
+
+void MatroskaMuxer::moveByCutOrigin()
+{
+    const double seconds = m_originBeforeSec;
+    const int64_t ns = m_treeOriginBeforeNs;
     for (double& start : m_chapters)
+        if (start > 0)
+            start += seconds;
+    for (double& start : m_chaptersAsGiven)
         if (start > 0)
             start += seconds;
     for (AVChapter& chapter : m_chapterInfo)
@@ -3135,7 +3186,80 @@ void MatroskaMuxer::setCutOrigin(const int64_t before)
         if (chapter.end >= 0)
             chapter.end += ns;
     }
-    m_treeOriginBeforeNs = ns;
+}
+
+// A split output's chapters, and where --split-chapters starts a part
+void MatroskaMuxer::takeChapterSplits()
+{
+    m_allChapters = m_chapters;
+    m_allChapterInfo = m_chapterInfo;
+    // (counted anew, as in TSMuxer::placeChapters)
+    const int64_t waiting = chapterWaitedFor(m_chapterGiven, m_nextChapterSplit, INTERNAL_PTS_FREQ);
+    takeSplitChapters(m_chapters, m_chaptersAsGiven.empty() ? m_chapters : m_chaptersAsGiven, INTERNAL_PTS_FREQ,
+                      m_chapterSplitPts, m_chapterGiven);
+    m_nextChapterSplit = nextChapterToSplit(m_chapterSplitPts, m_chapterGiven, m_chaptersSplit, m_chaptersPassed,
+                                            waiting, INTERNAL_PTS_FREQ);
+    const int64_t slack = splitSlack();
+    if (!m_pauses.empty())
+        for (int64_t& chapter : m_chapterSplitPts)
+            if (chapter > 2 * slack)
+                chapter -= slack;
+}
+
+// The parts of a split take the list as they are finished (writePartChapters); another output has it written again when
+// it is (rewriteChapters)
+void MatroskaMuxer::placeChapters(const std::vector<double>& chapters, const std::vector<double>& asGiven,
+                                  const std::vector<AVChapter>& info, const ClosedPauses& pauses)
+{
+    m_pauses = pauses;
+    m_chaptersPlaced = true;
+    m_chapters = chapters;
+    m_chaptersAsGiven = asGiven;
+    m_chapterInfo = info;
+    moveByCutOrigin();
+    if (m_partNum > 0)
+        takeChapterSplits();
+}
+
+// The chapters were written in front of the clusters, where a player finds them at once, before the pauses that are
+// closed were known. The list is written again in its place, with a Void behind it where it is shorter, and behind the
+// clusters only where it has become longer.
+void MatroskaMuxer::rewriteChapters()
+{
+    m_chaptersElement.clear();
+    m_chaptersHeld = true;
+    writeChapters();
+    m_chaptersHeld = false;
+    const int64_t room = m_chaptersPos > 0 ? m_chaptersSize : 0;
+    // A Void has two bytes at least: where one is left over, the size of the element is written one byte longer
+    constexpr int ID_BYTES = 4;
+    if (static_cast<int64_t>(m_chaptersElement.size()) + 1 == room)
+    {
+        int sizeBytes = 1;
+        while ((m_chaptersElement[ID_BYTES] & (0x80 >> (sizeBytes - 1))) == 0) ++sizeBytes;
+        uint8_t longer[8];
+        ebml_write_size_fixed(longer, m_chaptersElement.size() - ID_BYTES - sizeBytes, sizeBytes + 1);
+        m_chaptersElement.insert(m_chaptersElement.begin() + ID_BYTES, 0);
+        std::copy(longer, longer + sizeBytes + 1, m_chaptersElement.begin() + ID_BYTES);
+    }
+    const auto size = static_cast<int64_t>(m_chaptersElement.size());
+    const int64_t end = m_file.pos();
+    const bool fits = size > 0 && (size == room || size + 2 <= room);
+    if (room > 0)
+    {
+        m_file.seek(m_chaptersPos + m_segmentStartPos);
+        if (fits)
+            writeToFile(m_chaptersElement);
+        if (!fits || size < room)
+            writeVoidExact(fits ? room - size : room);
+        m_file.seek(end);
+    }
+    if (fits)
+        return;
+    m_chaptersPos = size > 0 ? end - m_segmentStartPos : 0;
+    m_chaptersSize = size;
+    if (size > 0)
+        writeToFile(m_chaptersElement);
 }
 
 // Every edition of the source, moved: for the whole output by the cut, for a part of a split to that part. The UIDs,
@@ -3144,6 +3268,8 @@ void MatroskaMuxer::setCutOrigin(const int64_t before)
 bool MatroskaMuxer::writeChapterTree()
 {
     std::vector<EbmlNode> editions = parseEbml(m_sourceChapterTree, 0, m_sourceChapterTree.size());
+    if (!m_pauses.empty())
+        placeAtoms(editions, m_pauses);
     // The output begins at its first picture, m_treeOriginBeforeNs before the cut with --cut-pictures=cover
     const int64_t fileStart = m_treeCutStartNs - m_treeOriginBeforeNs;
     int64_t origin = fileStart, winStart = m_treeCutStartNs, winEnd = m_treeCutEndNs;
@@ -3151,12 +3277,16 @@ bool MatroskaMuxer::writeChapterTree()
     if (m_writingPart)
     {
         origin = fileStart + static_cast<int64_t>(m_partStartSec * 1e9 + 0.5);
-        winStart = (std::max)(origin, m_treeCutStartNs);
+        winStart = (std::max)(fileStart + static_cast<int64_t>(m_partFromSec * 1e9 + 0.5), m_treeCutStartNs);
         winEnd = m_partEndSec >= 1e299
                      ? m_treeCutEndNs
                      : (std::min)(m_treeCutEndNs, fileStart + static_cast<int64_t>(m_partEndSec * 1e9 + 0.5));
         keepPlaying = false;
     }
+    AtomWindow window{origin, winStart, winEnd, INT64_MIN, m_partFromSlack, chapterSlack(), !m_pauses.empty()};
+    if (!m_writingPart || m_partFromSlack < 0)
+        window.startSlack = window.endSlack;
+    window.atStart = window.atStart && m_writingPart;
     std::vector<EbmlNode> kept;
     for (EbmlNode& e : editions)
     {
@@ -3173,7 +3303,13 @@ bool MatroskaMuxer::writeChapterTree()
             children.push_back(std::move(c));
         }
         e.children = std::move(children);
-        moveAtoms(e.children, origin, winStart, winEnd, keepPlaying, ordered, 500000);
+        if (keepPlaying)
+        {
+            std::vector<int64_t> starts;
+            atomStarts(e.children, starts);
+            window.playingUntil = m_pauses.playingUntil(winStart, starts);
+        }
+        moveAtoms(e.children, window, ordered);
         if (std::any_of(e.children.begin(), e.children.end(),
                         [](const EbmlNode& c) { return c.id == kIdChapterAtom; }))
             kept.push_back(std::move(e));
@@ -3182,14 +3318,22 @@ bool MatroskaMuxer::writeChapterTree()
         return false;
     std::vector<uint8_t> body;
     writeEbml(kept, body);
-    uint8_t hdr[16];
-    const int h = ebml_write_master_open(hdr, kIdChapters, body.size() + CRC_ELEMENT_BYTES);
-    m_chaptersPos = m_file.pos() - m_segmentStartPos;
-    writeToFile(hdr, h);
-    beginCrc();
-    writeToFile(body.data(), static_cast<int>(body.size()));
-    endCrc();
+    putChapters(body);
     return true;
+}
+
+void MatroskaMuxer::putChapters(const std::vector<uint8_t>& body)
+{
+    uint8_t hdr[16 + CRC_ELEMENT_BYTES];
+    const int h = ebml_write_master_open(hdr, kIdChapters, body.size() + CRC_ELEMENT_BYTES);
+    putCrcElement(hdr + h, static_cast<uint32_t>(crc32(0L, body.data(), static_cast<uInt>(body.size()))));
+    m_chaptersElement.assign(hdr, hdr + h + CRC_ELEMENT_BYTES);
+    m_chaptersElement.insert(m_chaptersElement.end(), body.begin(), body.end());
+    if (m_chaptersHeld)
+        return;
+    m_chaptersPos = m_file.pos() - m_segmentStartPos;
+    m_chaptersSize = static_cast<int64_t>(m_chaptersElement.size());
+    writeToFile(m_chaptersElement);
 }
 
 // A Blu-ray playlist carries a couple of hundred chapter marks and an MKV source carries its own,
@@ -3203,14 +3347,16 @@ void MatroskaMuxer::writeChapters()
     {
         if (m_sourceEditions.chapters.empty())
             return;
-        uint8_t hdr[16];
-        const int h =
-            ebml_write_master_open(hdr, kIdChapters, m_sourceEditions.chapters.size() + CRC_ELEMENT_BYTES);
-        m_chaptersPos = m_file.pos() - m_segmentStartPos;
-        writeToFile(hdr, h);
-        beginCrc();
-        writeToFile(m_sourceEditions.chapters.data(), static_cast<int>(m_sourceEditions.chapters.size()));
-        endCrc();
+        if (m_pauses.empty())
+        {
+            putChapters(m_sourceEditions.chapters);
+            return;
+        }
+        std::vector<EbmlNode> editions = parseEbml(m_sourceEditions.chapters, 0, m_sourceEditions.chapters.size());
+        placeAtoms(editions, m_pauses);
+        std::vector<uint8_t> body;
+        writeEbml(editions, body);
+        putChapters(body);
         return;
     }
     // Every edition of a Matroska source, its hidden and nested chapters with them. Not for WebM, which has no
@@ -3317,16 +3463,11 @@ void MatroskaMuxer::writeChapters()
     edition.insert(edition.end(), atoms.begin(), atoms.end());
 
     uint8_t hdr[16];
-    int h = ebml_write_master_open(hdr, kIdEditionEntry, edition.size());
+    const int h = ebml_write_master_open(hdr, kIdEditionEntry, edition.size());
     std::vector<uint8_t> chapters(hdr, hdr + h);
     chapters.insert(chapters.end(), edition.begin(), edition.end());
 
-    h = ebml_write_master_open(hdr, kIdChapters, chapters.size() + CRC_ELEMENT_BYTES);
-    m_chaptersPos = m_file.pos() - m_segmentStartPos;
-    writeToFile(hdr, h);
-    beginCrc();
-    writeToFile(chapters.data(), static_cast<int>(chapters.size()));
-    endCrc();
+    putChapters(chapters);
 }
 
 // How many tracks have to deliver a packet before the header can be written. Subtitle tracks do
@@ -3398,7 +3539,7 @@ void MatroskaMuxer::replayBufferedPackets()
     if (!hasVideo && m_owner != nullptr)
         minPts = (std::min)(minPts, (std::max)(int64_t{0}, m_owner->getCutStart()));
 
-    m_firstTimecode = minPts;
+    m_firstTimecode = m_outputStart = minPts;
     m_firstTimecodeSet = true;
 
     // Replay all buffered packets through the normal mux path
@@ -4630,7 +4771,7 @@ bool MatroskaMuxer::muxPacket(MediaPacket& avPacket)
     // Track first timecode for relative calculations
     if (!m_firstTimecodeSet)
     {
-        m_firstTimecode = avPacket.presentTime;
+        m_firstTimecode = m_outputStart = avPacket.presentTime;
         m_firstTimecodeSet = true;
     }
 
@@ -5546,6 +5687,8 @@ void MatroskaMuxer::finishPart(const int64_t partEndPts)
     flushCluster();
     if (m_partNum > 0)
         writePartChapters(partEndPts);
+    else if (m_chaptersPlaced)
+        rewriteChapters();
 
     // Write Cues
     writeCues();
@@ -5688,6 +5831,9 @@ bool MatroskaMuxer::splitDue(const int64_t pts)
         due = true;
         m_nextChapterSplit++;
     }
+    m_chaptersPassed = pts - m_muxStartPts + splitSlack();
+    if (due)
+        m_chaptersSplit = m_chaptersPassed;
     return due;
 }
 
@@ -5729,6 +5875,7 @@ void MatroskaMuxer::startNextPart(MkvTrackInfo& current, const int64_t origin)
         track.hasTextEnd = false;
     }
     m_firstTimecode = origin;
+    m_partFrom = origin;
     m_partOriginPending = true;
     m_partMinRelMs = INT64_MAX;
 
@@ -5745,13 +5892,27 @@ void MatroskaMuxer::writePartChapters(const int64_t partEndPts)
     const double partStart = static_cast<double>(m_firstTimecode - m_muxStartPts) / INTERNAL_PTS_FREQ;
     const double partEnd =
         partEndPts == INT64_MAX ? 1e300 : static_cast<double>(partEndPts - m_muxStartPts) / INTERNAL_PTS_FREQ;
+    // ** NO CHAPTER FALLS BETWEEN TWO PARTS. ** A part ends where the next one was opened, which with reordered
+    // pictures is up to a few pictures before the first one it shows, where its time begins. A chapter between the two
+    // was in neither part: it is at the start of the later one now.
+    const double partFrom =
+        m_partFrom == INT64_MAX
+            ? partStart
+            : (std::min)(partStart, static_cast<double>(m_partFrom - m_muxStartPts) / INTERNAL_PTS_FREQ);
+    // How near to its first picture a chapter still belongs to a part. A pause closed in this part can have changed
+    // that, and the chapter would be in both parts or in none: a part begins with what the one before it ended with.
+    const double endSlack = static_cast<double>(chapterSlack()) / 1e9;
+    const double startSlack = m_partFromSlack < 0 ? endSlack : static_cast<double>(m_partFromSlack) / 1e9;
     m_chapters.clear();
     m_chapterInfo.clear();
     for (size_t i = 0; i < m_allChapters.size(); ++i)
     {
-        if (m_allChapters[i] < partStart - 0.0005 || m_allChapters[i] >= partEnd - 0.0005)
+        if (m_allChapters[i] < partFrom - startSlack || m_allChapters[i] >= partEnd - endSlack)
             continue;
-        m_chapters.push_back((std::max)(0.0, m_allChapters[i] - partStart));
+        // (a chapter this near the first picture of the part is at it, but not a second one)
+        const double inPart = m_allChapters[i] - partStart;
+        const bool atStart = inPart < 0.0 || (!m_pauses.empty() && m_chapters.empty() && inPart < startSlack);
+        m_chapters.push_back(atStart ? 0.0 : inPart);
         AVChapter info = i < m_allChapterInfo.size() ? m_allChapterInfo[i] : AVChapter();
         if (info.end >= 0)  // counted from the part's start too, and not past the part's end
         {
@@ -5762,9 +5923,11 @@ void MatroskaMuxer::writePartChapters(const int64_t partEndPts)
     }
     m_writingPart = true;
     m_partStartSec = partStart;
+    m_partFromSec = partFrom;
     m_partEndSec = partEnd;
     writeChapters();
     m_writingPart = false;
+    m_partFromSlack = chapterSlack();
 }
 
 // ──────────────── SeekHead ───────────────────────────────────────────────────

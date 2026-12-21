@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,7 @@
 #include "hevc.h"
 #include "ieeeFloat.h"
 #include "matroskaParser.h"
+#include "metaDemuxer.h"
 #include "mpegStreamReader.h"
 #include "nalUnits.h"
 #include "pictureHoles.h"
@@ -139,6 +141,7 @@ struct MovTrack : Track
     std::string notMuxed;      // a kind of picture track no reader takes, named in the listing (srcnotsupported)
     bool hasEditList = false;  // an elst was read for the track
     bool isOpus = false;       // an Opus sample entry: its dOps (codec_priv) gives the pre-skip
+    std::vector<int> frameSizes;  // how many samples a frame of the sound codec may have (none: not known)
     std::map<std::string, std::string> colour;  // srccolour items (m, t, p, r, cll, fall, rx ... lmin) of the entry
     uint32_t paspH = 0, paspV = 0;              // pasp: the shape of a pixel
     bool pcmBigEndian = false;                  // an LPCM sample entry: the byte order of its samples
@@ -149,8 +152,7 @@ struct MovTrack : Track
 class MovParsedAudioTrackData final : public ParsedTrackPrivData
 {
    public:
-    MovParsedAudioTrackData(MovDemuxer* demuxer, MovTrack* sc)
-        : m_buff(), m_size(0), m_demuxer(demuxer), m_sc(sc)
+    MovParsedAudioTrackData(MovDemuxer* demuxer, MovTrack* sc) : m_buff(), m_size(0), m_demuxer(demuxer), m_sc(sc)
     {
         isAAC = false;
     }
@@ -372,9 +374,7 @@ class MovParsedH264TrackData : public ParsedTrackPrivData
     // what keeps a damaged length from reading past the data.
     static constexpr uint32_t MAX_NAL_SIZE = 256 * 1024 * 1024;
 
-    MovParsedH264TrackData(MovDemuxer* demuxer, MovTrack* sc) : m_sc(sc), m_demuxer(demuxer), nal_length_size(4)
-    {
-    }
+    MovParsedH264TrackData(MovDemuxer* demuxer, MovTrack* sc) : m_sc(sc), m_demuxer(demuxer), nal_length_size(4) {}
     void setPrivData(uint8_t* buff, int size) override
     {
         spsPpsList.clear();
@@ -1125,7 +1125,8 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
             {
                 if (m_sc->time_scale == 0)
                     THROW(ERR_MOV_PARSE, "MP4/MOV error: text track #"
-                                             << m_sc->streamPlace << " has a time scale of 0 in its media header (mdhd)")
+                                             << m_sc->streamPlace
+                                             << " has a time scale of 0 in its media header (mdhd)")
                 return m_sc->fragDur[fragPos++];
             }
             sttsPos++;
@@ -1139,8 +1140,8 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         // The text track's own time scale, from its media header. Zero ended the program on the spot
         // (a hardware divide error), even when the file was only being listed.
         if (m_sc->time_scale == 0)
-            THROW(ERR_MOV_PARSE,
-                  "MP4/MOV error: text track #" << m_sc->streamPlace << " has a time scale of 0 in its media header (mdhd)")
+            THROW(ERR_MOV_PARSE, "MP4/MOV error: text track #" << m_sc->streamPlace
+                                                               << " has a time scale of 0 in its media header (mdhd)")
         return m_sc->stts_data[static_cast<size_t>(sttsPos)].duration;  // in the track's time scale
     }
 
@@ -1313,10 +1314,12 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         // where the file lies in the output, as renderChunk takes it, for the times the warnings give
         const auto nsToMs = [](const int64_t ns) { return (ns >= 0 ? ns + 500000 : ns - 500000) / 1000000; };
         const int64_t joinNs = m_demuxer->joinStartNs();
-        m_copy->setPlace(nsToMs(m_demuxer->textStartNs(static_cast<int32_t>(m_sc->streamPlace)) + joinNs), nsToMs(joinNs));
+        m_copy->setPlace(nsToMs(m_demuxer->textStartNs(static_cast<int32_t>(m_sc->streamPlace)) + joinNs),
+                         nsToMs(joinNs));
         // (a track over either limit is taken as SRT text before it gets here: wvttCopyOverLimit)
         if (!walkSamples(m_copyFile, m_demuxer->chunkSpans(static_cast<int>(m_sc->streamPlace) - 1), add))
-            THROW(ERR_MOV_PARSE, "MP4/MOV: WebVTT track #" << m_sc->streamPlace << " has more than " << (maxCopyBytes >> 20)
+            THROW(ERR_MOV_PARSE, "MP4/MOV: WebVTT track #" << m_sc->streamPlace << " has more than "
+                                                           << (maxCopyBytes >> 20)
                                                            << " MB of samples, more than keep-text keeps in memory "
                                                               "as WebVTT.")
         if (!fits)
@@ -1467,7 +1470,8 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
             if (commit && m_wvtt)
                 if (const size_t broken = WvttCueMerger::brokenBoxes(buff + used, buff + used + sampleSize); broken > 0)
                 {
-                    const std::string track = "track " + std::to_string(m_sc->streamPlace) + " of " + m_demuxer->fileName();
+                    const std::string track =
+                        "track " + std::to_string(m_sc->streamPlace) + " of " + m_demuxer->fileName();
                     if (m_brokenBoxes == 0 && WvttCueMerger::firstBrokenTold(track, bounds.fromMs, false))
                         LTRACE(LT_WARN, 2, WvttCueMerger::brokenBoxWarning(track, startTime, bounds.fromMs));
                     m_brokenBoxes += broken;
@@ -2000,7 +2004,8 @@ std::vector<std::pair<int64_t, int64_t>> MovDemuxer::chunkSpans(const int trackI
             continue;
         const int64_t offset = chunks[k].first;
         const int64_t next = k + 1 < chunks.size() ? chunks[k + 1].first : m_mdat_size;
-        int64_t size = m_moofFound ? fragmentChunkSize(m_mdat_pos, offset, next, k + 1 == chunks.size()) : next - offset;
+        int64_t size =
+            m_moofFound ? fragmentChunkSize(m_mdat_pos, offset, next, k + 1 == chunks.size()) : next - offset;
         if (!m_moofFound && k < m_chunkBytes.size() && m_chunkBytes[k] >= 0 && m_chunkBytes[k] < size)
             size = m_chunkBytes[k];
         const int64_t at = m_mdat_pos + offset;
@@ -2300,8 +2305,8 @@ static void noteCutOff(const std::string& fileName, const int64_t fileSize, cons
 // the cut file was refused, as the read of its listing recorded it at the start of no join; and a cut file read
 // alone on one line and in a join on another was measured from the later place, so its missing end at the earlier
 // one was muxed as successful.
-static void recordCutOff(const std::string& fileName, const int64_t fileSize, const MovTrack* st,
-                         const double from, const int64_t missingFrom, const double joinStart, const bool inJoin)
+static void recordCutOff(const std::string& fileName, const int64_t fileSize, const MovTrack* st, const double from,
+                         const int64_t missingFrom, const double joinStart, const bool inJoin)
 {
     auto& cut = MovDemuxer::cutOffFiles()[fileName];
     if (auto [it, added] = cut.tracks.emplace(st->streamPlace, from); !added && from < it->second)
@@ -2423,6 +2428,11 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
     if (m_firstDemux)
     {
         m_firstDemux = false;
+        if (m_holeFound)
+        {
+            findHoles(&acceptedPIDs);  // the sound that is muxed is known now
+            pictureLengths();          // a long hole may be closed without it
+        }
         if (m_moofFound)
             fragmentHoles();
         const int64_t beforeHeadersPos = m_processedBytes;
@@ -2576,7 +2586,8 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
         m_curChunk++;
         // What follows the last chunk of a fragmented file (an mfra) holds no media when the walk read every box up to
         // the end of the file, so it counts as read. A walk that stopped short leaves it out.
-        if (m_curChunk == chunks.size() && m_moofFound && m_headerWalkEnd >= m_fileSize && m_processedBytes < m_fileSize)
+        if (m_curChunk == chunks.size() && m_moofFound && m_headerWalkEnd >= m_fileSize &&
+            m_processedBytes < m_fileSize)
             discardSize += m_fileSize - m_processedBytes;
     }
 
@@ -2589,6 +2600,8 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
         const std::string nextName = m_fileIterator->getNextName();
         if (!nextName.empty())
         {
+            m_soundParts.push_back(
+                {std::move(m_soundPauses), std::move(m_pictureHoles), m_pictureStartNs, partStartNs()});
             accountJoinPart();
             ++m_joinPart;
             openFile(nextName);
@@ -2624,6 +2637,22 @@ static int64_t sampleCount(const MovTrack* st)
 
 static int64_t usualDuration(const MovTrack* st);
 
+// How long the samples of the time table (stts) last, in ticks; of a damaged table no more than a quarter of what 64
+// bits hold, so that the callers may add to it
+static int64_t lengthOfTable(const MovTrack* st)
+{
+    constexpr uint64_t most = INT64_MAX / 4;
+    uint64_t ticks = 0;
+    for (const auto& e : st->stts_data)
+    {
+        const uint64_t duration = e.duration;
+        if (duration > 0 && e.count > (most - ticks) / duration)
+            return static_cast<int64_t>(most);
+        ticks += e.count * duration;
+    }
+    return static_cast<int64_t>(ticks);
+}
+
 // Opus whose packets the framed reader hands on (Opus from MP4 has no reader of its own that counts frames)
 static MovParsedFramedTrackData* joinOpus(const MovTrack* st)
 {
@@ -2636,7 +2665,7 @@ static int64_t endPaddingTicks(const MovTrack* st)
     if (st->editDuration <= 0)
         return 0;
     int64_t media = 0;
-    for (const auto& e : st->stts_data) media += static_cast<int64_t>(e.count) * e.duration;
+    media += lengthOfTable(st);
     for (const int64_t d : st->fragDur) media += d;
     return (std::max)(media - st->editMediaTime - st->editDuration, int64_t{0});
 }
@@ -2697,10 +2726,10 @@ int64_t MovDemuxer::partVideoNs(const int audioIndex) const
             return ticksToNs(sampleCount(st) * usual, st->time_scale);
         break;
     }
+    // (a pause in the times of its samples is no sound: its reader counts its frames, and the next file follows them)
     const auto st = reinterpret_cast<const MovTrack*>(tracks[audioIndex]);
-    const int64_t content =
-        st->editDuration > 0 ? st->editDuration : sampleCount(st) * usualDuration(st) - st->editMediaTime;
-    return ticksToNs(content, st->time_scale);
+    const int64_t frames = sampleCount(st) * usualDuration(st) - st->editMediaTime;
+    return ticksToNs(st->editDuration > 0 ? (std::min)(st->editDuration, frames) : frames, st->time_scale);
 }
 
 // How long the open file lasts in a join of sound alone: the longest of its sound tracks
@@ -3015,7 +3044,7 @@ void MovDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
             if ((mst->isOpus || mst->containerDataType == TRACKTYPE_VORBIS || aac) && mst->editDuration > 0)
             {
                 int64_t media = 0;
-                for (const auto& e : mst->stts_data) media += static_cast<int64_t>(e.count) * e.duration;
+                media += lengthOfTable(mst);
                 for (const int64_t d : mst->fragDur) media += d;
                 if (const int64_t pad = media - mst->editMediaTime - mst->editDuration;
                     pad > 0 && (!aac || pad < usualDuration(mst)))
@@ -3137,8 +3166,7 @@ bool MovDemuxer::cutOffNotChecked() const { return m_memoryOnly || m_fileSize <=
 
 // A sample of a fragment run, from byte offset on, whose bytes run past the end of the file: the file is recorded
 // as cut off from it on, once per run (cutNoted is set)
-void MovDemuxer::runSampleCutOff(const MovTrack* sc, const int64_t offset, const unsigned sampleSize,
-                                 bool& cutNoted)
+void MovDemuxer::runSampleCutOff(const MovTrack* sc, const int64_t offset, const unsigned sampleSize, bool& cutNoted)
 {
     if (!cutNoted && offset + sampleSize > m_fileSize)
     {
@@ -3377,7 +3405,8 @@ int64_t MovDemuxer::trackStartFromVideoNs(const int32_t pid) const
 // The NEAREST standard rate is taken. The first one within 0.1 % used to win, and 24 lies exactly 0.1 % above 23.976
 // (30 above 29.97, and so on), so a true 24 fps track came out as 23.976 or 24 by the rounding of the average alone:
 // 0.1 % slower, 3.6 s an hour behind the sound, at the usual time scales 12288 and 90000.
-static double fpsFromStts(const std::vector<TimeRun>& stts, const int64_t timeScale)
+// pauseClosed: a pause of the picture and its sound is taken out of the times.
+static double fpsFromStts(const std::vector<TimeRun>& stts, const int64_t timeScale, const bool pauseClosed = false)
 {
     uint64_t total = 0;
     for (const TimeRun& e : stts) total += e.count;
@@ -3407,20 +3436,39 @@ static double fpsFromStts(const std::vector<TimeRun>& stts, const int64_t timeSc
                 nearest = r;
         return std::fabs(rate - nearest) <= nearest * 0.001 ? nearest : 0.0;
     };
-    if (const double standard = snap(average); standard > 0)
-        return standard;
-    // Not one rate on average, as with one picture held for 2 s in a 25 fps file: the average, 20.83, retimed every
-    // picture, and the pictures drifted from the sound by up to 1.9 s. The duration most pictures have gives the rate
-    // when it is a standard one; the pictures of other lengths are warned about (MovDemuxer::pictureLengths). Only
-    // when the others are LONGER (stills, pauses): with a burst of shorter pictures, 100 at 50 fps in a 25 fps file,
-    // the common rate put every picture after the burst 2 s late, to the end of the file; the average, as
-    // 2.20.0 took it, keeps the end in place.
     std::map<int64_t, uint64_t> byDuration;
     for (size_t i = 0; i < stts.size(); ++i)
         if (stts[i].duration > 0 && (i + 1 < stts.size() || stts[i].count > 1))  // the last picture alone left out
             byDuration[stts[i].duration] += stts[i].count;
     const auto mostCommon = std::max_element(byDuration.begin(), byDuration.end(),
                                              [](const auto& a, const auto& b) { return a.second < b.second; });
+    if (const double standard = snap(average); standard > 0)
+    {
+        if (!pauseClosed)
+            return standard;
+        // A second pause that is not told leaves its length in the average, which can then be another standard rate: 25
+        // fps with 2.5 s of it in a minute is 24 on average. Without the pictures held ten times as long as most and
+        // longer, it is the rate of the others. Not where no pause is closed: long pictures beside sound that runs on
+        // put the picture ahead of it by all their length then, and the average keeps the end in place.
+        double steadyTicks = 0.0;
+        uint64_t steadySamples = 0;
+        for (const auto& [duration, count] : byDuration)
+            if (duration < 10 * mostCommon->first)
+            {
+                steadySamples += count;
+                steadyTicks += static_cast<double>(duration) * static_cast<double>(count);
+            }
+        const double steady =
+            steadyTicks > 0.0 ? snap(static_cast<double>(timeScale) * static_cast<double>(steadySamples) / steadyTicks)
+                              : 0.0;
+        return steady > 0 && std::fabs(steady - standard) > standard * 0.01 ? steady : standard;
+    }
+    // Not one rate on average, as with one picture held for 2 s in a 25 fps file: the average, 20.83, retimed every
+    // picture, and the pictures drifted from the sound by up to 1.9 s. The duration most pictures have gives the rate
+    // when it is a standard one; the pictures of other lengths are warned about (MovDemuxer::pictureLengths). Only
+    // when the others are LONGER (stills, pauses): with a burst of shorter pictures, 100 at 50 fps in a 25 fps file,
+    // the common rate put every picture after the burst 2 s late, to the end of the file; the average, as
+    // 2.20.0 took it, keeps the end in place.
     if (mostCommon != byDuration.end() && mostCommon->second * 2 > total && mostCommon == byDuration.begin())
         if (const double standard = snap(static_cast<double>(timeScale) / static_cast<double>(mostCommon->first));
             standard > 0)
@@ -3474,7 +3522,7 @@ void MovDemuxer::pictureLengths()
     for (int i = 0; i < num_tracks; ++i)
     {
         const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
-        if (st->type != IOContextTrackType::VIDEO || st->time_scale == 0)
+        if (st->type != IOContextTrackType::VIDEO || st->time_scale == 0 || m_lengthsWait.count(i) != 0)
             continue;
         std::vector<TimeRun> runs = st->stts_data;
         if (runs.empty())
@@ -3592,6 +3640,579 @@ void MovDemuxer::noteTableTimes(const int pid)
 void MovDemuxer::pictureHoles()
 {
     for (const auto& kept : m_sourceTimes) noteTableTimes(kept.first);
+    findHoles(nullptr);
+}
+
+// ** HOW LONG A FRAME OF A SOUND TRACK'S CODEC IS **, in ns; 0 where that cannot be told. Its size may be one of a few
+// (1024 or 2048 samples of AAC). By the mean of the whole track, short clips with pauses as long as they are looked
+// like frames twice as long. So the samples are taken 32 in a row, and the size that the lengths of most of these rows
+// give is taken, if a fifth of them do, else by rows of 128 and of 512. A row with a pause in it is too long, and where
+// late sound is caught up rows are too short, but not most of them. A row ends where a group written with one time
+// ends, and the shortest, of 8 samples or more, after a second: 32 frames of 8 kHz are 4 s, longer than many a clip.
+double MovDemuxer::frameOf(const MovTrack* st, const std::vector<SoundPauses::Run>& runs, const int64_t timeScale)
+{
+    if (st->sample_rate <= 0)
+        return 0;
+    const auto sizeOf = [st, timeScale](const double ticks, const double samples)
+    {
+        const double mean = ticks * 1e9 / static_cast<double>(timeScale) / samples;
+        double best = 0;
+        for (const int size : st->frameSizes)
+            if (const double frame = size * 1e9 / st->sample_rate; mean > frame * .9 && mean < frame * 1.25)
+                best = frame;
+        return best;
+    };
+    for (const int64_t row : {32, 128, 512})
+    {
+        std::map<double, int64_t> votes;
+        int64_t rows = 0;
+        int64_t taken = 0;
+        double length = 0;
+        for (const auto& run : runs)
+        {
+            const auto step = static_cast<double>(run.length);
+            if (run.length <= 0)  // in a group: its last sample has the length of all of it
+                taken += run.count;
+            for (int64_t left = run.length > 0 ? run.count : 0; left > 0;)
+            {
+                int64_t part = (std::max)(row - taken, int64_t{1});
+                if (row == 32 && length < static_cast<double>(timeScale))
+                {
+                    const double second = std::ceil((static_cast<double>(timeScale) - length) / step);
+                    if (second < static_cast<double>(part))
+                        part = (std::max)(static_cast<int64_t>(second), (std::min)(part, 8 - taken));
+                }
+                else if (row == 32)
+                    part = (std::min)(part, (std::max)(8 - taken, int64_t{1}));
+                // (the whole rows within a run at once)
+                const int64_t times = taken == 0 && left >= part ? left / part : 1;
+                const int64_t more = (std::min)(left, part);
+                taken += more;
+                left -= more * times;
+                length += static_cast<double>(more) * step;
+                if (more < part)
+                    break;
+                votes[sizeOf(length, static_cast<double>(taken))] += times;
+                rows += times;
+                taken = 0;
+                length = 0;
+            }
+        }
+        double found = 0;
+        int64_t most = 0;
+        for (const auto& [frame, count] : votes)  // (the shortest size first)
+            if (frame > 0 && count > most)
+            {
+                found = frame;
+                most = count;
+            }
+        if (most > 0 && most * 5 >= rows)
+            return found;
+    }
+    double length = 0;
+    double count = 0;
+    for (const auto& run : runs)
+    {
+        length += static_cast<double>(run.length) * static_cast<double>(run.count);
+        count += static_cast<double>(run.count);
+    }
+    return count > 0 ? sizeOf(length, count) : 0;
+}
+
+// The sound tracks that are muxed: where each ends, and its samples
+void MovDemuxer::findSoundPauses(const PIDSet* taken)
+{
+    m_soundPauses.clear();
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<MovTrack*>(tracks[i]);
+        if (st->type != IOContextTrackType::AUDIO || st->time_scale == 0 || st->stts_data.empty() ||
+            (taken != nullptr && taken->count(i + 1) == 0))
+            continue;
+        SoundPauses sound;
+        sound.track = i + 1;
+        sound.timeScale = static_cast<int64_t>(st->time_scale);
+        const auto start = m_trackStartNs.find(i + 1);
+        // (of a damaged table what is over some three years is left out)
+        constexpr int64_t LONGEST = 100000000;
+        const int64_t startNs =
+            (std::max)((std::min)((start != m_trackStartNs.end() ? start->second : 0), LONGEST * 1000000000) -
+                           ticksToNs(st->editMediaTime, sound.timeScale),
+                       -LONGEST * 1000000000);
+        sound.tick = ticksToNs(1, sound.timeScale) + 1;
+        int64_t time = 0;
+        for (const auto& e : st->stts_data)
+        {
+            const auto length = static_cast<int64_t>(e.duration);
+            if (length > 0 && e.count > (LONGEST * sound.timeScale - time) / length)
+                break;
+            if (e.count > 0)
+            {
+                // (a table may list each sample by itself)
+                if (!sound.runs.empty() && sound.runs.back().length == length)
+                    sound.runs.back().count += e.count;
+                else
+                    sound.runs.push_back({startNs + ticksToNs(time, sound.timeScale), length, e.count, sound.count});
+                sound.count += e.count;
+            }
+            time += length * e.count;
+        }
+        sound.end = startNs + ticksToNs(time, sound.timeScale);
+        sound.frame = frameOf(st, sound.runs, sound.timeScale);
+        sound.findLevels();
+        m_soundPauses.push_back(std::move(sound));
+    }
+}
+
+int64_t MovDemuxer::SoundPauses::timeOf(const Run& run, const int64_t k) const
+{
+    return run.from + ticksToNs(k * run.length, timeScale);
+}
+
+// Which sample of the run is the first not before this time (its count: none of them is)
+int64_t MovDemuxer::SoundPauses::firstFrom(const Run& run, const int64_t time) const
+{
+    if (run.from >= time)
+        return 0;
+    if (run.length <= 0)
+        return run.count;
+    const double guess =
+        static_cast<double>(time - run.from) * static_cast<double>(timeScale) / 1e9 / static_cast<double>(run.length);
+    auto k = guess < static_cast<double>(run.count) ? static_cast<int64_t>(guess) : run.count;
+    while (k > 0 && timeOf(run, k - 1) >= time) --k;
+    while (k < run.count && timeOf(run, k) < time) ++k;
+    return k;
+}
+
+// The first sample of the track not before this time; after the last one, the end of the track
+MovDemuxer::SoundPauses::Sample MovDemuxer::SoundPauses::sampleFrom(const int64_t time) const
+{
+    auto run =
+        std::lower_bound(runs.begin(), runs.end(), time, [](const Run& r, const int64_t t) { return r.from < t; });
+    if (run != runs.begin())
+    {
+        const Run& before = *(run - 1);
+        if (const int64_t k = firstFrom(before, time); k < before.count)
+            return {before.number + k, timeOf(before, k)};
+    }
+    return run != runs.end() ? Sample{run->number, run->from} : Sample{count, end};
+}
+
+// The sample with this number, which the track has
+MovDemuxer::SoundPauses::Place MovDemuxer::SoundPauses::placeOf(const int64_t number) const
+{
+    const auto run =
+        std::upper_bound(runs.begin(), runs.end(), number, [](const int64_t n, const Run& r) { return n < r.number; }) -
+        1;
+    return {static_cast<size_t>(run - runs.begin()), number - run->number};
+}
+
+// The last sample of the group that the one at this place begins: those after it that follow each other by less than
+// a quarter of the usual step, up to half of it. The place is that of the first sample after it (end of the runs:
+// none).
+MovDemuxer::SoundPauses::Sample MovDemuxer::SoundPauses::groupAt(Place& place, const int64_t usual) const
+{
+    const Run* run = &runs[place.run];
+    const Sample first{run->number + place.k, timeOf(*run, place.k)};
+    Sample last = first;
+    for (;;)
+    {
+        // (samples of one length are gone over together)
+        const int64_t step = ticksToNs(run->length, timeScale);
+        if (step < usual / 4)
+        {
+            int64_t more = run->count - 1 - place.k;
+            if (step > 0)
+                more = (std::min)(more, (std::max)((first.time + usual / 2 - last.time - 1) / step, int64_t{0}));
+            place.k += more;
+            last = {run->number + place.k, timeOf(*run, place.k)};
+        }
+        if (++place.k >= run->count)
+        {
+            place.k = 0;
+            if (++place.run >= runs.size())
+                return last;
+            run = &runs[place.run];
+        }
+        const Sample next{run->number + place.k, timeOf(*run, place.k)};
+        if (next.time - last.time >= usual / 4 || next.time - first.time >= usual / 2)
+            return last;
+        last = next;
+    }
+}
+
+// The samples from one time up to another. Some thousands tell as much as all of them. A recorder may give the sound of
+// one buffer one time, or nearly one: samples that follow each other by much less than the others do are one here.
+MovDemuxer::SoundPauses::Side MovDemuxer::SoundPauses::side(const int64_t from, const int64_t to) const
+{
+    Side found;
+    const Sample begin = sampleFrom(from);
+    const Sample finish = sampleFrom(to);
+    if (finish.number <= begin.number)
+        return found;
+    const int64_t apart = (std::max)((finish.number - begin.number) / 2000, int64_t{1});
+    const int64_t usual = (finish.time - begin.time) / (finish.number - begin.number);
+    int64_t number = begin.number;
+    bool begins = false;  // a group begins with this number
+    while (number < finish.number)
+    {
+        Place place = placeOf(number);
+        if (!begins && number > 0)
+        {
+            // (the group that the one before it is in is left out)
+            Place before = placeOf(number - 1);
+            groupAt(before, usual);
+            if (before.run >= runs.size())
+                break;
+            place = before;
+        }
+        const Run& run = runs[place.run];
+        const Sample first{run.number + place.k, timeOf(run, place.k)};
+        if (first.time >= to)
+            break;
+        const Sample last = groupAt(place, usual);
+        found.first.push_back(first);
+        found.last.push_back(last);
+        const int64_t size = last.number - first.number + 1;
+        begins = size >= apart;
+        number = first.number + (std::max)(size, apart);
+        found.all += (std::max)(apart / size, int64_t{1});
+    }
+    return found;
+}
+
+// The edge of the lower hull of the times over the numbers, at the middle of them
+bool MovDemuxer::SoundPauses::lineUnder(const Sample* first, const Sample* last, Line& line)
+{
+    if (last - first < 2)
+        return false;
+    const auto rise = [](const Sample& a, const Sample& b)
+    { return static_cast<double>(b.time - a.time) / static_cast<double>(b.number - a.number); };
+    std::vector<Sample> hull;
+    for (const Sample* next = first; next != last; ++next)
+    {
+        while (hull.size() > 1 && rise(hull[hull.size() - 2], hull.back()) >= rise(hull[hull.size() - 2], *next))
+            hull.pop_back();
+        hull.push_back(*next);
+    }
+    const int64_t middle = first->number + (last[-1].number - first->number) / 2;
+    size_t k = 1;
+    while (k + 1 < hull.size() && hull[k].number < middle) ++k;
+    line = {rise(hull[k - 1], hull[k]), hull[k - 1]};
+    return true;
+}
+
+// The part of a side next to the hole that has one step all along, and the lines under it; after: the side after the
+// hole. Samples that are late, in places or all along, do not change the step of the earliest ones, but the fewer there
+// are, the further off it may be.
+bool MovDemuxer::SoundPauses::evenBy(Side& side, const bool after, Told& told) const
+{
+    std::vector<Sample>& all = side.first;
+    const auto latest = [](const Sample* s, const Sample* end, const Line& line)
+    {
+        double late = 0;
+        for (; s != end; ++s) late = (std::max)(late, static_cast<double>(s->time) - line.at(s->number));
+        return late;
+    };
+    while (all.size() >= 16)
+    {
+        const size_t half = all.size() / 2;
+        const Sample* middle = all.data() + half;
+        Line a{};
+        Line b{};
+        if (!lineUnder(all.data(), middle, a) || !lineUnder(middle, all.data() + all.size(), b))
+            return false;
+        const auto steps = static_cast<double>(all.back().number - all.front().number);
+        const double sixteenth = std::fabs(a.step) * steps / 32;
+        if (std::fabs(a.step - b.step) * steps / 2 <=
+            (std::max)(2 * static_cast<double>(tick), (std::min)(latest(all.data(), middle, a), sixteenth)))
+            break;
+        const size_t before = all.size();
+        for (std::vector<Sample>* samples : {&side.first, &side.last})
+            if (after)
+                samples->resize(half);
+            else
+                samples->erase(samples->begin(), samples->begin() + static_cast<std::ptrdiff_t>(half));
+        side.all = side.all * static_cast<int64_t>(all.size()) / static_cast<int64_t>(before);
+    }
+    if (all.size() < 8 || !lineUnder(all.data(), all.data() + all.size(), told.first) ||
+        !lineUnder(side.last.data(), side.last.data() + side.last.size(), told.last))
+        return false;
+    told.off = latest(all.data(), all.data() + all.size(), told.first) * 3 / static_cast<double>(side.all);
+    return true;
+}
+
+// ** A PAUSE IS A STEP BETWEEN TWO LINES. ** The sound is late from a hole of the picture on where it paused with it,
+// and samples that come late for themselves, or are rounded, or are timed in groups, are none: the line under the
+// earliest samples on each side of the hole tells the time there, and the pause is how far the two lines are apart at
+// the hole. Sides of two seconds and of one, from .35 s off the hole, as the sound may pause beside it: the shorter
+// pause counts, and that of the last samples of the groups where it is shorter, as either may have the time of all.
+// Where the samples of the two sides are not of one length, a pause cannot be told.
+bool MovDemuxer::SoundPauses::pausesBy(const int64_t from, const int64_t to, const int64_t length,
+                                       const Between& between) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t BESIDE = SECOND * 35 / 100;
+    // half of the hole; one of a step and a half of the track's times or less cannot be told
+    const double least = static_cast<double>((std::max)(length, 3 * tick)) / 2;
+    bool told = false;
+    for (const int64_t wide : {2 * SECOND, SECOND})
+    {
+        // (up to the next hole of the picture, where the sound may have paused as well)
+        Side sideA = side((std::max)(from - wide, between.from) - (between.from < from - wide ? BESIDE : -BESIDE),
+                          from - BESIDE);
+        Side sideB = side(to + BESIDE, (std::min)(to + wide, between.to) + (between.to > to + wide ? BESIDE : -BESIDE));
+        Told a{};
+        Told b{};
+        if (!evenBy(sideA, false, a) || !evenBy(sideB, true, b))
+            continue;
+        const auto fewer = static_cast<double>((std::min)(sideA.all, sideB.all));
+        if (std::fabs(a.first.step - b.first.step) * fewer >
+            (std::max)(3 * static_cast<double>(tick), static_cast<double>(length) / 4))
+            return false;
+        const int64_t first = sideB.first.front().number;
+        const int64_t last = sideB.last.front().number;
+        // (and at the step of the side after it)
+        const Line same{b.first.step, a.first.through};
+        const double pause = (std::min)({b.first.at(first) - a.first.at(first), b.last.at(last) - a.last.at(last),
+                                         b.first.at(first) - same.at(first)});
+        // one much longer than the hole is none of it
+        if (pause - a.off - b.off < least ||
+            pause > static_cast<double>(length) * 1.5 + static_cast<double>(SECOND) / 10)
+            return false;
+        told = true;
+    }
+    return told && levelStays(from, to, least);
+}
+
+// The least late samples of each two seconds
+void MovDemuxer::SoundPauses::findLevels()
+{
+    constexpr int64_t WIDE = 2000000000;
+    if (runs.empty() || frame <= 0 || (end - runs.front().from) / WIDE > 1000000)
+    {
+        frame = 0;
+        return;
+    }
+    for (const Run& run : runs)
+        for (int64_t k = 0; k < run.count;)
+        {
+            const int64_t time = timeOf(run, k);
+            if (levels.empty() || time >= levels.back().time + WIDE)
+                levels.push_back({time, lateOf({run.number + k, time})});
+            // (of samples of one length the first or the last is the least late)
+            const int64_t next = (std::max)(firstFrom(run, levels.back().time + WIDE), k + 1);
+            for (const int64_t one : {k, next - 1})
+                levels.back().late = (std::min)(levels.back().late, lateOf({run.number + one, timeOf(run, one)}));
+            k = next;
+        }
+}
+
+bool MovDemuxer::SoundPauses::leastLate(const int64_t from, const int64_t to, double& late) const
+{
+    const Side samples = side(from, to);
+    if (samples.first.empty())
+        return false;
+    late = lateOf(samples.first.front());
+    for (const std::vector<Sample>* some : {&samples.first, &samples.last})
+        for (const Sample& sample : *some) late = (std::min)(late, lateOf(sample));
+    return true;
+}
+
+// ** A PAUSE PUTS THE SOUND LATE FOR GOOD. ** Counted in frames of its codec, sound that paused is later than it ever
+// was before, and stays so. Sample lengths that are rounded, and set right by a jump now and then, are late up to the
+// same level again and again, and a recorder that comes late at a hole and makes up for it is back at the old level.
+// As far as five minutes on either side; a clock that is off by up to a tenth of a thousandth is let pass.
+bool MovDemuxer::SoundPauses::levelStays(const int64_t from, const int64_t to, const double least) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t BESIDE = SECOND * 35 / 100;
+    constexpr int64_t FAR_OFF = 300 * SECOND;
+    constexpr double DRIFT = 1e-4;
+    double before;
+    double after;
+    if (frame <= 0 || !leastLate(from - BESIDE - 2 * SECOND, from - BESIDE, before) ||
+        !leastLate(to + BESIDE, to + BESIDE + 2 * SECOND, after))
+        return false;
+    const auto place = [this](const int64_t time)
+    {
+        return std::lower_bound(levels.begin(), levels.end(), time,
+                                [](const Level& level, const int64_t t) { return level.time < t; });
+    };
+    for (auto level = place(to); level != levels.end() && level->time <= to + FAR_OFF; ++level)
+        if (level->time >= to + BESIDE)
+            after = (std::min)(after, level->late + static_cast<double>(level->time - to) * DRIFT);
+    for (auto level = place(from - FAR_OFF); level != levels.end() && level->time < from; ++level)
+        if (level->time + 2 * SECOND <= from - BESIDE)
+            before = (std::max)(before, level->late - static_cast<double>(from - level->time) * DRIFT);
+    return after - before >= least;
+}
+
+// Whether the sound paused at a hole of the picture or ran on; Silent: that cannot be told
+SoundTimes::Answer MovDemuxer::SoundPauses::at(const int64_t from, const int64_t to, const int64_t length,
+                                               const Between& between) const
+{
+    constexpr int64_t AROUND = 10000000000;
+    if (pausesBy(from, to, length, between))
+        return SoundTimes::Answer::Paused;
+    double before;
+    double after;
+    if (frame > 0 && leastLate(from - AROUND, from, before) && leastLate(to, to + AROUND, after) &&
+        after - before < static_cast<double>(length) / 4)
+        return SoundTimes::Answer::RunsOn;
+    return SoundTimes::Answer::Silent;
+}
+
+// The holes next to the one from one time to another. Asked for by the picture of another file that lies off this one,
+// it is the hole here that shares an eighth of it or more, or else the next one of about its length within a second:
+// taken for one beside it, it left no sound to compare.
+void MovDemuxer::HoleLengths::limit(const int64_t from, const int64_t to, Between& between) const
+{
+    constexpr int64_t SECOND = 1000000000;
+    const int64_t length = to - from;
+    const auto shares = [&](const std::pair<int64_t, int64_t>& hole)
+    {
+        const int64_t common = (std::min)(to, hole.first + hole.second) - (std::max)(from, hole.first);
+        return common > 0 && common >= (std::min)(length, hole.second) / 8;
+    };
+    auto first = std::lower_bound(holes.begin(), holes.end(), std::pair{from, int64_t{0}});
+    auto last = first;
+    while (first != holes.begin() && shares(*(first - 1))) --first;
+    while (last != holes.end() && shares(*last)) ++last;
+    if (first == last)
+    {
+        int64_t nearest = SECOND;
+        for (auto hole = std::lower_bound(holes.begin(), holes.end(), std::pair{from - SECOND, int64_t{0}});
+             hole != holes.end() && hole->first < from + SECOND; ++hole)
+            if (std::abs(hole->second - length) <= length / 4 && std::abs(hole->first - from) < nearest)
+            {
+                nearest = std::abs(hole->first - from);
+                first = hole;
+                last = hole + 1;
+            }
+    }
+    if (first != holes.begin())
+        between.from = (std::max)(between.from, (std::min)((first - 1)->first + (first - 1)->second, from));
+    if (last != holes.end())
+        between.to = (std::min)(between.to, (std::max)(last->first, to));
+}
+
+// (Silent: of a track it cannot be told, and no other one runs on)
+SoundTimes::Answer MovDemuxer::soundOver(const std::vector<SoundPauses>& tracks, const int64_t from, const int64_t to,
+                                         const int64_t length, const Between& between, const PIDSet* taken)
+{
+    auto answer = SoundTimes::Answer::None;
+    for (const SoundPauses& sound : tracks)
+    {
+        if (sound.end <= from || (taken != nullptr && taken->count(sound.track) == 0))
+            continue;  // it ended before
+        const auto one = sound.at(from, to, length, between);
+        if (one == SoundTimes::Answer::RunsOn)
+            return one;
+        if (answer != SoundTimes::Answer::Silent)
+            answer = one;
+    }
+    return answer;
+}
+
+SoundTimes::Answer MovDemuxer::soundAround(const HoleAsked& hole, const PIDSet& taken, const bool noMore) const
+{
+    const auto reading = static_cast<size_t>(m_joinPart);
+    size_t part = hole.part;
+    int64_t from = hole.from;
+    if (hole.parts != soundFiles())  // by the time on the timeline of the join
+    {
+        if (hole.start == INT64_MIN)
+            return SoundTimes::Answer::None;
+        from += hole.start;
+        int64_t start = partStartNs();
+        int64_t end = 0;
+        for (const SoundPauses& sound : m_soundPauses) end = (std::max)(end, sound.end);
+        part = from < start + end ? reading : reading + 1;
+        for (size_t before = reading; before-- > 0 && from < start;)
+        {
+            part = before;
+            start = m_soundParts[before].start;
+        }
+        from -= start;
+    }
+    if (part > reading)
+        return part < soundFiles() ? SoundTimes::Answer::Unknown : SoundTimes::Answer::None;
+    const bool read = part < reading;
+    from += read ? m_soundParts[part].pictureStart : m_pictureStartNs;
+    const int64_t to = from + hole.to - hole.from;
+    Between between;
+    for (const HoleLengths& track : read ? m_soundParts[part].holes : m_pictureHoles) track.limit(from, to, between);
+    const auto answer =
+        soundOver(read ? m_soundParts[part].sound : m_soundPauses, from, to, hole.length, between, &taken);
+    // (as beside a picture of this file: where its sound cannot tell, a hole of more than 2 s is closed)
+    if (answer == SoundTimes::Answer::Silent)
+        return hole.to - hole.from > INT64_C(2000000000) ? SoundTimes::Answer::None : SoundTimes::Answer::RunsOn;
+    return answer;
+}
+
+size_t MovDemuxer::soundFiles() const
+{
+    const auto* list = dynamic_cast<const FileListIterator*>(m_fileIterator);
+    return list != nullptr ? (std::max)(list->getFiles().size(), size_t{1}) : 1;
+}
+
+int64_t MovDemuxer::partStartNs() const
+{
+    const auto part = static_cast<size_t>(m_joinPart);
+    return part < m_joinStartsNs.size() ? m_joinStartsNs[part] : m_partStartNs;
+}
+
+// The first time shown of the first picture track on the timeline of the file (0: it has none)
+int64_t MovDemuxer::firstPictureNs() const
+{
+    for (int i = 0; i < num_tracks; ++i)
+    {
+        const auto st = reinterpret_cast<const MovTrack*>(tracks[i]);
+        if (st->type != IOContextTrackType::VIDEO || st->time_scale == 0 || st->stts_data.empty())
+            continue;
+        constexpr size_t ENOUGH = 64;  // no picture is shown before one decoded so far before it
+        std::vector<int64_t> times;
+        int64_t time = 0;
+        for (const auto& e : st->stts_data)
+            for (uint32_t k = 0; k < e.count && times.size() < ENOUGH; ++k)
+            {
+                times.push_back(time);
+                time += e.duration;
+            }
+        if (times.empty())
+            continue;
+        size_t at = 0;
+        for (const auto& e : st->ctts_data)
+            for (uint32_t k = 0; k < e.count && at < times.size(); ++k)
+                times[at++] += static_cast<int32_t>(static_cast<uint32_t>(e.duration));
+        const auto start = m_trackStartNs.find(i + 1);
+        return (start != m_trackStartNs.end() ? start->second : 0) +
+               ticksToNs(*std::min_element(times.begin(), times.end()) - st->editMediaTime, st->time_scale);
+    }
+    return 0;
+}
+
+// Sound of another file, with times, is muxed beside this one: the mean that gives the rate of a picture leaves a long
+// hole out as well, which that sound tells about later on. The picture was timed too slow by it from the first picture
+// on, and the hole kept on top. Told before anything is read for the mux. Whether a rate may be another one now.
+bool MovDemuxer::soundElsewhereMuxed(const PIDSet& taken)
+{
+    if (!m_holeFound || m_soundElsewhere)
+        return false;
+    m_soundElsewhere = true;
+    findHoles(&taken);
+    return true;
+}
+
+void MovDemuxer::findHoles(const PIDSet* taken)
+{
+    findSoundPauses(taken);
+    m_pictureStartNs = firstPictureNs();
+    m_holeFound = false;
+    m_pictureHoles.clear();
+    m_waitingHoles.clear();
+    m_lengthsWait.clear();
     m_holeMarks.clear();
     m_holeSamples.clear();
     if (m_fileIterator != nullptr || m_moofFound)
@@ -3637,66 +4258,171 @@ void MovDemuxer::pictureHoles()
         }
         const int64_t within = (std::min)(2 + timeScale / 1000, (std::max)(usual / 4, int64_t{0}));
         PictureHoles<Sample> holes(8, within, 2 * timeScale);
+        // longer ones, up to 10 s, where the sound runs on
+        PictureHoles<Sample> longHoles(8, within, 10 * timeScale);
+        const auto start = m_trackStartNs.find(i + 1);
+        const int64_t startNs =
+            (start != m_trackStartNs.end() ? start->second : 0) - ticksToNs(st->editMediaTime, timeScale);
         std::vector<int64_t> shown;  // in the order of showing
         std::map<size_t, std::pair<int64_t, int64_t>> marks;
         std::map<size_t, int64_t> samples;
+        std::map<size_t, int64_t> notRated;  // those the rate leaves out
+        bool pauseClosed = false;
+        std::vector<PictureHoles<Sample>::Found> all;
         for (size_t k = 0; k < pts.size(); ++k)
         {
-            PictureHoles<Sample>::Found found;
-            if (!holes.add(Sample{pts[k], k}, found))
-                continue;
-            do
+            PictureHoles<Sample>::Found next;
+            if (holes.add(Sample{pts[k], k}, next))
+                do all.push_back(next);
+                while (holes.more(next));  // the further clean holes of a stretch split
+            if (longHoles.add(Sample{pts[k], k}, next))
+                do
+                    if ((next.clean || next.longerBy > next.step / 2) && next.to - next.from > 2 * timeScale)
+                        all.push_back(next);
+                while (longHoles.more(next));
+        }
+        m_holeFound = m_holeFound || !all.empty();
+        // whether the sound pauses at one is told with the others around it
+        HoleLengths lengthsOfHoles;
+        for (const PictureHoles<Sample>::Found& found : all)
+            if (found.clean || found.longerBy > found.step / 2)
+                lengthsOfHoles.holes.emplace_back(startNs + ticksToNs(found.from, timeScale),
+                                                  ticksToNs(found.longerBy, timeScale));
+        std::sort(lengthsOfHoles.holes.begin(), lengthsOfHoles.holes.end());
+        // the samples whose lengths make a clean hole: those of another length than the step around it, from the time
+        // shown before it to the one after it, and as many on either side as the times were settled through (the
+        // decoding times step where the times shown do, up to that many pictures on)
+        const auto holeLengths = [&](const PictureHoles<Sample>::Found& found, std::map<size_t, int64_t>& into)
+        {
+            if (shown.empty())
             {
-                const int64_t kind =
-                    found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
-                const auto mark = [&](const Sample& sample, const int64_t of)
-                {
-                    // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
-                    const int64_t cto =
-                        (std::max)((std::min)(pts[sample.index] - dts[sample.index], 10 * timeScale), int64_t{0});
-                    const int64_t lead =
-                        (std::min)((std::max)(ticksToNs(cto, timeScale) * 9 / 100000, int64_t{0}), int64_t{10 * 90000});
-                    marks[sample.index] = {of + kind + lead * MPEGStreamReader::LOSS_MARK_DTS,
-                                           ticksToNs(sample.pts, timeScale)};
-                };
-                // (and the step of the times around the first, for the reader to tell the rate they step at:
-                // MPEGStreamReader::judgeMarkScale; under a key no sample has, holeRun)
+                shown = pts;
+                std::sort(shown.begin(), shown.end());
+            }
+            const auto from =
+                static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.from) - shown.begin());
+            const auto to = static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.to) - shown.begin());
+            for (size_t s = from >= 8 ? from - 8 : 0; s < to + 8 && s + 1 < dts.size(); ++s)
+                if (const int64_t length = dts[s + 1] - dts[s];
+                    length - found.step > within || found.step - length > within)
+                    into[s] = found.step;
+        };
+        for (const PictureHoles<Sample>::Found& found : all)
+        {
+            auto sound = SoundTimes::Answer::None;
+            if (found.clean || found.longerBy > found.step / 2)
+            {
+                const int64_t holeFrom = startNs + ticksToNs(found.from, timeScale);
+                const int64_t holeTo = startNs + ticksToNs(found.to, timeScale);
+                Between between;
+                lengthsOfHoles.limit(holeFrom, holeTo, between);
+                sound =
+                    soundOver(m_soundPauses, holeFrom, holeTo, ticksToNs(found.longerBy, timeScale), between, nullptr);
+            }
+            const bool isLong = found.to - found.from > 2 * timeScale;
+            if (m_soundElsewhere && isLong && found.clean && sound == SoundTimes::Answer::None)
+                holeLengths(found, notRated);
+            // (a filter that splits the track into two hands no mark on, so no hole is kept: the lengths are said)
+            if (getPidFilter(i + 1) != nullptr &&
+                (isLong ? sound != SoundTimes::Answer::Paused : sound == SoundTimes::Answer::RunsOn))
+                continue;
+            const bool waits = sound == SoundTimes::Answer::None && taken != nullptr && m_otherSound &&
+                               (found.clean || (!isLong && found.longerBy > found.step / 2));
+            std::map<size_t, std::pair<int64_t, int64_t>> waiting;
+            // (which sound is muxed, and from which files, is not known yet when the file is opened; the looks a mux
+            // job takes at it before the mux, which are not told of the other files, do not say it either)
+            if (isLong && found.clean && (waits || ((taken == nullptr || !m_otherSound) && METADemuxer::jobOpen())))
+                m_lengthsWait.insert(i);
+            if (sound == SoundTimes::Answer::Paused)
+            {
+                pauseClosed = true;
+                noteClosed(i + 1, ticksToNs(found.from, timeScale), ticksToNs(found.to, timeScale),
+                           ticksToNs(found.longerBy, timeScale));
+            }
+            else if (isLong && !waits && (sound != SoundTimes::Answer::RunsOn || !found.clean))
+                continue;
+            const int64_t kind = found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
+            const auto mark = [&](const Sample& sample, const int64_t of)
+            {
+                // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
+                const int64_t cto =
+                    (std::max)((std::min)(pts[sample.index] - dts[sample.index], 10 * timeScale), int64_t{0});
+                const int64_t lead =
+                    (std::min)((std::max)(ticksToNs(cto, timeScale) * 9 / 100000, int64_t{0}), int64_t{10 * 90000});
+                if (const auto earlier = m_waitingHoles.find(i + 1); !waits && earlier != m_waitingHoles.end())
+                    for (WaitingHole& hole : earlier->second) hole.marks.erase(sample.index);
+                (waits ? waiting : marks)[sample.index] = {of + kind + lead * MPEGStreamReader::LOSS_MARK_DTS,
+                                                           ticksToNs(sample.pts, timeScale)};
+            };
+            // (and the step of the times around the first, for the reader to tell the rate they step at:
+            // MPEGStreamReader::judgeMarkScale; under a key no sample has, holeRun)
+            if (sound != SoundTimes::Answer::Paused)
+            {
                 if (found.step > 0)
-                    marks.emplace(SIZE_MAX,
-                                  std::pair{MPEGStreamReader::LOSS_MARK_STEP, ticksToNs(found.step, timeScale)});
+                    (waits ? waiting : marks)
+                        .emplace(SIZE_MAX,
+                                 std::pair{MPEGStreamReader::LOSS_MARK_STEP, ticksToNs(found.step, timeScale)});
                 for (const Sample& before : found.before) mark(before, MPEGStreamReader::LOSS_MARK_BEFORE);
                 for (size_t a = 0; a < found.after.size(); ++a)
                     mark(found.after[a], a == 0 ? MPEGStreamReader::LOSS_MARK_AFTER : MPEGStreamReader::LOSS_MARK_TIME);
-                // the samples whose lengths make a clean hole: those of another length than the step around it, from
-                // the time shown before it to the one after it, and as many on either side as the times were settled
-                // through (the decoding times step where the times shown do, up to that many pictures on)
-                if (!found.clean)
-                    continue;
-                if (shown.empty())
-                {
-                    shown = pts;
-                    std::sort(shown.begin(), shown.end());
-                }
-                const auto from =
-                    static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.from) - shown.begin());
-                const auto to =
-                    static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), found.to) - shown.begin());
-                for (size_t s = from >= 8 ? from - 8 : 0; s < to + 8 && s + 1 < dts.size(); ++s)
-                    if (const int64_t length = dts[s + 1] - dts[s];
-                        length - found.step > within || found.step - length > within)
-                        samples[s] = found.step;
-            } while (holes.more(found));  // the further clean holes of a stretch split
+            }
+            if (waits)
+            {
+                const int64_t firstNs = ticksToNs(*std::min_element(pts.begin(), pts.end()), timeScale);
+                m_waitingHoles[i + 1].push_back({ticksToNs(found.from, timeScale) - firstNs,
+                                                 ticksToNs(found.to, timeScale) - firstNs,
+                                                 firstNs,
+                                                 ticksToNs(found.longerBy, timeScale),
+                                                 isLong,
+                                                 found.before.empty() ? 0 : waiting.begin()->first,
+                                                 std::move(waiting),
+                                                 {}});
+            }
+            // (those of a long one that waits count once its sound has told: closed without it, they are said)
+            if (found.clean || sound == SoundTimes::Answer::Paused)
+                holeLengths(found, waits && isLong ? m_waitingHoles[i + 1].back().lengths : samples);
         }
+        m_pictureHoles.push_back(std::move(lengthsOfHoles));
         // the rate of the track, which took a hole kept into the mean of its lengths: its pictures were timed too slow
         // (23.6 fps for 23.976 with a hole of three pictures in 8 s)
-        if (!samples.empty())
-            st->fps = fpsFromStts(evenedRuns(st->stts_data, samples), st->time_scale);
-        if (!marks.empty())
-        {
+        notRated.insert(samples.begin(), samples.end());
+        if (!notRated.empty())
+            st->fps = fpsFromStts(evenedRuns(st->stts_data, notRated), st->time_scale, pauseClosed);
+        if (!marks.empty() || m_waitingHoles.count(i + 1) != 0)
             m_holeMarks[i + 1] = std::move(marks);
+        if (!samples.empty())
             m_holeSamples[i] = std::move(samples);
-        }
     }
+}
+
+// The holes whose marks begin up to this sample: kept, or closed where the sound of another file pauses with them
+void MovDemuxer::askOtherSound(const int pid, const size_t sample)
+{
+    const auto holes = m_waitingHoles.find(pid);
+    if (holes == m_waitingHoles.end())
+        return;
+    for (auto& waiting = holes->second; !waiting.empty(); waiting.pop_front())
+    {
+        WaitingHole& hole = waiting.front();
+        if (hole.first > sample)
+            return;
+        const auto sound = m_otherSound({hole.from, hole.to, hole.length});
+        if (!hole.lengths.empty() && (sound == SoundTimes::Answer::Paused || sound == SoundTimes::Answer::RunsOn))
+            m_holeSamples[pid - 1].insert(hole.lengths.begin(), hole.lengths.end());
+        if (sound == SoundTimes::Answer::Paused)
+            noteClosed(pid, hole.firstNs + hole.from, hole.firstNs + hole.to, hole.length);
+        else if (!hole.onlyOver || sound == SoundTimes::Answer::RunsOn)
+            // (holes a few pictures apart share samples: the mark of the later hole stands, and the step of the first)
+            for (const auto& [index, mark] : hole.marks)
+            {
+                if (index == SIZE_MAX)
+                    m_holeMarks[pid].emplace(index, mark);
+                else
+                    m_holeMarks[pid][index] = mark;
+            }
+    }
+    if (m_lengthsWait.erase(pid - 1) != 0)
+        pictureLengths();
 }
 
 // The marks of the samples of the chunk of a picture track with a hole (pictureHoles), where each begins in its data
@@ -3707,6 +4433,8 @@ void MovDemuxer::holeRun(const int trackIndex)
     const auto* data = dynamic_cast<const MovParsedH264TrackData*>(st->parsed_priv_data);
     if (marks == m_holeMarks.end() || data == nullptr)
         return;
+    if (!data->sampleStarts().empty())
+        askOtherSound(trackIndex + 1, data->sampleStarts().back().first);
     const int64_t at = m_handedBytes[trackIndex + 1];
     if (const auto step = marks->second.find(SIZE_MAX); step != marks->second.end())
     {
@@ -3760,7 +4488,7 @@ void MovDemuxer::fragmentHoles()
         if (m_fileIterator == nullptr)
             m_timeGaps.erase(i + 1);  // the file read again: its gaps are given once
         int64_t moovTicks = 0;        // the samples of the moov, before those of the fragments
-        for (const auto& e : st->stts_data) moovTicks += static_cast<int64_t>(e.count) * e.duration;
+        moovTicks += lengthOfTable(st);
         int64_t firstAtNs = 0;
         int64_t lostNs = 0;
         for (const auto& [run, step] : st->fragHoles)
@@ -5095,6 +5823,9 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
     case MKTAG('e', 'c', '-', '3'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedAudioTrackData(this, st));
+        st->frameSizes = {1536};
+        if (format == MKTAG('e', 'c', '-', '3'))
+            st->frameSizes = {1536, 768, 512, 256};
         break;
     case MKTAG('m', 'p', '4', 'a'):
     {
@@ -5102,22 +5833,26 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
         auto* audio = new MovParsedAudioTrackData(this, st);
         audio->isAAC = true;
         setTrackReader(st, audio);
+        st->frameSizes = {1024, 2048};
         break;
     }
     case MKTAG('a', 'l', 'a', 'c'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Alac));
         st->containerDataType = TRACKTYPE_ALAC;
+        st->frameSizes = {4096};
         break;
     case MKTAG('O', 'p', 'u', 's'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedFramedTrackData(st, MovParsedFramedTrackData::Form::Opus));
         st->isOpus = true;
+        st->frameSizes = {120, 240, 480, 960, 1920, 2880};
         break;
     case MKTAG('s', 'o', 'w', 't'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedPCMTrackData(st, format));
         st->pcmBigEndian = false;
+        st->frameSizes = {1};
         break;
     case MKTAG('i', 'n', '2', '4'):
     case MKTAG('i', 'n', '3', '2'):
@@ -5126,6 +5861,7 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
     case MKTAG('t', 'w', 'o', 's'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedPCMTrackData(st, format));
+        st->frameSizes = {1};
         st->pcmBigEndian = true;
         break;
     case MKTAG('f', 'l', '3', '2'):
@@ -5133,6 +5869,7 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
     case MKTAG('f', 'p', 'c', 'm'):
         kind = IOContextTrackType::AUDIO;
         setTrackReader(st, new MovParsedPCMTrackData(st, format));
+        st->frameSizes = {1};
         st->pcmBigEndian = true;
         st->pcmFloat = true;
         break;
@@ -5435,6 +6172,10 @@ int MovDemuxer::readEsds(const BoxHeader& /*box*/)
         frames->isAAC = aac;
         if (aac)
             frames->setObjectTypeIndication(static_cast<uint8_t>(objectType));
+        else if (objectType == 0x69 || objectType == 0x6B)  // MPEG-1 and MPEG-2 audio
+            st->frameSizes = {1152, 576};
+        else
+            st->frameSizes.clear();
     }
     const int specificTag = readByte();
     const uint32_t length = descriptorLength();

@@ -27,6 +27,19 @@ static constexpr size_t MAX_KEPT = 40;
 extern bool keep;
 // set while a file is only looked at for what it is: the warnings of the look are not those of the job
 extern bool silent;
+// More than 0 while a second look at a source reads (Mute). What is said meanwhile is not said, and on this thread
+// only: the second look reads on the thread of the reader it looks ahead for, while that reader waits for it, so every
+// warning of that reader, before and after the look, is said, and once
+inline thread_local int muted = 0;
+struct Mute
+{
+    Mute() { ++muted; }
+    ~Mute() { --muted; }
+    Mute(const Mute&) = delete;
+    Mute& operator=(const Mute&) = delete;
+};
+// Whether a line said now is not shown: one that is given once a file is not used up by it
+[[nodiscard]] inline bool quiet() { return silent || muted > 0; }
 void note(const std::string& line);
 [[nodiscard]] size_t count();
 [[nodiscard]] std::vector<std::string> kept();
@@ -41,7 +54,7 @@ void note(const std::string& line);
     do                                                                                    \
     {                                                                                     \
         const bool ltraceShown_ = ((errIndex) & 2) != 0 && (level) <= LT_INFO;            \
-        if (diagReport::active || ltraceShown_)                                           \
+        if (traceWarnings::muted == 0 && (diagReport::active || ltraceShown_))            \
         {                                                                                 \
             std::ostringstream ltrace_;                                                   \
             ltrace_ << msg;                                                               \

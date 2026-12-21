@@ -1149,6 +1149,8 @@ static std::string readAsName(const std::string& fileName, const std::string& ex
 // (DetectStreamReader)
 static int metaDemuxersOpen = 0;
 
+bool METADemuxer::jobOpen() { return metaDemuxersOpen > 0; }
+
 METADemuxer::METADemuxer(const BufferedReaderManager& readManager)
     : m_containerReader(*this, readManager), m_shiftedSubReader(*this, readManager), m_readManager(readManager)
 {
@@ -4777,6 +4779,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                                                   << " is none of them. An Ogg file is not read.")
         }
         dataReader = m_readManager.getReader(fileList[0].c_str());
+        if (strStartWith(codec, "A_"))
+            m_containerReader.m_untimedSound = true;
     }
     if (dataReader == nullptr)
         THROW(ERR_INVALID_CODEC_FORMAT, "This version do not support multicast or other network steams for muxing")
@@ -5470,6 +5474,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     // says, moved by the difference. A line with the listed delay muxes as one without timeshift=, and a demux names
     // the file with that delay, so the demuxed files muxed again keep it (it was lost).
     bool mp4EditStart = false;
+    bool shiftOfListed = false;  // m_timeShift is what a timeshift= asks for beyond that delay
     int64_t mp4ListedMs = 0;
     if (pid > 0 && !codec.empty() && codec[0] == 'A' && !fileList.empty() &&
         streamInfo.m_addParams.find("srccodecdelay") != streamInfo.m_addParams.end())
@@ -5492,8 +5497,25 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
             streamInfo.m_timeShift -= mp4ListedMs * (INTERNAL_PTS_FREQ / 1000);
             streamInfo.m_lastDTS = (std::max)(streamInfo.m_timeShift, int64_t{0});
             timeShiftGiven = false;
+            shiftOfListed = true;
         }
     }
+    // By how much timeshift= moves the track off the place its file gives it: the start of the track in its file is
+    // part of it, as the window writes it. That of a transport stream is not measured here (movedFromStart).
+    bool movedFromStart = false;
+    int64_t movedBy = 0;
+    if (timeShiftGiven || shiftOfListed)
+        movedBy = std::llround(static_cast<double>(streamInfo.m_timeShift) * 1e9 / INTERNAL_PTS_FREQ);
+    if (timeShiftGiven)
+    {
+        const auto start = streamInfo.m_addParams.find("srcstartdelay");
+        movedFromStart = start == streamInfo.m_addParams.end();
+        if (!movedFromStart)
+            movedBy -= strtoll(start->second.c_str(), nullptr, 10);
+    }
+    if ((timeShiftGiven || shiftOfListed) && dataReader == &m_containerReader && !codec.empty() &&
+        (codec[0] == 'A' || codec[0] == 'V'))
+        m_containerReader.setMoved(streamInfo.m_readerID, codec[0] == 'V', movedBy, movedFromStart);
     int64_t tsStart = 0;  // 90 kHz ticks
     // the file the start is measured in
     std::string startFile = fileList.empty() ? std::string() : unquoteStr(trimStr(fileList[0]));
@@ -5716,6 +5738,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 THROW(ERR_CANT_OPEN_STREAM, "Can't open merge-ac3-track stream: " << fileList[0])
             streamInfo.m_mergeAc3ReaderId = r2;
             streamInfo.m_mergeAc3DataReader = &m_containerReader;
+            if (timeShiftGiven || shiftOfListed)
+                m_containerReader.setMoved(r2, false, movedBy, movedFromStart);
             if (mergeAc3StartNs != 0)
             {
                 mergeReader->setCoreStart(
@@ -7049,7 +7073,7 @@ DetectStreamRez METADemuxer::DetectStreamReader(const BufferedReaderManager& rea
         // every track of the file, and said the pauses of the sound of tracks the job does not take, and the first
         // pause of a track it takes once more before the mux said it. Only the mux says them now; a listing of the
         // file says them as before.
-        if (const auto ts = dynamic_cast<TSDemuxer*>(demuxer.get()); ts && metaDemuxersOpen > 0)
+        if (const auto ts = dynamic_cast<TSDemuxer*>(demuxer.get()); ts && jobOpen())
             ts->setQuietPauses();
         demuxer->openFile(fileName);
         int64_t discardedSize = 0;
@@ -9398,6 +9422,207 @@ int StreamInfo::read()
 
 // ------------------------------ ContainerToReaderWrapper --------------------------------
 
+void ContainerToReaderWrapper::prepareBuffers(DemuxerData& demuxerData) const
+{
+    if (!demuxerData.m_firstRead)
+        return;
+    for (const auto& [pid, policy] : demuxerData.m_pids)
+    {
+        MemoryBlock& vect = demuxerData.demuxedData[pid];
+        vect.reserve(static_cast<int>(demuxerData.m_demuxer->getFileBlockSize() + m_readBuffOffset));
+        vect.resize(static_cast<int>(m_readBuffOffset));
+    }
+    demuxerData.m_firstRead = false;
+}
+
+void ContainerToReaderWrapper::setMoved(const uint32_t readerID, const bool picture, const int64_t ns,
+                                        const bool fromStart)
+{
+    const auto reader = m_readerInfo.find(readerID);
+    if (reader == m_readerInfo.end())
+        return;
+    DemuxerData& data = reader->second.m_demuxerData;
+    if (picture)
+        data.m_pictureMoved = ns;
+    else
+        data.m_moved[reader->second.m_pid] = {ns, fromStart};
+}
+
+// Whether the sound of a file pauses at a hole of the picture of another one. The hole is looked for where the output
+// has it: the sound of a recording that begins later than its picture is put right with timeshift=, and was asked that
+// much off the pause they share.
+SoundTimes::Answer ContainerToReaderWrapper::askSound(const DemuxerData& data, const AbstractDemuxer::HoleAsked& hole,
+                                                      const int64_t pictureMoved, const bool noMore)
+{
+    std::map<int64_t, PIDSet> tracks;  // by how far they are moved against the picture
+    for (const int pid : data.m_sounds)
+    {
+        const auto moved = data.m_moved.find(pid);
+        const int64_t by = moved == data.m_moved.end()
+                               ? 0
+                               : moved->second.ns - (moved->second.fromStart ? data.m_demuxer->soundLeadNs(pid) : 0);
+        tracks[by - pictureMoved].insert(pid);
+    }
+    auto result = SoundTimes::Answer::None;
+    bool unknown = false;
+    for (const auto& [by, taken] : tracks)
+    {
+        AbstractDemuxer::HoleAsked at = hole;
+        at.from -= by;
+        at.to -= by;
+        if (by != 0 && at.parts > 1)
+            at.parts = 0;  // it can lie in another file of a join: by the time
+        auto answer = data.m_demuxer->soundAround(at, taken, noMore);
+        // Two joins of as many files are compared file by file. They can be cut at different places all the same: where
+        // the sound of that file does not pause, a pause at that time of the whole join counts too.
+        if (at.parts > 1 && at.start != INT64_MIN &&
+            (answer == SoundTimes::Answer::RunsOn || answer == SoundTimes::Answer::None))
+        {
+            at.parts = 0;
+            const auto byTime = data.m_demuxer->soundAround(at, taken, noMore);
+            if (byTime == SoundTimes::Answer::Paused || (byTime == SoundTimes::Answer::Unknown && !noMore))
+                answer = byTime;
+        }
+        if (answer == SoundTimes::Answer::RunsOn)
+            return answer;
+        unknown = unknown || answer == SoundTimes::Answer::Unknown;
+        if (answer == SoundTimes::Answer::Paused ||
+            (answer == SoundTimes::Answer::Silent && result == SoundTimes::Answer::None))
+            result = answer;
+    }
+    return unknown && !(noMore && result == SoundTimes::Answer::Paused) ? SoundTimes::Answer::Unknown : result;
+}
+
+// Before a mux reads its tracks: each file with a picture is told of the sound of others that is muxed with it, timed
+// or raw, and where its rate is the picture's, the rate it gives then is taken
+void METADemuxer::settleRates()
+{
+    const bool rawSound =
+        std::any_of(m_codecInfo.begin(), m_codecInfo.end(), [this](const StreamInfo& si)
+                    { return !si.m_codec.empty() && si.m_codec[0] == 'A' && si.m_dataReader != &m_containerReader; });
+    for (auto& [name, data] : m_containerReader.m_demuxers)
+    {
+        AbstractDemuxer* demuxer = data.m_demuxer;
+        const auto& files = m_containerReader.m_demuxers;
+        if (demuxer == nullptr || (!rawSound && std::none_of(files.begin(), files.end(),
+                                                             [&](const auto& other)
+                                                             {
+                                                                 const AbstractDemuxer* sound = other.second.m_demuxer;
+                                                                 return sound != nullptr && sound != demuxer &&
+                                                                        !other.second.m_sounds.empty() &&
+                                                                        sound->tellsSound();
+                                                             })))
+            continue;
+        if (!demuxer->soundElsewhereMuxed(data.m_pidSet))
+            continue;
+        for (const StreamInfo& si : m_codecInfo)
+        {
+            auto* video = dynamic_cast<MPEGStreamReader*>(si.m_streamReader);
+            if (video == nullptr || !video->rateFromContainer() || si.m_dataReader != &m_containerReader ||
+                si.m_streamName != name)
+                continue;
+            if (const double fps = correctFps(demuxer->getTrackFps(si.m_pid)); fps > 0.0)
+                video->setContainerFPS(fps);
+        }
+    }
+}
+
+// ** SOUND WITHOUT TIMES TELLS NO PAUSE. ** A hole of the picture was kept where no track with times plays, as beside
+// an .ac3 file. Such a file made from a recording that paused has lost the pause: the picture came late by each hole.
+// It is closed, as tsMuxeR 4.0.0 closed it, and said once for each file with a picture.
+SoundTimes::Answer ContainerToReaderWrapper::soundElsewhere(const AbstractDemuxer* asking,
+                                                            const AbstractDemuxer::HoleAsked& hole)
+{
+    auto result = SoundTimes::Answer::None;
+    bool told = true;
+    const bool first = m_beingRead.insert(asking).second;
+    int64_t pictureMoved = 0;
+    for (const auto& [name, data] : m_demuxers)
+        if (data.m_demuxer == asking)
+            pictureMoved = data.m_pictureMoved;
+    for (auto& [name, data] : m_demuxers)
+    {
+        AbstractDemuxer* demuxer = data.m_demuxer;
+        if (demuxer == nullptr || demuxer == asking || data.m_sounds.empty())
+            continue;
+        // what is read is kept for the tracks of the file, up to a quarter of the buffer limit
+        const auto room = [&held = data.demuxedData]()
+        {
+            return std::all_of(held.begin(), held.end(),
+                               [](const auto& track) { return track.second.size() <= MAX_DEMUX_BUFFER_SIZE / 4; });
+        };
+        bool ended = false;
+        auto answer = askSound(data, hole, pictureMoved, false);
+        // (a file that is being read for another one is asked for what is read of it)
+        if (answer == SoundTimes::Answer::Unknown && m_beingRead.insert(demuxer).second)
+        {
+            while (answer == SoundTimes::Answer::Unknown && !ended && !m_terminated && room())
+            {
+                prepareBuffers(data);
+                int64_t discarded = 0;
+                ended = demuxer->simpleDemuxBlock(data.demuxedData, data.m_pidSet, discarded) != 0;
+                m_discardedSize += discarded;
+                answer = askSound(data, hole, pictureMoved, false);
+            }
+            m_beingRead.erase(demuxer);
+        }
+        if (answer == SoundTimes::Answer::Unknown)
+            answer = askSound(data, hole, pictureMoved, true);
+        if (answer == SoundTimes::Answer::Unknown)
+            answer = ended ? SoundTimes::Answer::None : SoundTimes::Answer::RunsOn;
+        told = told && demuxer->tellsSound();
+        if (answer != SoundTimes::Answer::None &&
+            (answer != SoundTimes::Answer::Silent || result == SoundTimes::Answer::None))
+            result = answer;
+        if (answer == SoundTimes::Answer::RunsOn)
+            break;
+    }
+    if (first)
+        m_beingRead.erase(asking);
+    const bool untimed = m_untimedSound && !hole.ownSound && !m_owner.demuxOutput();  // (a demux puts out no times)
+    if (result != SoundTimes::Answer::None || (!untimed && (told || hole.left)))
+        return result;
+    // (one after the --cut-end, which counts without the gaps closed before, is not in the output)
+    const auto inOutput = [&]
+    {
+        if (m_owner.cutEnd() <= 0 || hole.start == INT64_MIN)
+            return true;
+        const int64_t from = hole.start + hole.from;
+        int64_t closed = 0;
+        for (const auto& [begin, length] : m_closedUntimed[asking])
+            if (begin < from)
+                closed += length;
+        return static_cast<double>(from + pictureMoved - closed) * INTERNAL_PTS_FREQ / 1e9 <
+               static_cast<double>(m_owner.cutEnd());
+    };
+    const bool said = m_owner.demuxOutput() || !inOutput() || !m_holeSaid.insert(asking).second;
+    if (untimed && hole.start != INT64_MIN)
+        m_closedUntimed[asking][hole.start + hole.from] = hole.length;
+    if (!said)
+        for (const auto& [name, data] : m_demuxers)
+            if (data.m_demuxer == asking)
+            {
+                const std::string at = hole.start != INT64_MIN
+                                           ? " at " + floatToTime(static_cast<double>(hole.start + hole.from) / 1e9)
+                                           : "";
+                if (untimed)
+                {
+                    data.m_demuxer->closingSaid();
+                    LTRACE(LT_WARN, 2,
+                           "Warning: " << unquoteStr(name) << ": a gap in the picture" << at
+                                       << " was closed, because the sound comes from a file without times. Picture and "
+                                          "sound may be out of step after the gap.");
+                }
+                else
+                    LTRACE(LT_WARN, 2,
+                           "Warning: " << unquoteStr(name)
+                                       << ": the sound after a gap in the picture could not be checked, so picture and "
+                                          "sound may be out of step after the gap"
+                                       << at << ".");
+            }
+    return untimed ? SoundTimes::Answer::Paused : result;
+}
+
 uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readCnt, int& rez, bool* firstBlockVar)
 {
     rez = 0;
@@ -9410,16 +9635,7 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
     const int pid = itr->second.m_pid;
     const uint32_t nFileBlockSize = demuxerData.m_demuxer->getFileBlockSize();
 
-    if (demuxerData.m_firstRead)
-    {
-        for (auto itr1 = demuxerData.m_pids.begin(); itr1 != demuxerData.m_pids.end(); ++itr1)
-        {
-            MemoryBlock& vect = demuxerData.demuxedData[itr1->first];
-            vect.reserve(static_cast<int>(nFileBlockSize + m_readBuffOffset));
-            vect.resize(static_cast<int>(m_readBuffOffset));
-        }
-        demuxerData.m_firstRead = false;
-    }
+    prepareBuffers(demuxerData);
     StreamData& streamData = demuxerData.demuxedData[pid];
 
     const uint32_t lastReadCnt = demuxerData.lastReadCnt[pid];
@@ -9496,6 +9712,10 @@ uint8_t* ContainerToReaderWrapper::readBlock(const int readerID, uint32_t& readC
         if (tail <= 0 || count == 0 || demuxerData.m_demuxer->getLastReadRez() == DATA_EOF || othersHeld())
             return count;
         const int64_t free = static_cast<int64_t>(streamData.size()) - m_readBuffOffset - tail;
+        // the reader of the picture learns the depth of the pictures' order from the first block: it is not cut short
+        // at a hole near the start whose sound is still to be read
+        if (!itr->second.m_gotData && free < count && demuxerData.m_demuxer->holeWaits(pid))
+            return uint32_t{0};
         return static_cast<uint32_t>(std::clamp(free, int64_t{0}, static_cast<int64_t>(count)));
     };
     readCnt = handOut();
@@ -9733,6 +9953,7 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
         else if (ext == "TS" || ext == "M2TS" || ext == "MTS" || ext == "M2T" || ext == "SSIF")
         {
             demuxer = m_demuxers[streamName].m_demuxer = new TSDemuxer(m_readManager, "");
+            static_cast<TSDemuxer*>(demuxer)->allowSecondLook();
             m_demuxers[streamName].m_streamName = streamName;
         }
         else if (ext == "EVO" || ext == "VOB" || ext == "MPG" || ext == "MPEG" || isVobSubPair(unquoteStr(streamName)))
@@ -9744,6 +9965,7 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
                  isMemorySourceExt(ext))
         {
             demuxer = m_demuxers[streamName].m_demuxer = new MatroskaDemuxer(m_readManager);
+            static_cast<MatroskaDemuxer*>(demuxer)->allowSecondLook();
             m_demuxers[streamName].m_streamName = streamName;
         }
         else if (ext == "MOV" || ext == "MP4" || ext == "M4V" || ext == "M4A")
@@ -9754,6 +9976,8 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
         else
             THROW(ERR_UNSUPPORTER_CONTAINER_FORMAT, "Unsupported container format: " << streamName)
         demuxer->setFileIterator(m_demuxers[streamName].m_iterator);
+        demuxer->setOtherSound([this, demuxer](const AbstractDemuxer::HoleAsked& hole)
+                               { return soundElsewhere(demuxer, hole); });
 
         // a file the demuxer cannot open (still encrypted, damaged) ends the job: the demuxer is not left behind
         try
@@ -9852,6 +10076,8 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
         m_demuxers[streamName].m_allFragmented = false;
     }
     m_demuxers[streamName].m_pidSet.insert(pid);
+    if (codecInfo == nullptr || codecInfo->programName.empty() || codecInfo->programName[0] == 'A')
+        m_demuxers[streamName].m_sounds.insert(pid);
     m_readerInfo.insert(std::make_pair(readerID, ReaderInfo(m_demuxers[streamName], pid)));
     return true;
 }

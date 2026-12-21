@@ -42,7 +42,17 @@ class MuxerManager final
     // Matroska writes these as a Chapters master, and the transport stream muxer splits its output
     // at them for --split-chapters. The Blu-ray playlist takes the same list a different way.
     void setChapters(const std::vector<double>& chapters) { m_chapters = chapters; }
-    void moveChaptersByCut(std::vector<double>& times, std::vector<AVChapter>& info) const;
+    void moveChaptersByCut(std::vector<double>& times, std::vector<AVChapter>& info);
+    // The times of --custom-chapters or --chapters-file as they are after the mux: moved by the cut and by the pauses
+    // of the source that were closed
+    // asGiven: the time each of them was given at, for a message, counted from the cut as the others are
+    void takePlacedChapters(std::vector<double>& times, std::vector<double>& asGiven) const
+    {
+        if (m_givenChapters.empty() || m_pauses.empty())
+            return;
+        times = m_placedChapters;
+        asGiven = m_placedAsGiven;
+    }
     void setChapterInfo(const std::vector<AVChapter>& info) { m_chapterInfo = info; }
 
     void setCutStart(const int64_t value) { m_cutStart = value; }
@@ -140,6 +150,11 @@ class MuxerManager final
     // pictures: those of its track of the output
     [[nodiscard]] ScanChecks::Source pictureSource(const StreamInfo& si, const ScanChecks::Pictures& pictures) const;
     void warnFrameRate(const std::map<int, ScanChecks::Pictures>& pictures) const;
+    static const AbstractDemuxer::SourceTimes* sourceTimes(const StreamInfo& si, std::vector<std::string>& files);
+    static bool isMoved(const StreamInfo& si);
+    static std::vector<int64_t> placesInFile(const AbstractDemuxer::SourceTimes& source, size_t begin, size_t end,
+                                             const std::vector<AbstractDemuxer::SourceTimes::Closed>& pauses);
+    void reportClosedPause() const;
     // The value of --disc-size in bytes: a name (bd25, bd50, bd100, bd128), bytes with an optional unit, or sectors
     // of 2048 bytes with an s behind them. 0 when the text is none of these.
     static int64_t parseDiscSize(const std::string& raw);
@@ -179,7 +194,15 @@ class MuxerManager final
 
    private:
     void preinitMux(const std::string& outFileName, FileFactory* fileFactory);
-    void writeChapterFile(const std::string& outDirName);
+    void writeChapterFile(const std::string& outDirName, bool again = false);
+    void cutChapters(std::vector<double>& times, std::vector<AVChapter>& info);
+    void takeChapters();
+    void followPauses();
+    [[nodiscard]] ClosedPauses closedPauses() const;
+    [[nodiscard]] const AbstractDemuxer::SourceTimes* pausedSource(const StreamInfo*& track) const;
+    [[nodiscard]] int64_t shownFrom(const StreamInfo& track) const;
+    [[nodiscard]] int64_t startsAfter(const StreamInfo& track) const;
+    [[nodiscard]] int64_t chaptersFrom(const StreamInfo& track) const;
     // The source's chapters on the output's timeline: only those inside a --cut-start/--cut-end, moved by the start.
     // Read once and kept: the disc path asks before the mux as well, and reading a join's chapters opens every part.
     std::vector<AVChapter> sourceChapters();
@@ -216,6 +239,16 @@ class MuxerManager final
    private:
     std::vector<double> m_chapters;        // chapter start times in seconds, applied once the muxer exists
     std::vector<AVChapter> m_chapterInfo;  // the same chapters with their names, when known
+    std::vector<double> m_placedChapters;  // the next, moved by the closed pauses and by the cut
+    std::vector<double> m_placedAsGiven;   // the same ones without the pauses
+    std::vector<double> m_givenChapters;   // --custom-chapters or --chapters-file, on the source's timeline
+    std::vector<AVChapter> m_givenChapterInfo;               // the names of the second
+    std::optional<std::vector<AVChapter>> m_storedChapters;  // of the source, as they are stored
+    std::string m_chaptersPastEnd;                           // what is said of those at or after the end of the cut
+    std::map<int, int64_t> m_shownFrom;  // per track, the earliest time of its packets, before a cut
+    int64_t m_outputStart = INT64_MIN;   // MatroskaMuxer::outputStart when the pauses were looked for
+    ClosedPauses m_pauses;               // of the source, as far as they are known
+    uint32_t m_pausesNoted = 0;          // AbstractDemuxer::closedNoted when they were looked for
     std::unique_ptr<AbstractMuxer> m_mainMuxer;
     bool m_keepEditions = false;  // --keep-editions
     std::unique_ptr<AbstractMuxer> m_subMuxer;
