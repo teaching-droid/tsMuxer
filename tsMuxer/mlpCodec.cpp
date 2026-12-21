@@ -2,40 +2,69 @@
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "mlpCodec.h"
 
-#include "bitStream.h"
-#include "pgsStreamReader.h"
+#include <cstddef>
+
 #include "vod_common.h"
 
 namespace
 {
-constexpr uint8_t thd_chancount[13] = {
-    //  LR    C   LFE  LRs LRvh  LRc LRrs  Cs   Ts  LRsd  LRw  Cvh  LFE2
-    2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1};
+constexpr uint8_t TYPE_TRUEHD = 0xBA;
+constexpr uint8_t TYPE_MLP = 0xBB;
+constexpr unsigned SIGNATURE = 0xB752;
+constexpr int MAX_CHANNELS_8CH = 8;
+constexpr int MAX_CHANNELS_6CH = 6;
+constexpr int MAX_SUBSTREAMS = 4;
+constexpr int BITS_8CH_ASSIGNMENT = 13;
+constexpr int BITS_6CH_ASSIGNMENT = 5;
 
-uint8_t numChannels6(const uint8_t chanmap)
+// Number of channels that each assignment bit stands for, least significant bit first.
+constexpr uint8_t ASSIGNMENT_WEIGHTS[BITS_8CH_ASSIGNMENT] = {2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1};
+
+// Number of channels for each MLP arrangement code. Codes without an arrangement give 0.
+constexpr uint8_t MLP_CHANNELS[32] = {1, 2, 3, 4, 3, 4, 5, 3, 4, 5, 4, 5, 6, 4, 5, 4,
+                                      5, 6, 5, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+// Number of bytes in [start, end). A null pointer or an end before the start counts as no data.
+ptrdiff_t bytesLeft(const uint8_t* start, const uint8_t* end)
 {
-    uint8_t channels = 0;
-    for (int i = 0; i < 5; i++) channels += thd_chancount[i] * ((chanmap >> i) & 1);
-    return channels;
+    if (start == nullptr || end == nullptr || end <= start)
+        return 0;
+    return end - start;
 }
 
-uint8_t numChannels8(const uint16_t chanmap)
+bool isMajorSync(const uint8_t* unit) { return unit[4] == 0xF8 && unit[5] == 0x72 && unit[6] == 0x6F; }
+
+unsigned read16(const uint8_t* p) { return (static_cast<unsigned>(p[0]) << 8) | p[1]; }
+
+uint32_t read32(const uint8_t* p) { return (static_cast<uint32_t>(read16(p)) << 16) | read16(p + 2); }
+
+int countChannels(const unsigned assignment, const int bits)
 {
-    uint8_t channels = 0;
-    for (int i = 0; i < 13; i++) channels += thd_chancount[i] * ((chanmap >> i) & 1);
-    return channels;
+    int count = 0;
+    for (int i = 0; i < bits; ++i)
+    {
+        if ((assignment >> i) & 1)
+            count += ASSIGNMENT_WEIGHTS[i];
+    }
+    return count;
 }
 }  // namespace
 
-static constexpr int HD_SYNC_WORD = 0xf8726f;
-
-static constexpr uint8_t mlp_channels[32] = {1, 2, 3, 4, 3, 4, 5, 3, 4, 5, 4, 5, 6, 4, 5, 4,
-                                             5, 6, 5, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-
-// returns 48/96/192/44.1/88.2/176.4 kHz, or 0 on error
-int MLPCodec::mlp_samplerate(const int ratebits)
+uint8_t* TrueHdHeader::findUnit(uint8_t* start, const uint8_t* end)
 {
-    switch (ratebits)
+    for (ptrdiff_t left = bytesLeft(start, end); left >= TRUEHD_SHORT_HEADER_SIZE; --left, ++start)
+    {
+        if (isMajorSync(start))
+            return start;
+    }
+    return nullptr;
+}
+
+int TrueHdHeader::unitLength(const uint8_t* unit) { return static_cast<int>(read16(unit) & 0x0FFF) * 2; }
+
+int TrueHdHeader::sampleRateFromCode(const int code)
+{
+    switch (code)
     {
     case 0:
         return 48000;
@@ -54,52 +83,95 @@ int MLPCodec::mlp_samplerate(const int ratebits)
     }
 }
 
-// (0 while the rate is not known yet: a reader can ask before its first frame, SimplePacketizerReader::applyTimeGaps)
-uint64_t MLPCodec::getFrameDuration() const
+bool TrueHdHeader::checkUnit(uint8_t* unit, uint8_t* end)
 {
-    return m_samplerate > 0 ? INTERNAL_PTS_FREQ * m_samples / m_samplerate : 0;
-}
-
-// returns frame position starting with sync_word 0xf8726f
-uint8_t* MLPCodec::findFrame(uint8_t* buffer, const uint8_t* end)
-{
-    uint8_t* curBuf = buffer;
-    // curBuf[4..6] is read below, so stop 7 bytes short of end rather than at end.
-    while (curBuf + 7 <= end)
-    {
-        if (curBuf[4] == 0xf8 && curBuf[5] == 0x72 && curBuf[6] == 0x6f)
-            return curBuf;
-        curBuf++;
-    }
-    return nullptr;
-}
-
-int MLPCodec::getFrameSize(const uint8_t* buffer) { return ((buffer[0] & 0x0f) << 9) + (buffer[1] << 1); }
-
-bool MLPCodec::isMinorSync(const uint8_t* buffer, uint8_t* end) const
-{
-    /* The first nibble of a frame is a parity check of the 4-byte
-       access unit header and all the 2- or 4-byte substream headers. */
-    if (m_substreams == 0)
+    if (bytesLeft(unit, end) < TRUEHD_FULL_HEADER_SIZE)
         return false;
-    uint8_t parity_bits = 0;
-    int p = 0;
-    for (int i = -1; i < m_substreams; i++)
+
+    if (!isMajorSync(unit))
+        return checkMinorSyncParity(unit, end);
+
+    const uint8_t type = unit[7];
+    if (type != TYPE_TRUEHD && type != TYPE_MLP)
+        return false;
+
+    const bool isTrueHd = type == TYPE_TRUEHD;
+    subType = isTrueHd ? TrueHdSubType::TrueHD : TrueHdSubType::MLP;
+
+    // TrueHD: rate code 4, multichannel type 2, unused 6, 6-channel assignment 5, unused 2, 8-channel assignment 13.
+    // MLP: unused 8, rate code 4, unused 15, channel arrangement 5.
+    const uint32_t format = read32(unit + 8);
+    const int rateCode = static_cast<int>((format >> (isTrueHd ? 28 : 20)) & 0x0F);
+    sampleRate = sampleRateFromCode(rateCode);
+    if (sampleRate == 0)
+        return false;
+
+    if (isTrueHd)
     {
-        if (end - buffer < p + 2)  // a count from a refused major sync can reach past the data
+        if (((format >> 26) & 0x03) != 0)
             return false;
-        parity_bits ^= buffer[p++];
-        parity_bits ^= buffer[p++];
-        // dynamic_range_control data if extra_substream_word flag
-        if (i < 0 || buffer[p - 2] & 0x80)
+
+        const unsigned assignment6 = (format >> 15) & 0x1F;
+        const unsigned assignment8 = format & 0x1FFF;
+        const bool use8 = assignment8 != 0;
+        const int count =
+            use8 ? countChannels(assignment8, BITS_8CH_ASSIGNMENT) : countChannels(assignment6, BITS_6CH_ASSIGNMENT);
+        channels = static_cast<uint8_t>(count);
+        if (count > (use8 ? MAX_CHANNELS_8CH : MAX_CHANNELS_6CH))
+            return false;
+    }
+    else
+    {
+        channels = MLP_CHANNELS[format & 0x1F];
+    }
+
+    samplesPerUnit = 40 << (rateCode & 0x07);
+
+    if (read16(unit + 12) != SIGNATURE)
+        return false;
+
+    // The peak data rate is in 1/16 bit per sample. The product is kept to 32 bits and then taken as signed, so a
+    // large peak value at a high sample rate wraps. The shift rounds down, also for a negative value.
+    const uint32_t peakRate = read16(unit + 18) & 0x7FFF;
+    const uint32_t scaledRate = peakRate * static_cast<uint32_t>(sampleRate) + 8;
+    bitRate = static_cast<int32_t>(scaledRate) >> 4;
+
+    substreamCount = static_cast<uint8_t>(unit[20] >> 4);
+    return substreamCount <= MAX_SUBSTREAMS;
+}
+
+bool TrueHdHeader::checkMinorSyncParity(const uint8_t* unit, uint8_t* end) const
+{
+    if (substreamCount == 0)
+        return false;
+
+    const ptrdiff_t size = bytesLeft(unit, end);
+    ptrdiff_t pos = 4;
+    if (size < pos)
+        return false;
+
+    unsigned parity = read16(unit) ^ read16(unit + 2);
+    for (int i = 0; i < substreamCount; ++i)
+    {
+        if (size - pos < 2)
+            return false;
+        // The top bit of a directory entry says that two more bytes follow.
+        const bool isLongEntry = (unit[pos] & 0x80) != 0;
+        parity ^= read16(unit + pos);
+        pos += 2;
+
+        if (isLongEntry)
         {
-            if (end - buffer < p + 2)
+            if (size - pos < 2)
                 return false;
-            parity_bits ^= buffer[p++];
-            parity_bits ^= buffer[p++];
+            parity ^= read16(unit + pos);
+            pos += 2;
         }
     }
-    return ((parity_bits >> 4) ^ (parity_bits & 0xF)) == 0xF;
+
+    // Fold the two byte columns into one byte, then compare its two halves.
+    parity ^= parity >> 8;
+    return ((parity ^ (parity >> 4)) & 0x0F) == 0x0F;
 }
 
 // ** A WALK OVER THE UNITS TAKES THE SUBSTREAMS FROM THE MAJOR SYNCS IT PASSES. ** The parity of a minor sync covers
@@ -108,111 +180,47 @@ bool MLPCodec::isMinorSync(const uint8_t* buffer, uint8_t* end) const
 // holds. The reader of TrueHD with its AC-3 core holds the count of the first major sync of the job, which can be that
 // of an earlier file of a join: such a count is not trusted, and where it does not fit, a count that fits the unit
 // and the one behind it is taken instead. Where none fits, no unit begins there (0).
-int64_t MLPCodec::walkUnit(const uint8_t* const buffer, const uint8_t* const end, const uint8_t known,
-                           const bool trusted)
+int64_t TrueHdHeader::walkUnit(const uint8_t* const buffer, const uint8_t* const end, const uint8_t known,
+                               const bool trusted)
 {
-    const int len = getFrameSize(buffer);
+    const int len = unitLength(buffer);
     if (len < 8)
         return 0;
     if (buffer[4] == 0xF8 && buffer[5] == 0x72 && buffer[6] == 0x6F && (buffer[7] == 0xBA || buffer[7] == 0xBB))
     {
-        MLPCodec sync;
-        if (sync.decodeFrame(const_cast<uint8_t*>(buffer), const_cast<uint8_t*>(end)))
+        TrueHdHeader sync;
+        if (sync.checkUnit(const_cast<uint8_t*>(buffer), const_cast<uint8_t*>(end)))
             *this = sync;
         return len;
     }
-    MLPCodec check;
-    check.m_substreams = m_substreams != 0 ? m_substreams : known;
-    if (check.m_substreams == 0)
+    TrueHdHeader check;
+    check.substreamCount = substreamCount != 0 ? substreamCount : known;
+    if (check.substreamCount == 0)
         return -1;
-    if (check.isMinorSync(buffer, const_cast<uint8_t*>(end)))
+    if (check.checkMinorSyncParity(buffer, const_cast<uint8_t*>(end)))
         return len;
     if (trusted)
         return 0;
     const uint8_t* const next = buffer + len;
     for (uint8_t count = 1; count <= 4; ++count)
     {
-        check.m_substreams = count;
-        if (count == m_substreams || count == known || !check.isMinorSync(buffer, const_cast<uint8_t*>(end)) ||
-            end - next < MLP_FULL_HEADER_LEN)
+        check.substreamCount = count;
+        if (count == substreamCount || count == known ||
+            !check.checkMinorSyncParity(buffer, const_cast<uint8_t*>(end)) || end - next < TRUEHD_FULL_HEADER_SIZE)
             continue;
         if ((next[0] == 0x0B && next[1] == 0x77) || (next[4] == 0xF8 && next[5] == 0x72 && next[6] == 0x6F) ||
-            check.isMinorSync(next, const_cast<uint8_t*>(end)))
+            check.checkMinorSyncParity(next, const_cast<uint8_t*>(end)))
         {
-            m_substreams = count;
+            substreamCount = count;
             return len;
         }
     }
     return 0;
 }
 
-// returns true if TrueHD or MLP frame, false on error
-bool MLPCodec::decodeFrame(uint8_t* buffer, uint8_t* end)
+uint64_t TrueHdHeader::unitDuration() const
 {
-    if (end - buffer < MLP_FULL_HEADER_LEN)
-        return false;
-    BitStreamReader reader{};
-    reader.setBuffer(buffer + 4, end);
-    if (reader.getBits(24) != HD_SYNC_WORD) /* Sync words */
-        return isMinorSync(buffer, end);
-
-    uint8_t ratebits;
-    const auto stream_type = reader.getBits<uint8_t>(8);
-
-    if (stream_type == 0xbb)  // MLP
-    {
-        m_subType = MlpSubType::stMLP;
-        reader.skipBits(8);  // group1_bits, group2_bits
-        ratebits = reader.getBits<uint8_t>(4);
-        m_samplerate = mlp_samplerate(ratebits);
-        if (m_samplerate == 0)
-            return false;
-        reader.skipBits(4);  // group2_samplerate
-        reader.skipBits(11);
-        m_channels = mlp_channels[reader.getBits(5)];
-    }
-    else if (stream_type == 0xba)  // True-HD
-    {
-        m_subType = MlpSubType::stTRUEHD;
-        ratebits = reader.getBits<uint8_t>(4);  // audio_sampling_frequency
-        m_samplerate = mlp_samplerate(ratebits);
-        if (m_samplerate == 0)
-            return false;
-        if (reader.getBits(2) > 0)  // 6/8ch_multichannel_type: 0 = standard loudspeaker layout
-            return false;
-        reader.skipBits(6);  // reserved, 2ch_presentation_channel_modifier, 6ch_presentation_channel_modifier
-        const auto channel_assign_6 = reader.getBits<uint8_t>(5);    // 6ch_presentation_channel_assignment
-        reader.skipBits(2);                                          // 8ch_presentation_channel_modifier
-        const auto channel_assign_8 = reader.getBits<uint16_t>(13);  // 8ch_presentation_channel_assignment
-
-        if (channel_assign_8 > 0)
-        {
-            m_channels = numChannels8(channel_assign_8);
-            if (m_channels > 8)
-                return false;
-        }
-        else
-        {
-            m_channels = numChannels6(channel_assign_6);
-            if (m_channels > 6)
-                return false;
-        }
-    }
-    else
-        return false;
-
-    m_samples = 40 << (ratebits & 7);
-    if (reader.getBits(16) != 0xB752)  // signature
-        return false;
-    reader.skipBits(32);  // flags, reserved
-    reader.skipBit();     // is_vbr
-    m_bitrate =
-        (reader.getBits<uint16_t>(15) /* peak_data_rate */ * m_samplerate + 8) >> 4;  // + 8 is for rounding to nearest
-    m_substreams = reader.getBits<uint8_t>(4);
-    // isMinorSync walks 4 + 4 * m_substreams bytes. The field is 4 bits wide, so a corrupt major
-    // sync could claim 15 and send it 64 bytes into a buffer only guaranteed to hold
-    // MLP_FULL_HEADER_LEN. Blu-ray TrueHD uses at most 4 substreams.
-    if (m_substreams > 4)
-        return false;
-    return true;
+    if (sampleRate <= 0)
+        return 0;
+    return static_cast<uint64_t>(INTERNAL_PTS_FREQ * samplesPerUnit / sampleRate);
 }

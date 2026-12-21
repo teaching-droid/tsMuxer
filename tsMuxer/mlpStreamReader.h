@@ -7,13 +7,13 @@
 #include "mlpCodec.h"
 #include "simplePacketizerReader.h"
 
-class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
+class MLPStreamReader : public SimplePacketizerReader, public TrueHdHeader
 {
    public:
     MLPStreamReader() { m_totalTHDSamples = 0; }
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override;
-    int getFreq() override { return m_samplerate; }
-    uint8_t getChannels() override { return m_channels; }
+    int getFreq() override { return sampleRate; }
+    uint8_t getChannels() override { return channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
     void fillDiscoveryData(StreamDiscoveryData& data) override;
     void setBuffer(uint8_t* data, uint32_t dataLen, bool lastBlock = false) override;
@@ -22,9 +22,9 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
     int getHeaderLen() override;
     int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
     [[nodiscard]] int64_t unitLength(const uint8_t* p, const uint8_t* end) const override;
-    void unitWalkStart() const override { m_walkSync = MLPCodec(); }
+    void unitWalkStart() const override { m_walkSync = TrueHdHeader(); }
     uint8_t* findFrame(uint8_t* buff, uint8_t* end) override;
-    double getFrameDuration() override { return static_cast<double>(MLPCodec::getFrameDuration()); }
+    double getFrameDuration() override { return static_cast<double>(TrueHdHeader::unitDuration()); }
     const CodecInfo& getCodecInfo() override { return mlpCodecInfo; }
     const std::string getStreamInfo() override;
 
@@ -53,7 +53,7 @@ class MLPStreamReader : public SimplePacketizerReader, public MLPCodec
    private:
     int decodeUnit(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes);
     // The last major sync the walk over the units passed (unitLength)
-    mutable MLPCodec m_walkSync;
+    mutable TrueHdHeader m_walkSync;
 };
 
 #endif

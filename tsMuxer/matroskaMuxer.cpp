@@ -2294,7 +2294,7 @@ void MatroskaMuxer::refreshTrackFromReader(MkvTrackInfo& track)
         m2v && track.matroskaCodecID == kCodecV_MPEG2 && m2v->isMpeg1())
         track.matroskaCodecID = kCodecV_MPEG1;
     if (const auto mlp = dynamic_cast<MLPStreamReader*>(track.codecReader);
-        mlp && track.matroskaCodecID == kCodecA_TRUEHD && mlp->m_subType == MlpSubType::stMLP)
+        mlp && track.matroskaCodecID == kCodecA_TRUEHD && mlp->subType == TrueHdSubType::MLP)
         track.matroskaCodecID = kCodecA_MLP;
     if (const auto dts = dynamic_cast<DTSStreamReader*>(track.codecReader);
         dts && track.matroskaCodecID == kCodecA_DTS &&

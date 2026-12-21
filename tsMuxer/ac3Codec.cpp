@@ -525,7 +525,7 @@ int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)
             {
                 if (end - trueHDData < 21)
                     return NOT_ENOUGH_BUFFER;
-                m_true_hd_mode = mlp.decodeFrame(trueHDData, trueHDData + 21);
+                m_true_hd_mode = mlp.checkUnit(trueHDData, trueHDData + 21);
             }
             else if (rez > 0 && !hasAc3Sync(trueHDData))
                 m_true_hd_mode = trueHDMajorSyncAhead(trueHDData, end);
@@ -556,7 +556,7 @@ int AC3Codec::decodeFrame(uint8_t* buf, uint8_t* end, int& skipBytes)
                 return NOT_ENOUGH_BUFFER;
             if (!m_true_hd_mode)
             {
-                m_true_hd_mode = mlp.decodeFrame(trueHDData, trueHDData + trueHDFrameLen);
+                m_true_hd_mode = mlp.checkUnit(trueHDData, trueHDData + trueHDFrameLen);
             }
             uint8_t* nextFrame = trueHDData + trueHDFrameLen;
 
@@ -648,8 +648,8 @@ bool AC3Codec::trueHDMajorSyncAhead(const uint8_t* p, const uint8_t* end)
         if (unitLen < 8 || unitLen > end - p)
             return false;
         if (hasMajorSync(p + 4))
-            return unitLen >= MLP_FULL_HEADER_LEN &&
-                   mlp.decodeFrame(const_cast<uint8_t*>(p), const_cast<uint8_t*>(p) + unitLen);
+            return unitLen >= TRUEHD_FULL_HEADER_SIZE &&
+                   mlp.checkUnit(const_cast<uint8_t*>(p), const_cast<uint8_t*>(p) + unitLen);
         p += unitLen;
     }
     return false;
@@ -907,10 +907,10 @@ const std::string AC3Codec::getStreamInfo()
 {
     std::ostringstream str;
     std::string hd_type;
-    if (mlp.m_subType == MlpSubType::stTRUEHD)
+    if (mlp.subType == TrueHdSubType::TrueHD)
         hd_type = "TRUE-HD";
     else
-        hd_type = (mlp.m_subType == MlpSubType::stMLP) ? "MLP" : "UNKNOWN";
+        hd_type = (mlp.subType == TrueHdSubType::MLP) ? "MLP" : "UNKNOWN";
 
     if (m_true_hd_mode)
     {
@@ -918,13 +918,13 @@ const std::string AC3Codec::getStreamInfo()
             str << "E";
         str << "AC3 core + ";
         str << hd_type;
-        if (mlp.m_substreams == 4)
+        if (mlp.substreamCount == 4)
             str << " + ATMOS";
         str << ". ";
 
-        str << "Peak bitrate: " << mlp.m_bitrate / 1000 << "Kbps (core " << m_bit_rate / 1000 << "Kbps) ";
-        str << "Sample Rate: " << mlp.m_samplerate / 1000 << "KHz ";
-        if (m_sample_rate != mlp.m_samplerate)
+        str << "Peak bitrate: " << mlp.bitRate / 1000 << "Kbps (core " << m_bit_rate / 1000 << "Kbps) ";
+        str << "Sample Rate: " << mlp.sampleRate / 1000 << "KHz ";
+        if (m_sample_rate != mlp.sampleRate)
             str << " (core " << m_sample_rate / 1000 << "Khz) ";
     }
     else
@@ -953,8 +953,8 @@ const std::string AC3Codec::getStreamInfo()
     int channels = m_channels;
     if (m_extChannelsExists)
         channels += 2;
-    if (mlp.m_channels)
-        channels = mlp.m_channels;
+    if (mlp.channels)
+        channels = mlp.channels;
 
     if (m_lfeon)
         str << channels - 1 << ".1";

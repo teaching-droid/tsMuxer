@@ -37,7 +37,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
         if (m_downconvertToAC3)
             return m_sample_rate;
 
-        return mlp.m_subType == MlpSubType::stUnknown ? m_sample_rate : mlp.m_samplerate;
+        return mlp.subType == TrueHdSubType::Unknown ? m_sample_rate : mlp.sampleRate;
     }
     uint8_t getChannels() override { return m_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
@@ -94,7 +94,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // the last block came, and its chain of tags is not cut off yet (readPacket)
     bool m_cutTagsPending = false;
     // The last major sync the walk over the units passed (unitLength)
-    mutable MLPCodec m_walkSync;
+    mutable TrueHdHeader m_walkSync;
     // Find the lossless substream on THIS reader. Only runs for a track the discovery phase already
     // identified as TrueHD, and only once.
     void probeTrueHD();
@@ -122,7 +122,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     int getHeaderLen() override { return AC3Codec::getHeaderLen(); }
     int decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, int& skipBeforeBytes) override;
     [[nodiscard]] int64_t unitLength(const uint8_t* p, const uint8_t* end) const override;
-    void unitWalkStart() const override { m_walkSync = MLPCodec(); }
+    void unitWalkStart() const override { m_walkSync = TrueHdHeader(); }
     // A frame that failed its check sum and is kept (AC3Codec::keepDamagedFrame), at the place at in the data of the
     // track: a warning for the first, a line for each after it, as for a frame left out. A frame is decoded more than
     // once (at a sync and again to send it, and again after more data came), so it is counted by its place.

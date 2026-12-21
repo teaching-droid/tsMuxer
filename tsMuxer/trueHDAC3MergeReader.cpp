@@ -167,13 +167,13 @@ void TrueHDAC3MergeReader::extractAc3FramesFromAccum()
 // unit when the rate of the TrueHD is not known before.
 void TrueHDAC3MergeReader::checkCoreRate(const int coreRate)
 {
-    if (m_coreRateChecked || coreRate <= 0 || m_samplerate <= 0)
+    if (m_coreRateChecked || coreRate <= 0 || sampleRate <= 0)
         return;
     m_coreRateChecked = true;
-    if (m_samplerate % 48000 == 0 && coreRate != 48000)
+    if (sampleRate % 48000 == 0 && coreRate != 48000)
         THROW(ERR_INVALID_CODEC_FORMAT, (m_mergeAc3Pid ? "merge-ac3-track" : "merge-ac3-file")
                                             << ": the AC-3 has a sample rate of " << coreRate
-                                            << " Hz, so it cannot be the core of TrueHD at " << m_samplerate
+                                            << " Hz, so it cannot be the core of TrueHD at " << sampleRate
                                             << " Hz: the core is the same audio at 48 kHz, which a player that does "
                                                "not decode TrueHD plays. Use an AC-3 at 48 kHz (transcode with "
                                                "ffmpeg -ar 48000 -c:a ac3).")
@@ -274,8 +274,9 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
             avPacket.payload = nullptr;
             avPacket.payloadSize = 0;
             avPacket.shownDuration = 0;
-            avPacket.decodeTime = avPacket.presentTime = m_samplerate ? samplesToInternal(m_totalTHDSamples, m_samplerate)
-                                                       : static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
+            avPacket.decodeTime = avPacket.presentTime =
+                sampleRate ? samplesToInternal(m_totalTHDSamples, sampleRate)
+                           : static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
             return AbstractStreamReader::NEED_MORE_DATA;
         }
 
@@ -290,14 +291,14 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
             return rez;
         checkCoreRate(m_ac3CoreSampleRate);
 
-        if (m_samplerate)
-            avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, m_samplerate);
+        if (sampleRate)
+            avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, sampleRate);
 
-        m_totalTHDSamples += m_samples;
+        m_totalTHDSamples += samplesPerUnit;
         if (m_coreDelayLeft > 0)
         {
-            if (m_samplerate > 0)
-                m_coreDelayLeft -= samplesToInternal(m_samples, m_samplerate);
+            if (sampleRate > 0)
+                m_coreDelayLeft -= samplesToInternal(samplesPerUnit, sampleRate);
             if (m_coreDelayLeft <= 0)
                 m_thdDemuxWaitAc3 = true;
             return 0;
@@ -308,9 +309,9 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
         // too soon, every core frame went out in the first half or quarter of the title and none
         // after. Each side is scaled by the other's rate, so with equal rates the decisions are
         // exactly the ones the sample count made.
-        const int64_t thdRate = m_samplerate > 0 ? m_samplerate : 1;
+        const int64_t thdRate = sampleRate > 0 ? sampleRate : 1;
         const int64_t coreRate = m_ac3CoreSampleRate > 0 ? m_ac3CoreSampleRate : thdRate;
-        m_demuxedTHDTimeForAc3 += static_cast<int64_t>(m_samples) * coreRate;
+        m_demuxedTHDTimeForAc3 += static_cast<int64_t>(samplesPerUnit) * coreRate;
         const int64_t coreFrameTime = static_cast<int64_t>(m_ac3SamplesPerSyncFrame) * thdRate;
         // Trigger AC3 wait when we have enough TrueHD samples and AC3 frames available.
         // A frame held in the delayed buffer counts as available. Priority 4 above keeps exactly
@@ -348,8 +349,8 @@ int TrueHDAC3MergeReader::flushPacket(MediaPacket& avPacket)
     if (rez > 0)
     {
         if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA))
-            if (m_samplerate)
-                avPacket.presentTime = avPacket.decodeTime = samplesToInternal(m_totalTHDSamples, m_samplerate);
+            if (sampleRate)
+                avPacket.presentTime = avPacket.decodeTime = samplesToInternal(m_totalTHDSamples, sampleRate);
     }
     return rez;
 }
@@ -384,7 +385,7 @@ void TrueHDAC3MergeReader::reportCoreCoverage()
     // the ones that work, reported a missing core from that reader's destructor. Measured: the
     // discovery instance ends with readBytes 0, and the muxing instance with 5,343,300 on a merge
     // that worked and 4,230,468 on one whose AC-3 source gave nothing.
-    if (m_samplerate <= 0 || m_readBytes == 0)
+    if (sampleRate <= 0 || m_readBytes == 0)
         return;
 
     // ** NO CORE AT ALL WAS THE ONE OUTCOME THIS SAID NOTHING ABOUT. **
@@ -407,7 +408,7 @@ void TrueHDAC3MergeReader::reportCoreCoverage()
         return;
     }
 
-    const double losslessSec = static_cast<double>(m_totalTHDSamples) / m_samplerate;
+    const double losslessSec = static_cast<double>(m_totalTHDSamples) / sampleRate;
     const double coreSec = static_cast<double>(m_nextAc3Time) / INTERNAL_PTS_FREQ;
     const double coreFrameSec =
         static_cast<double>(m_nextAc3Time - m_coreStart) / INTERNAL_PTS_FREQ / m_ac3FramesEmitted;

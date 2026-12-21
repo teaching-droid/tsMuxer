@@ -169,7 +169,7 @@ class AC3Codec
     // Counts a frame of the substream key for the probe; false once the probe has ended
     bool countAtmosFrame(int key);
 
-    MLPCodec mlp;
+    TrueHdHeader mlp;
 
     int m_samples;
 

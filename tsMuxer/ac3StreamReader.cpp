@@ -224,14 +224,14 @@ bool AC3StreamReader::goodFrameInside(uint8_t* frame, uint8_t* end)
 
 // TrueHD with its AC-3 core: the length of the AC-3 frame or the TrueHD unit that begins at p, where its header is
 // whole and good, as MLPStreamReader::unitLength reads it; 0 where none begins there, and for AC-3 alone; -1 where
-// the walk cannot tell a unit (MLPCodec::walkUnit)
+// the walk cannot tell a unit (TrueHdHeader::walkUnit)
 int64_t AC3StreamReader::unitLength(const uint8_t* const p, const uint8_t* const end) const
 {
-    if (!m_true_hd_mode || end - p < MLP_FULL_HEADER_LEN)
+    if (!m_true_hd_mode || end - p < TRUEHD_FULL_HEADER_SIZE)
         return 0;
     if (p[0] == 0x0B && p[1] == 0x77)
         return frameSizeAt(p, end);
-    return m_walkSync.walkUnit(p, end, mlp.m_substreams, false);
+    return m_walkSync.walkUnit(p, end, mlp.substreamCount, false);
 }
 
 // ** A FALSE SIZE AT THE END OF THE TRACK. ** A header that claims more bytes than the data holds gives
@@ -304,7 +304,7 @@ void AC3StreamReader::findTrueHDMajorSync()
 {
     for (uint8_t* p = m_buffer + 4; !m_true_hd_mode && p + 4 <= m_bufEnd; ++p)
         if (p[0] == 0xF8 && p[1] == 0x72 && p[2] == 0x6F && p[3] == 0xBA)
-            m_true_hd_mode = mlp.decodeFrame(p - 4, m_bufEnd);
+            m_true_hd_mode = mlp.checkUnit(p - 4, m_bufEnd);
 }
 
 void AC3StreamReader::noteDamagedFrame(const int64_t at)
@@ -570,7 +570,7 @@ uint8_t* AC3StreamReader::findFrame(uint8_t* buff, uint8_t* end)
             m_leadUnits = units;
             break;
         }
-        const int len = MLPCodec::getFrameSize(p);
+        const int len = TrueHdHeader::unitLength(p);
         if (len < 4)
             break;
         p += len;
@@ -586,10 +586,10 @@ void AC3StreamReader::applyLeadUnits()
     if (m_leadApplied)
         return;
     m_leadApplied = true;
-    if (m_leadUnits <= 0 || mlp.m_samples <= 0 || mlp.m_samplerate <= 0)
+    if (m_leadUnits <= 0 || mlp.samplesPerUnit <= 0 || mlp.sampleRate <= 0)
         return;
-    const int64_t samples = static_cast<int64_t>(m_leadUnits) * mlp.m_samples;
-    const int64_t lead = samplesToInternal(samples, mlp.m_samplerate);
+    const int64_t samples = static_cast<int64_t>(m_leadUnits) * mlp.samplesPerUnit;
+    const int64_t lead = samplesToInternal(samples, mlp.sampleRate);
     if (m_downconvertToAC3)
         m_curPts += static_cast<double>(lead);
     else
@@ -601,7 +601,7 @@ void AC3StreamReader::applyLeadUnits()
            getCodecInfo().displayName << " stream (track " << m_streamIndex << "): it begins with " << m_leadUnits
                                       << " TrueHD access units in front of its first AC-3 core frame, which are left "
                                          "out; the audio after them keeps its time ("
-                                      << samples * 1000 / mlp.m_samplerate << " ms from the start of the track).");
+                                      << samples * 1000 / mlp.sampleRate << " ms from the start of the track).");
 }
 
 // A dependent E-AC-3 frame belongs to the independent frame before it: together they are one
@@ -777,9 +777,9 @@ int AC3StreamReader::flushPacket(MediaPacket& avPacket)
             avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_nextAc3Time += m_frameDuration;
         }
-        else if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA) && mlp.m_samplerate)
+        else if (!(avPacket.packetFlags & MediaPacket::PRIORITY_DATA) && mlp.sampleRate)
             avPacket.presentTime = avPacket.decodeTime =
-                samplesToInternal(m_totalTHDSamples, mlp.m_samplerate);  // replace time to a next HD packet
+                samplesToInternal(m_totalTHDSamples, mlp.sampleRate);  // replace time to a next HD packet
     }
     return rez;
 }
@@ -826,9 +826,9 @@ bool AC3StreamReader::coreOverlapped()
     {
         // the first core frame of the clip after a seamless join: how far the core is ahead of the access units
         m_coreJoinPending = false;
-        if (mlp.m_samplerate)
+        if (mlp.sampleRate)
             m_coreMplsOffset = static_cast<double>(m_nextAc3Time) -
-                               static_cast<double>(samplesToInternal(m_totalTHDSamples, mlp.m_samplerate));
+                               static_cast<double>(samplesToInternal(m_totalTHDSamples, mlp.sampleRate));
     }
     if (m_coreMplsOffset > frame / 2.0)
     {
@@ -900,18 +900,18 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
         }
         else
         {
-            while (mlp.m_samplerate && !m_unitGaps.empty() &&
-                   (static_cast<double>(m_totalTHDSamples) + mlp.m_samples / 2.0) * 1e9 / mlp.m_samplerate >=
+            while (mlp.sampleRate && !m_unitGaps.empty() &&
+                   (static_cast<double>(m_totalTHDSamples) + mlp.samplesPerUnit / 2.0) * 1e9 / mlp.sampleRate >=
                        static_cast<double>(m_unitGaps.front().first))
             {
-                m_totalTHDSamples += llround(static_cast<double>(m_unitGaps.front().second) * mlp.m_samplerate / 1e9);
+                m_totalTHDSamples += llround(static_cast<double>(m_unitGaps.front().second) * mlp.sampleRate / 1e9);
                 m_unitGaps.erase(m_unitGaps.begin());
             }
             // thg packet
             // The plain TrueHD reader and the merge reader had the same overflow after two and a half hours at
             // 192 kHz; the conversion is shared now. A rate of 0 means no major sync was decoded yet.
-            if (mlp.m_samplerate)
-                avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, mlp.m_samplerate);
+            if (mlp.sampleRate)
+                avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, mlp.sampleRate);
 
             // ** A LATER FILE OF ANOTHER RATE IS SAID. ** The header of the TrueHD (mlp) is read once, and its rate
             // stays the rate of the track: the Decoding line, the descriptor and the clip information give it, as
@@ -919,12 +919,12 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
             // lasts 1/1200 s at each. But a later file of a join at another rate (48 kHz behind 96 or 192 kHz) went on
             // without the warning the other sounds give (SimplePacketizerReader::sayLaterFreq), as the rate of the
             // frames read is the rate of the AC-3 core. The rate of each major sync is read for it.
-            MLPCodec unit;
-            if (mlp.m_samplerate > 0 && unit.decodeFrame(avPacket.payload, avPacket.payload + avPacket.payloadSize) &&
-                unit.m_samplerate > 0)
-                sayLaterFreq(mlp.m_samplerate, unit.m_samplerate, avPacket.presentTime);
+            TrueHdHeader unit;
+            if (mlp.sampleRate > 0 && unit.checkUnit(avPacket.payload, avPacket.payload + avPacket.payloadSize) &&
+                unit.sampleRate > 0)
+                sayLaterFreq(mlp.sampleRate, unit.sampleRate, avPacket.presentTime);
 
-            m_totalTHDSamples += mlp.m_samples;
+            m_totalTHDSamples += mlp.samplesPerUnit;
             return 0;
         }
     }

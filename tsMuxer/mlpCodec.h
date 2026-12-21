@@ -3,48 +3,57 @@
 #ifndef MLP_CODEC_H_
 #define MLP_CODEC_H_
 
-#include <types/types.h>
+#include <cstdint>
 
-static constexpr int MLP_HEADER_LEN = 7;
+// Bytes needed to recognise the start of a unit that has a major sync.
+static constexpr int TRUEHD_SHORT_HEADER_SIZE = 7;
+// Bytes needed to check a unit.
+static constexpr int TRUEHD_FULL_HEADER_SIZE = 21;
 
-// Smallest buffer MLPCodec::decodeFrame() can reach a verdict on for a MAJOR SYNC: the 4 byte
-// access unit header plus 132 bits of major sync header, which ends inside byte 20. Below this
-// it can only answer "false", which is not the same as "broken", hence NOT_ENOUGH_BUFFER.
-// isMinorSync() walks up to 4 + 4 * m_substreams bytes and stops at end: a major sync that
-// decodeFrame() refuses can leave a count of up to 15.
-static constexpr int MLP_FULL_HEADER_LEN = 21;
-
-enum class MlpSubType
+enum class TrueHdSubType
 {
-    stUnknown,
-    stTRUEHD,
-    stMLP
+    Unknown,
+    TrueHD,
+    MLP
 };
 
-class MLPCodec
+// Reads the header of TrueHD and MLP access units. The result fields keep their values from one unit to the next.
+class TrueHdHeader
 {
    public:
-    MLPCodec()
-        : m_channels(0), m_samples(0), m_samplerate(0), m_bitrate(0), m_substreams(0), m_subType(MlpSubType::stUnknown)
-    {
-    }
-    static uint8_t* findFrame(uint8_t* buffer, const uint8_t* end);
-    static int getFrameSize(const uint8_t* buffer);
-    bool decodeFrame(uint8_t* buffer, uint8_t* end);
-    bool isMinorSync(const uint8_t* buffer, uint8_t* end) const;
-    // The length of the access unit at buffer (MLP_FULL_HEADER_LEN bytes of it held) as a walk over the units reads
+    TrueHdHeader() = default;
+
+    // Finds the first unit with a major sync in [start, end). Gives nullptr when there is none.
+    static uint8_t* findUnit(uint8_t* start, const uint8_t* end);
+
+    // Length in bytes written in the first two bytes of a unit. Both bytes must be readable.
+    static int unitLength(const uint8_t* unit);
+
+    // Checks the unit at the given position. A major sync updates the result fields, and the fields read before a
+    // fault was found stay updated when the result is false. A unit without a major sync changes no field.
+    bool checkUnit(uint8_t* unit, uint8_t* end);
+
+    // Checks the parity of the unit header and the substream directory. Uses only substreamCount and does not look
+    // for a major sync.
+    bool checkMinorSyncParity(const uint8_t* unit, uint8_t* end) const;
+
+    // The length of the access unit at buffer (TRUEHD_FULL_HEADER_SIZE bytes of it held) as a walk over the units reads
     // it: this codec holds the last major sync the walk passed, known the substream count the reader holds (trusted:
     // that of the last major sync it decoded). 0 where no unit begins there, -1 where the walk cannot tell.
     int64_t walkUnit(const uint8_t* buffer, const uint8_t* end, uint8_t known, bool trusted);
-    [[nodiscard]] uint64_t getFrameDuration() const;
-    static int mlp_samplerate(int ratebits);
 
-    uint8_t m_channels;
-    int m_samples;
-    int m_samplerate;  // Sample rate of first substream
-    int m_bitrate;     // Peak bitrate for VBR, actual bitrate for CBR
-    uint8_t m_substreams;
-    MlpSubType m_subType;
+    // Duration of one unit in INTERNAL_PTS_FREQ ticks, 0 while the sample rate is not known.
+    [[nodiscard]] uint64_t unitDuration() const;
+
+    uint8_t channels = 0;
+    int samplesPerUnit = 0;
+    int sampleRate = 0;
+    int bitRate = 0;
+    uint8_t substreamCount = 0;
+    TrueHdSubType subType = TrueHdSubType::Unknown;
+
+   private:
+    static int sampleRateFromCode(int code);
 };
 
-#endif
+#endif  // MLP_CODEC_H_
