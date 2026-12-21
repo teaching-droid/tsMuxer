@@ -4,11 +4,11 @@
 
 #include <types/types.h>
 
-#include "convertUTF.h"
+#include "utfcodec.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
 
-using namespace convertUTF;
+using namespace utfcodec;
 
 namespace
 {
@@ -45,18 +45,18 @@ auto make_vector(const uint8_t* start, size_t numBytes, F func) -> std::vector<d
 // SRT file in UTF-16 with one lone surrogate in a subtitle, such as a text editor leaves when it cuts a pair in two,
 // gave no output at all, drawn or kept as text. One bad character now costs that character, as a byte that is not
 // valid UTF-8 does in a UTF-8 file (makeValidUtf8 below).
-std::vector<UTF32> codePoints(const std::vector<UTF16>& units, bool& replaced)
+std::vector<Utf32Unit> codePoints(const std::vector<Utf16Unit>& units, bool& replaced)
 {
-    std::vector<UTF32> rv;
+    std::vector<Utf32Unit> rv;
     rv.reserve(units.size());
     for (size_t i = 0; i < units.size(); ++i)
     {
-        const UTF32 u = units[i];
+        const Utf32Unit u = units[i];
         if (u >= 0xD800 && u <= 0xDBFF && i + 1 < units.size() && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF)
             rv.push_back(0x10000 + ((u - 0xD800) << 10) + (units[++i] - 0xDC00U));
         else if (u >= 0xD800 && u <= 0xDFFF)
         {
-            rv.push_back(UNI_REPLACEMENT_CHAR);
+            rv.push_back(kReplacementChar);
             replaced = true;
         }
         else
@@ -65,12 +65,12 @@ std::vector<UTF32> codePoints(const std::vector<UTF16>& units, bool& replaced)
     return rv;
 }
 
-std::vector<UTF32> codePoints(std::vector<UTF32> units, bool& replaced)
+std::vector<Utf32Unit> codePoints(std::vector<Utf32Unit> units, bool& replaced)
 {
     for (auto& u : units)
-        if ((u >= 0xD800 && u <= 0xDFFF) || u > UNI_MAX_LEGAL_UTF32)
+        if ((u >= 0xD800 && u <= 0xDFFF) || u > kMaxCodePoint)
         {
-            u = UNI_REPLACEMENT_CHAR;
+            u = kReplacementChar;
             replaced = true;
         }
     return units;
@@ -79,19 +79,18 @@ std::vector<UTF32> codePoints(std::vector<UTF32> units, bool& replaced)
 template <typename InputType>
 std::string from_utf_nn(std::vector<InputType>&& vec, bool& replaced)
 {
-    const std::vector<UTF32> chars = codePoints(std::move(vec), replaced);
+    const std::vector<Utf32Unit> chars = codePoints(std::move(vec), replaced);
     std::string rv;
     rv.resize(chars.size() * 4);
-    const UTF32* sourceStart = chars.data();
-    const auto sourceEnd = sourceStart + chars.size();
-    const auto targetStart = reinterpret_cast<UTF8*>(rv.data());
-    auto targetStart_out = targetStart;
-    const auto targetEnd = targetStart + rv.size();
+    const Utf32Unit* inPos = chars.data();
+    const auto inEnd = inPos + chars.size();
+    const auto outStart = reinterpret_cast<Utf8Unit*>(rv.data());
+    auto outPos = outStart;
+    const auto outEnd = outStart + rv.size();
     // Every character is valid now, and 4 bytes are room for any: the conversion cannot fail
-    if (ConvertUTF32toUTF8(&sourceStart, sourceEnd, &targetStart_out, targetEnd, ConversionFlags::strictConversion) !=
-        ConversionResult::conversionOK)
+    if (encodeUtf8(&inPos, inEnd, &outPos, outEnd) != EncodeResult::ok)
         THROW(ERR_SOURCE, "Cannot convert string : invalid source text")
-    rv.resize(targetStart_out - targetStart);
+    rv.resize(outPos - outStart);
     return rv;
 }
 }  // namespace

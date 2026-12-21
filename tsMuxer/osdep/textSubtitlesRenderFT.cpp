@@ -7,7 +7,7 @@
 
 #include "textSubtitlesRenderFT.h"
 
-#include "../convertUTF.h"
+#include "../utfcodec.h"
 #include "../vodCoreException.h"
 #include "../vod_common.h"
 // #include "../math.h"
@@ -716,19 +716,19 @@ void TextSubtitlesRenderFT::drawText(const string& text, RECT* rect)
 
     const uint8_t alpha = m_font.m_color >> 24;
     const auto outColor = static_cast<uint8_t>(lround(static_cast<float>(alpha) / 255.0 * 48.0));
-    convertUTF::IterateUTF8Chars(text,
-                                 [&](auto c)
-                                 {
-                                     RenderGlyph(library, c, m_face, m_font.m_color, Pixel32(0, 0, 0, outColor),
-                                                 Pixel32(0, 0, 0, alpha), m_font.m_borderWidth, pen.x, pen.y,
-                                                 rect->right, rect->bottom, reinterpret_cast<uint32_t*>(m_pData));
-                                     pen.x += m_face->glyph->advance.x >> 6;
-                                     pen.x += lround(m_font.m_borderWidth / 2.0F);
-                                     if (m_emulateBold || m_emulateItalic)
-                                         pen.x += m_line_thickness - 1;
-                                     maxX = pen.x + m_face->glyph->bitmap_left;
-                                     return true;
-                                 });
+    utfcodec::forEachCodePoint(text,
+                               [&](auto c)
+                               {
+                                   RenderGlyph(library, c, m_face, m_font.m_color, Pixel32(0, 0, 0, outColor),
+                                               Pixel32(0, 0, 0, alpha), m_font.m_borderWidth, pen.x, pen.y, rect->right,
+                                               rect->bottom, reinterpret_cast<uint32_t*>(m_pData));
+                                   pen.x += m_face->glyph->advance.x >> 6;
+                                   pen.x += lround(m_font.m_borderWidth / 2.0F);
+                                   if (m_emulateBold || m_emulateItalic)
+                                       pen.x += m_line_thickness - 1;
+                                   maxX = pen.x + m_face->glyph->bitmap_left;
+                                   return true;
+                               });
     if (m_font.m_opts & Font::UNDERLINE || m_font.m_opts & Font::STRIKE_OUT)
     {
         if (m_font.m_opts & Font::UNDERLINE)
@@ -774,44 +774,44 @@ void TextSubtitlesRenderFT::getTextSize(const string& text, SIZE* mSize)
     else
         FT_Set_Transform(m_face, nullptr, &pen);
 
-    convertUTF::IterateUTF8Chars(text,
-                                 [&](auto c)
-                                 {
-                                     const FT_UInt glyph_index = FT_Get_Char_Index(m_face, c);
-                                     const auto [kept, isNew] = m_curGlyphMetrics->try_emplace(glyph_index);
-                                     if (isNew)
-                                     {
-                                         // ** MEASURED WITHOUT DRAWING. ** The glyph was also drawn here, only to
-                                         // read its left edge: bold or italic text is drawn through a transform,
-                                         // and from a size of about 1800 the drawing ran out of room (raster
-                                         // overflow) and stopped the mux with "Can't render symbol code", where the
-                                         // text itself is drawn without it. Loading the glyph sets its left edge as
-                                         // drawing it would (FreeType 2.10 and later), so it is only loaded.
-                                         int error = FT_Load_Glyph(m_face, glyph_index, 0);
-                                         if (error)
-                                         {
-                                             m_curGlyphMetrics->erase(kept);
-                                             THROW(ERR_SOURCE, "Can't load symbol code '" << c << "' from font")
-                                         }
+    utfcodec::forEachCodePoint(text,
+                               [&](auto c)
+                               {
+                                   const FT_UInt glyph_index = FT_Get_Char_Index(m_face, c);
+                                   const auto [kept, isNew] = m_curGlyphMetrics->try_emplace(glyph_index);
+                                   if (isNew)
+                                   {
+                                       // ** MEASURED WITHOUT DRAWING. ** The glyph was also drawn here, only to
+                                       // read its left edge: bold or italic text is drawn through a transform,
+                                       // and from a size of about 1800 the drawing ran out of room (raster
+                                       // overflow) and stopped the mux with "Can't render symbol code", where the
+                                       // text itself is drawn without it. Loading the glyph sets its left edge as
+                                       // drawing it would (FreeType 2.10 and later), so it is only loaded.
+                                       int error = FT_Load_Glyph(m_face, glyph_index, 0);
+                                       if (error)
+                                       {
+                                           m_curGlyphMetrics->erase(kept);
+                                           THROW(ERR_SOURCE, "Can't load symbol code '" << c << "' from font")
+                                       }
 #if FREETYPE_MAJOR * 100 + FREETYPE_MINOR < 210  // an older FreeType sets the left edge only when it draws
-                                         error = FT_Render_Glyph(m_face->glyph, FT_RENDER_MODE_NORMAL);
-                                         if (error)
-                                         {
-                                             m_curGlyphMetrics->erase(kept);
-                                             THROW(ERR_SOURCE, "Can't render symbol code '" << c << "' from font")
-                                         }
+                                       error = FT_Render_Glyph(m_face->glyph, FT_RENDER_MODE_NORMAL);
+                                       if (error)
+                                       {
+                                           m_curGlyphMetrics->erase(kept);
+                                           THROW(ERR_SOURCE, "Can't render symbol code '" << c << "' from font")
+                                       }
 #endif
-                                         kept->second =
-                                             GlyphMetrics{m_face->glyph->advance.x, m_face->glyph->bitmap_left};
-                                     }
-                                     pen.x += kept->second.advanceX >> 6;
-                                     if (m_emulateBold || m_emulateItalic)
-                                         pen.x += m_line_thickness - 1;
-                                     pen.x += lround(m_font.m_borderWidth / 2.0F);
-                                     mSize->cy = m_face->size->metrics.height >> 6;
-                                     mSize->cx = widthOf(pen.x + kept->second.bitmapLeft);
-                                     return true;
-                                 });
+                                       kept->second =
+                                           GlyphMetrics{m_face->glyph->advance.x, m_face->glyph->bitmap_left};
+                                   }
+                                   pen.x += kept->second.advanceX >> 6;
+                                   if (m_emulateBold || m_emulateItalic)
+                                       pen.x += m_line_thickness - 1;
+                                   pen.x += lround(m_font.m_borderWidth / 2.0F);
+                                   mSize->cy = m_face->size->metrics.height >> 6;
+                                   mSize->cx = widthOf(pen.x + kept->second.bitmapLeft);
+                                   return true;
+                               });
     // The width is where the last glyph's bitmap starts, plus its advance; its ink, with the border, can end right of
     // that, by up to about a 16th of the font size, and a slanted glyph (italics drawn by slanting) by more. A line
     // ending within a quarter of the font size (half in such italics) of the picture's right edge is drawn to see

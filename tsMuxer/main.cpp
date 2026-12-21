@@ -37,7 +37,6 @@
 #include "blank_patterns.h"
 #include "blurayHelper.h"
 #include "chapterFile.h"
-#include "convertUTF.h"
 #include "discMeta.h"
 #include "discTitles.h"
 #include "dvdTitles.h"
@@ -61,6 +60,7 @@
 #include "subTrackFilter.h"
 #include "tsDemuxer.h"
 #include "tsMuxer.h"
+#include "utfcodec.h"
 #include "vodCoreException.h"
 
 using namespace std;

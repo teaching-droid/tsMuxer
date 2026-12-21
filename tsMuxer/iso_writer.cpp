@@ -16,8 +16,8 @@
 
 #include <fs/systemlog.h>
 
-#include "convertUTF.h"
 #include "utf8Converter.h"
+#include "utfcodec.h"
 #include "vod_common.h"
 
 // ----------- routines --------------
@@ -133,12 +133,12 @@ void writeTimestamp(uint8_t* buffer, const time_t time, const bool utc)
 bool canUse8BitUnicode(const std::string& utf8Str)
 {
     bool rv = true;
-    convertUTF::IterateUTF8Chars(utf8Str,
-                                 [&](auto c)
-                                 {
-                                     rv = (c < 0x100);
-                                     return rv;
-                                 });
+    utfcodec::forEachCodePoint(utf8Str,
+                               [&](auto c)
+                               {
+                                   rv = (c < 0x100);
+                                   return rv;
+                               });
     return rv;
 }
 
@@ -151,19 +151,19 @@ std::vector<std::uint8_t> serializeDString(const std::string& str, const size_t 
     std::vector<std::uint8_t> rv;
 #ifdef _WIN32
     const auto str_u8 = reinterpret_cast<const std::uint8_t*>(str.c_str());
-    std::string utf8Str = convertUTF::isLegalUTF8String(str_u8, static_cast<int>(str.length()))
+    std::string utf8Str = utfcodec::isUtf8(str_u8, static_cast<int>(str.length()))
                               ? str
                               : UtfConverter::toUtf8(str_u8, str.length(), UtfConverter::SourceFormat::sfANSI);
 #else
     auto& utf8Str = str;
 #endif
-    using namespace convertUTF;
+    using namespace utfcodec;
     const size_t maxHeaderAndContentLength = fieldLen - 1;
     rv.reserve(fieldLen);
     if (canUse8BitUnicode(utf8Str))
     {
         rv.push_back(8);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](const uint8_t c)
                          {
                              rv.push_back(c);
@@ -173,11 +173,11 @@ std::vector<std::uint8_t> serializeDString(const std::string& str, const size_t 
     else
     {
         rv.push_back(16);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](auto c)
                          {
-                             UTF16 high_surrogate, low_surrogate;
-                             std::tie(high_surrogate, low_surrogate) = ConvertUTF32toUTF16(c);
+                             Utf16Unit high_surrogate, low_surrogate;
+                             std::tie(high_surrogate, low_surrogate) = splitToUtf16(c);
                              const auto spaceLeft = maxHeaderAndContentLength - rv.size();
                              if ((spaceLeft < 2) || (low_surrogate && spaceLeft < 4))
                              {
@@ -227,18 +227,18 @@ std::vector<std::uint8_t> serializeFileIdentifier(const std::string& str, int* c
     std::vector<std::uint8_t> rv;
 #ifdef _WIN32
     const auto str_u8 = reinterpret_cast<const std::uint8_t*>(str.c_str());
-    std::string utf8Str = convertUTF::isLegalUTF8String(str_u8, static_cast<int>(str.length()))
+    std::string utf8Str = utfcodec::isUtf8(str_u8, static_cast<int>(str.length()))
                               ? str
                               : UtfConverter::toUtf8(str_u8, str.length(), UtfConverter::SourceFormat::sfANSI);
 #else
     auto& utf8Str = str;
 #endif
-    using namespace convertUTF;
+    using namespace utfcodec;
     rv.reserve(MAX_FILE_IDENTIFIER);
     if (canUse8BitUnicode(utf8Str))
     {
         rv.push_back(8);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](const uint8_t c)
                          {
                              if (rv.size() + 1 > MAX_FILE_IDENTIFIER)
@@ -251,11 +251,11 @@ std::vector<std::uint8_t> serializeFileIdentifier(const std::string& str, int* c
     else
     {
         rv.push_back(16);
-        IterateUTF8Chars(utf8Str,
+        forEachCodePoint(utf8Str,
                          [&](auto c)
                          {
-                             UTF16 high_surrogate, low_surrogate;
-                             std::tie(high_surrogate, low_surrogate) = ConvertUTF32toUTF16(c);
+                             Utf16Unit high_surrogate, low_surrogate;
+                             std::tie(high_surrogate, low_surrogate) = splitToUtf16(c);
                              const size_t need = low_surrogate ? 4 : 2;
                              if (rv.size() + need > MAX_FILE_IDENTIFIER)
                                  return false;
@@ -472,12 +472,12 @@ bool FileEntryInfo::setName(const std::string& name)
     int charsKept = 0;
     serializeFileIdentifier(name, &charsKept);
     int charsTotal = 0;
-    convertUTF::IterateUTF8Chars(name,
-                                 [&](auto)
-                                 {
-                                     ++charsTotal;
-                                     return true;
-                                 });
+    utfcodec::forEachCodePoint(name,
+                               [&](auto)
+                               {
+                                   ++charsTotal;
+                                   return true;
+                               });
     if (charsKept > 0 && charsKept < charsTotal)
         LTRACE(LT_WARN, 2,
                "ISO: the name \"" << name << "\" is longer than a UDF file identifier holds, so only its first "

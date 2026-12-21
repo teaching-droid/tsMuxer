@@ -41,7 +41,7 @@ add_executable (tsmuxer
   bufferedReader.cpp
   bufferedReaderManager.cpp
   combinedH264Demuxer.cpp
-  convertUTF.cpp
+  utfcodec.cpp
   discMeta.cpp
   discTitles.cpp
   doviLib.cpp

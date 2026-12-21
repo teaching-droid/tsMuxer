@@ -12,10 +12,10 @@
 #include <sstream>
 #include <string>
 
-#include "convertUTF.h"
 #include "fs/systemlog.h"
 #include "matroskaParser.h"
 #include "utf8Converter.h"
+#include "utfcodec.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
 
@@ -202,7 +202,7 @@ void SRTStreamReader::checkUtf8Guess(const uint8_t* line, const ptrdiff_t len)
     if (std::all_of(line, line + len, [](const uint8_t c) { return c < 0x80; }))
         return;
     m_utf8Guessed = false;
-    if (convertUTF::isLegalUTF8String(line, static_cast<size_t>(len)))
+    if (utfcodec::isUtf8(line, static_cast<size_t>(len)))
         return;
 #ifdef _WIN32
     m_srcFormat = UtfConverter::SourceFormat::sfANSI;
@@ -260,7 +260,7 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
             THROW(ERR_SOURCE, what.str())
         }
     }
-    if (hasUtf8Bom || convertUTF::isLegalUTF8String(dataStart, checkLen))
+    if (hasUtf8Bom || utfcodec::isUtf8(dataStart, checkLen))
     {
         m_charSize = 1;
         m_srcFormat = UtfConverter::SourceFormat::sfUTF8;
@@ -1022,13 +1022,12 @@ void SRTStreamReader::addCue(const std::string& cueText, const double inTime, co
         return;
     }
 #ifndef _WIN32
-    // Drawn, a byte that is not valid UTF-8 is drawn as the replacement character (convertUTF::IterateUTF8Chars), as
+    // Drawn, a byte that is not valid UTF-8 is drawn as the replacement character (utfcodec::forEachCodePoint), as
     // kept as text it is written as one, and it is said as it is there. Without a word the marks were the only sign:
     // on Linux and macOS a file in a legacy code page is read as UTF-8, and a file that starts in plain ASCII is
     // taken for UTF-8 there to its end, so a subtitle in cp1252 or Shift-JIS is drawn with U+FFFD for its letters.
     // Windows draws such text in the active code page (toWide), so there is nothing to say there.
-    if (!convertUTF::isLegalUTF8String(reinterpret_cast<const uint8_t*>(text.data()), text.size()) &&
-        m_invalidUtf8Cues++ == 0)
+    if (!utfcodec::isUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()) && m_invalidUtf8Cues++ == 0)
         LTRACE(LT_WARN, 2,
                "Warning: track " << m_streamIndex << ": the subtitle at " << floatToTime(inTime, ',')
                                  << " holds bytes that are not valid UTF-8, drawn as the replacement character "
