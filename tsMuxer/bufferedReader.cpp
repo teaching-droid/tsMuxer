@@ -236,6 +236,9 @@ void BufferedReader::thread_main()
                 std::unique_lock busy(m_processMtx);
                 if (!data->m_deleted)
                 {
+                    // ** THE END IS TOLD WITH THE LAST BLOCK. ** It was set before the size of the last, short block of a
+                    // join was: a readBlock that looked in between took the end with no data, and the block was lost.
+                    bool atEnd = false;
                     int bytesReaded = data->readBlock(buffer, data->m_blockSize);
                     if (data->m_lastBlock)
                     {
@@ -300,7 +303,7 @@ void BufferedReader::thread_main()
 
                                         if (bytesReaded == 0)
                                         {
-                                            data->m_eof = true;
+                                            atEnd = true;
                                             data->m_lastBlock = true;
                                         }
                                         else if (bytesReaded < static_cast<int>(m_blockSize))
@@ -317,23 +320,25 @@ void BufferedReader::thread_main()
                                     }
                                 }
                                 else
-                                    data->m_eof = true;
+                                    atEnd = true;
                             }
                         }
                         else
                         {
-                            data->m_eof = true;
+                            atEnd = true;
                         }
                     }
 
                     data->m_blockSize = m_blockSize;
                     if (bytesReaded == 0)
                     {
-                        data->m_eof = true;
+                        atEnd = true;
                     }
 
                     {
                         std::lock_guard lk(m_readMtx);
+                        if (atEnd)
+                            data->m_eof = true;
                         data->m_nextBlockSize = bytesReaded;
                         m_readCond.notify_one();
                     }
