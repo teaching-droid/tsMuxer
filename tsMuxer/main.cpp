@@ -6611,6 +6611,10 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
     };
     std::vector<std::string> saved;
     const std::vector<std::string> sources = muxerManager.filesRead();
+    // A link to a file that is not there yet stands for that file, which is the one written (saveSrtWrittenName). The
+    // parts of a split output are named and placed by the name as given, beside such a link (KeepOldOutput::forFile).
+    const bool parts = muxerManager.splitAsked() && strToUpperCase(extractFileExt(dstFile)) != "ISO";
+    const std::string written = parts ? dstFile : saveSrtWrittenName(dstFile);
     for (const auto& si : muxerManager.getStreamInfo())
     {
         const auto it = si.m_addParams.find("save-srt");
@@ -6620,10 +6624,10 @@ static void refuseSaveSrtClash(const MuxerManager& muxerManager, const std::stri
         if (name.empty())
             continue;
         for (const std::string& other : saved)
-            if (sameName(name, other))
+            if (sameName(saveSrtWrittenName(name), saveSrtWrittenName(other)))
                 THROW(ERR_USAGE, "Two tracks write their subtitles with save-srt to the same file "
                                      << name << ". Give each track a file of its own.")
-        if (sameName(name, dstFile))
+        if (sameName(name, dstFile) || sameName(saveSrtWrittenName(name), written))
             THROW(ERR_USAGE, "save-srt names the output "
                                  << dstFile
                                  << ", and the subtitles would be written over it. Give the .srt another name.")

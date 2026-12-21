@@ -79,11 +79,16 @@ class ProgramStreamDemuxer final : public AbstractDemuxer
     const BufferedReaderManager& m_readManager;
     int64_t m_dataProcessed;
     std::string m_streamName;
+    std::vector<std::string> m_joinFiles;  // the files of a join
+    size_t m_joinFile = 0;                 // the one the data read last comes from
+    size_t m_keptFile = 0;                 // the one the bytes kept for the next read begin in (m_tmpBuffer)
     int m_readerID;
     int m_lastReadRez;
     AbstractReader* m_bufferedReader;
-    void noteShortPacket() const;
-    uint8_t m_streamTypes[256];  // per stream_id: the stream_type a program stream map last gave it, 0 for none
+    void noteShortPacket(size_t file) const;  // file: which one of the join it begins in
+    // per stream_id: the stream_type a program stream map gave it, 0 for none: the last map, but one whose CRC is wrong
+    // or that is not valid yet does not replace what a right one gave (readStreamMap)
+    uint8_t m_streamTypes[256];
     bool m_streamTypeSure[256];  // it came from a map whose CRC is right and that is valid now
 
     std::map<int, int64_t> m_firstPtsTime;

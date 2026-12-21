@@ -11,11 +11,13 @@
 #include <set>
 #include <sstream>
 
+#include "bufferedFileReader.h"
 #include "crc32.h"
 #include "dvdTitles.h"
 #include "encryptedInput.h"
 #include "mpegVideo.h"
 #include "pesPacket.h"
+#include "tsDemuxer.h"
 #include "tsPacket.h"
 #include "wave.h"
 
@@ -111,6 +113,8 @@ ProgramStreamDemuxer::ProgramStreamDemuxer(const BufferedReaderManager& readMana
 
 void ProgramStreamDemuxer::setFileIterator(FileNameIterator* itr)
 {
+    if (const auto* list = dynamic_cast<const FileListIterator*>(itr))
+        m_joinFiles = list->getFiles();
     const auto br = dynamic_cast<BufferedReader*>(m_bufferedReader);
     if (br)
         br->setFileIterator(itr, m_readerID);
@@ -127,6 +131,7 @@ int64_t ProgramStreamDemuxer::getDemuxedSize() { return m_dataProcessed; }
 void ProgramStreamDemuxer::openFile(const std::string& streamName)
 {
     m_streamName = streamName;
+    m_joinFile = 0;
     m_vobSubPair = isVobSubPair(unquoteStr(streamName));
     readClose();
     // BufferedFileReader* fileReader = dynamic_cast <BufferedFileReader*> (m_bufferedReader);
@@ -552,7 +557,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     m_subPictureSaved = 0;
     uint32_t readedBytes = 0;
     int readRez = 0;
-    uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez);  // blocked read mode
+    bool nextFile = false;
+    uint8_t* data = m_bufferedReader->readBlock(m_readerID, readedBytes, readRez, &nextFile);  // blocked read mode
     if (readRez == BufferedFileReader::DATA_NOT_READY)
     {
         m_lastReadRez = readRez;
@@ -566,12 +572,17 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     }
     if (readedBytes > 0)
         m_bufferedReader->notify(m_readerID, readedBytes);
+    // the next file of a join begins; the reader steps over an empty one
+    if (nextFile && readedBytes > 0)
+        do ++m_joinFile;
+        while (m_joinFile + 1 < m_joinFiles.size() && TSDemuxer::isEmptyJoinFile(unquoteStr(m_joinFiles[m_joinFile])));
     // where the data begins in the file, the bytes kept from the read before in front
     const int64_t dataAt = m_readOffset - m_tmpBufferLen;
     m_readOffset += readedBytes;
 
     m_lastReadRez = readRez;
     data += MAX_PES_HEADER_SIZE;
+    const uint8_t* const dataRead = data;  // what lies before it was kept from the read before
     assert(m_tmpBufferLen <= MAX_PES_HEADER_SIZE);
     if (m_tmpBufferLen > 0)
     {
@@ -667,7 +678,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
             {
                 // (one that ends with its header holds nothing, and is whole)
                 if (packetLen != headerLen)
-                    noteShortPacket();
+                    noteShortPacket(curBuf < dataRead ? m_keptFile : m_joinFile);
                 discardSize += (std::min)(static_cast<int64_t>(packetLen), static_cast<int64_t>(end - curBuf));
                 curBuf += (std::min)(static_cast<ptrdiff_t>(packetLen), end - curBuf);
                 prevBuf = curBuf;
@@ -846,6 +857,8 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
         THROW(ERR_SOURCE, "Can't parse the program stream: a header cut by the end of a read is "
                               << end - curBuf << " bytes long, more than the " << MAX_PES_HEADER_SIZE
                               << " bytes kept for one.")
+    if (curBuf >= dataRead)
+        m_keptFile = m_joinFile;
     m_tmpBufferLen = static_cast<uint32_t>(end - curBuf);
     if (m_tmpBufferLen > 0)
         memmove(m_tmpBuffer, curBuf, end - curBuf);
@@ -854,15 +867,16 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     return 0;
 }
 
-void ProgramStreamDemuxer::noteShortPacket() const
+void ProgramStreamDemuxer::noteShortPacket(const size_t file) const
 {
     static std::set<std::string> said;  // a job opens a file more than once
-    if (!traceWarnings::silent && said.insert(m_streamName).second)
+    const std::string name = file < m_joinFiles.size() ? unquoteStr(m_joinFiles[file]) : m_streamName;
+    if (!traceWarnings::silent && said.insert(name).second)
         LTRACE(
             LT_WARN, 2,
-            "Warning: " << m_streamName
+            "Warning: " << name
                         << " has a packet that is shorter than its own header, so it is damaged there. The packet is "
-                           "left out, and so is any later one.");
+                           "left out, and so is any later one that is shorter than its header.");
 }
 
 void ProgramStreamDemuxer::noteVideoTime(const int64_t pts, const int64_t dts)
