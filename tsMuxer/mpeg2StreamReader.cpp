@@ -18,33 +18,33 @@ int MPEG2StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool h
 {
     try
     {
-        for (uint8_t* nal = MPEGHeader::findNextMarker(m_buffer, m_bufEnd); nal <= m_bufEnd - 32;
-             nal = MPEGHeader::findNextMarker(nal + 4, m_bufEnd))
+        for (uint8_t* nal = MpegUnitHeader::nextStartCode(m_buffer, m_bufEnd); nal <= m_bufEnd - 32;
+             nal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd))
         {
-            if (nal[3] == SEQ_START_SHORT_CODE)
+            if (nal[3] == MPEG_SC_SEQUENCE)
             {
-                const uint8_t* nextNal = MPEGHeader::findNextMarker(nal + 4, m_bufEnd);
-                m_sequence.deserialize(nal + 4, nextNal - nal - 4);
-                m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspect_ratio_info);
+                const uint8_t* nextNal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd);
+                m_sequence.parseSequence(nal + 4, nextNal - nal - 4);
+                m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspectCode);
             }
-            else if (nal[3] == EXT_START_SHORT_CODE)
+            else if (nal[3] == MPEG_SC_EXTENSION)
             {
                 BitStreamReader bitReader{};
                 bitReader.setBuffer(nal + 4, m_bufEnd);
                 const auto extType = bitReader.getBits<uint8_t>(4);
-                if (extType == SEQUENCE_EXT)
+                if (extType == MPEG_EXT_SEQUENCE)
                 {
-                    m_sequence.deserializeExtension(bitReader);
+                    m_sequence.parseSequenceExt(bitReader);
                 }
-                else if (extType == SEQUENCE_DISPLAY_EXT)
+                else if (extType == MPEG_EXT_DISPLAY)
                 {
-                    m_sequence.deserializeDisplayExtension(bitReader);
+                    m_sequence.parseDisplayExt(bitReader);
                 }
             }
-            else if (nal[3] == GOP_START_SHORT_CODE)
+            else if (nal[3] == MPEG_SC_GOP)
             {
-                const uint8_t* nextNal = MPEGHeader::findNextMarker(nal + 4, m_bufEnd);
-                m_gop.deserialize(nal + 4, nextNal - nal - 4);
+                const uint8_t* nextNal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd);
+                m_gop.parseGop(nal + 4, nextNal - nal - 4);
             }
         }
     }
@@ -54,7 +54,7 @@ int MPEG2StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool h
 
     if (m_ar != VideoAspectRatio::AR_KEEP_DEFAULT)
     {
-        m_sequence.aspect_ratio_info = static_cast<uint8_t>(m_ar);
+        m_sequence.aspectCode = static_cast<uint8_t>(m_ar);
         m_streamAR = m_ar;
     }
 
@@ -63,11 +63,11 @@ int MPEG2StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool h
     // still has 0, and both descriptors gave rate 0 where no fps= was on the line, while the clip information file
     // and the stream itself gave the rate. Before updateFPS has run, getFPS() is still 0, so the rate the mux will
     // take is asked for, as H.264 does it.
-    uint8_t rateCode = m_sequence.frame_rate_index;
+    uint8_t rateCode = m_sequence.fpsCode;
     const double fps = headerFps(m_sequence.getFrameRate());
     if (m_sequence.getFrameRate() == 0.0)
         for (uint8_t i = 1; i < 9; i++)
-            if (std::abs(frame_rates[i] - fps) < 3e-5)
+            if (std::abs(mpegFpsTable[i] - fps) < 3e-5)
                 rateCode = i;
 
     // Without HDMV descriptors (--no-hdmv-descriptors), the video stream descriptor of Rec. ITU-T H.222.0 (2.6.2,
@@ -81,12 +81,12 @@ int MPEG2StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool h
         // multiple_frame_rate_flag 0, frame_rate_code, MPEG_1_only_flag, constrained_parameter_flag (1 for MPEG-2
         // video, as the standard requires), still_picture_flag 0
         *dstBuff++ = static_cast<uint8_t>((rateCode & 0x0f) << 3 | (mpeg1Only ? 1 : 0) << 2 |
-                                          (mpeg1Only ? (m_sequence.constParameterFlag ? 1 : 0) : 1) << 1);
+                                          (mpeg1Only ? (m_sequence.constrainedParams ? 1 : 0) : 1) << 1);
         if (mpeg1Only)
             return 3;
-        *dstBuff++ = static_cast<uint8_t>((m_sequence.profile_escape ? 0x80 : 0) | (m_sequence.profile & 0x07) << 4 |
+        *dstBuff++ = static_cast<uint8_t>((m_sequence.escapedProfile ? 0x80 : 0) | (m_sequence.profile & 0x07) << 4 |
                                           (m_sequence.level & 0x0f));
-        const bool rateExtension = m_sequence.frame_rate_ext.num != 1 || m_sequence.frame_rate_ext.den != 1;
+        const bool rateExtension = m_sequence.fpsExtension.num != 1 || m_sequence.fpsExtension.den != 1;
         *dstBuff = static_cast<uint8_t>((m_sequence.chroma_format & 0x03) << 6 | (rateExtension ? 1 : 0) << 5 | 0x1f);
         return 5;
     }
@@ -112,7 +112,7 @@ int MPEG2StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool h
     // The rate the stream is muxed at, as the clip information file gives it: with fps= or delPulldown the stream's own
     // code was written here, so the two disagreed (24 against 23.976, 29.97 against 23.976)
     *dstBuff++ = static_cast<uint8_t>(video_format << 4 | (frame_rate_index != 0 ? frame_rate_index : rateCode));
-    *dstBuff = static_cast<uint8_t>(m_sequence.aspect_ratio_info << 4 | 0xf);
+    *dstBuff = static_cast<uint8_t>(m_sequence.aspectCode << 4 | 0xf);
 
     return 10;  // total descriptor length
 }
@@ -150,7 +150,7 @@ CheckStreamRez MPEG2StreamReader::checkStream(uint8_t* buffer, int len)
     bool sliceFound = false;
     int pulldownPictures = 0;
     uint8_t extType = 0;
-    MPEGPictureHeader frame(0);
+    MpegPictureInfo frame(0);
     int units = 0;
     int damagedUnits = 0;
     int sequences = 0;
@@ -164,14 +164,14 @@ CheckStreamRez MPEG2StreamReader::checkStream(uint8_t* buffer, int len)
     bool afterSequence = false;  // the unit before was a sequence header
     bool sequenceExtended = false;
     bool sequenceAlone = false;
-    for (uint8_t* nal = MPEGHeader::findNextMarker(buffer, end); nal <= end - 32;
-         nal = MPEGHeader::findNextMarker(nal + 4, end))
+    for (uint8_t* nal = MpegUnitHeader::nextStartCode(buffer, end); nal <= end - 32;
+         nal = MpegUnitHeader::nextStartCode(nal + 4, end))
     {
         uint8_t unitType = nal[3];
         ++units;
         if (afterSequence)
         {
-            if (unitType == EXT_START_SHORT_CODE && (nal[4] >> 4) == SEQUENCE_EXT)
+            if (unitType == MPEG_SC_EXTENSION && (nal[4] >> 4) == MPEG_EXT_SEQUENCE)
                 sequenceExtended = true;
             else
                 sequenceAlone = true;
@@ -179,47 +179,47 @@ CheckStreamRez MPEG2StreamReader::checkStream(uint8_t* buffer, int len)
         }
         try
         {
-            if (unitType >= SLICE_MIN_START_SHORT_CODE && unitType <= SLICE_MAX_START_SHORT_CODE)
+            if (unitType >= MPEG_SC_SLICE_MIN && unitType <= MPEG_SC_SLICE_MAX)
                 sliceFound = true;
             else
                 switch (unitType)
                 {
-                case EXT_START_SHORT_CODE:
+                case MPEG_SC_EXTENSION:
                     bitReader.setBuffer(nal + 4, end);
                     extType = bitReader.getBits<uint8_t>(4);
-                    if (extType == SEQUENCE_EXT)
+                    if (extType == MPEG_EXT_SEQUENCE)
                     {
-                        m_sequence.deserializeExtension(bitReader);
+                        m_sequence.parseSequenceExt(bitReader);
                     }
-                    else if (extType == PICTURE_CODING_EXT)
+                    else if (extType == MPEG_EXT_PICTURE_CODING)
                     {
-                        frame.deserializeCodingExtension(bitReader);
+                        frame.parseCodingExt(bitReader);
                         pulldownPictures += frame.repeat_first_field > 0 ? 1 : 0;
                     }
                     break;
-                case SEQ_END_SHORT_CODE:
-                case GOP_START_SHORT_CODE:
-                case USER_START_SHORT_CODE:
+                case MPEG_SC_SEQ_END:
+                case MPEG_SC_GOP:
+                case MPEG_SC_USER_DATA:
                     break;
-                case PICTURE_START_SHORT_CODE:
-                    if (frame.deserialize(nal + 4, end - nal - 4) == nullptr)
+                case MPEG_SC_PICTURE:
+                    if (frame.parsePicture(nal + 4, end - nal - 4) == nullptr)
                         ++damagedUnits;
                     else
                         ++pictures;
                     break;
-                case SEQ_START_SHORT_CODE:
+                case MPEG_SC_SEQUENCE:
                 {
                     // a damaged header is checked on a copy first, so that it does not overwrite the last good one,
                     // which the listing describes
-                    nextNal = MPEGHeader::findNextMarker(nal + 4, end);
-                    MPEGSequenceHeader check(0);
-                    if (check.deserialize(nal + 4, nextNal - nal - 4) == nullptr)
+                    nextNal = MpegUnitHeader::nextStartCode(nal + 4, end);
+                    MpegSequenceInfo check(0);
+                    if (check.parseSequence(nal + 4, nextNal - nal - 4) == nullptr)
                     {
                         ++damagedUnits;
                         break;
                     }
-                    m_sequence.deserialize(nal + 4, nextNal - nal - 4);
-                    m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspect_ratio_info);
+                    m_sequence.parseSequence(nal + 4, nextNal - nal - 4);
+                    m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspectCode);
                     spsFound = true;
                     afterSequence = true;
                     ++sequences;
@@ -260,7 +260,7 @@ CheckStreamRez MPEG2StreamReader::checkStream(uint8_t* buffer, int len)
 // groups taken out, with 75 pictures, 749764 bytes. The output now begins with the sequence header, and the sound
 // stays in sync (0 ms, every picture matched by its bytes). Not where a header came before (spsFound), as in the next
 // file of a join, whose first pictures follow the file before.
-bool MPEG2StreamReader::skipNal(uint8_t* nal) { return !spsFound && *nal != SEQ_START_SHORT_CODE; }
+bool MPEG2StreamReader::skipNal(uint8_t* nal) { return !spsFound && *nal != MPEG_SC_SEQUENCE; }
 
 int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
 {
@@ -272,12 +272,12 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
         uint8_t* nextNal;
         switch (*buff)
         {
-        case SEQ_START_SHORT_CODE:
+        case MPEG_SC_SEQUENCE:
         {
             rez = processSeqStartCode(buff);
             if (rez != 0)
                 return rez;
-            nextNal = MPEGHeader::findNextMarker(buff, m_bufEnd) + 3;
+            nextNal = MpegUnitHeader::nextStartCode(buff, m_bufEnd) + 3;
             // The header as it goes out (frame rate and aspect ratio written in) and the sequence extensions after
             // it, without user data: what is repeated at an I picture that has no header of its own
             m_seqHeaderCopy.assign(buff - 3, nextNal - 3);
@@ -288,21 +288,21 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
                     return NOT_ENOUGH_BUFFER;
                 switch (*nextNal)
                 {
-                case EXT_START_SHORT_CODE:
+                case MPEG_SC_EXTENSION:
                     rez = processExtStartCode(nextNal);
                     if (rez != 0)
                         return rez;
                     if (seqLevel)
                     {
-                        uint8_t* extEnd = MPEGHeader::findNextMarker(nextNal, m_bufEnd);
+                        uint8_t* extEnd = MpegUnitHeader::nextStartCode(nextNal, m_bufEnd);
                         if (extEnd >= m_bufEnd)
                             return NOT_ENOUGH_BUFFER;
                         m_seqHeaderCopy.insert(m_seqHeaderCopy.end(), nextNal - 3, extEnd);
                     }
                     break;
-                case USER_START_SHORT_CODE:
+                case MPEG_SC_USER_DATA:
                     break;
-                case GOP_START_SHORT_CODE:
+                case MPEG_SC_GOP:
                     seqLevel = false;
                     m_framesAtGop = -1;
                     m_lastRef = -1;
@@ -310,7 +310,7 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
                     if (m_bufEnd - nextNal > 4)
                         m_reportGroupHeader = (nextNal[4] & 0x40) ? 1 : 2;
                     break;
-                case PICTURE_START_SHORT_CODE:
+                case MPEG_SC_PICTURE:
                     rez = decodePicture(nextNal);
                     if (rez == 0)
                     {
@@ -319,12 +319,12 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
                     return rez;
                 default:;
                 }
-                nextNal = MPEGHeader::findNextMarker(nextNal, m_bufEnd) + 3;
+                nextNal = MpegUnitHeader::nextStartCode(nextNal, m_bufEnd) + 3;
             }
         }
-        case EXT_START_SHORT_CODE:
+        case MPEG_SC_EXTENSION:
             return processExtStartCode(buff);
-        case GOP_START_SHORT_CODE:
+        case MPEG_SC_GOP:
             // ** A GROUP OF PICTURES WITHOUT A SEQUENCE HEADER BEGINS WITH ITS GROUP HEADER. ** Its picture is decoded
             // here, as after a sequence header, so the picture's packet begins at the group header: it was left at the
             // end of the picture before, and the I picture's PES, where a player starts, began without it. A stream
@@ -333,23 +333,23 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
             m_lastRef = -1;
             if (m_bufEnd - buff > 4)
                 m_reportGroupHeader = (buff[4] & 0x40) ? 1 : 2;  // closed_gop, after the 25 bits of the time code
-            nextNal = MPEGHeader::findNextMarker(buff, m_bufEnd) + 3;
+            nextNal = MpegUnitHeader::nextStartCode(buff, m_bufEnd) + 3;
             while (true)
             {
                 if (nextNal >= m_bufEnd)
                     return NOT_ENOUGH_BUFFER;
-                if (*nextNal == PICTURE_START_SHORT_CODE)
+                if (*nextNal == MPEG_SC_PICTURE)
                 {
                     rez = decodePicture(nextNal);
                     if (rez == 0)
                         m_lastDecodedPos = nextNal;
                     return rez;
                 }
-                if (*nextNal != EXT_START_SHORT_CODE && *nextNal != USER_START_SHORT_CODE)
+                if (*nextNal != MPEG_SC_EXTENSION && *nextNal != MPEG_SC_USER_DATA)
                     return 0;  // not the syntax of H.262 6.2.2: the group header stays where it is
-                nextNal = MPEGHeader::findNextMarker(nextNal, m_bufEnd) + 3;
+                nextNal = MpegUnitHeader::nextStartCode(nextNal, m_bufEnd) + 3;
             }
-        case PICTURE_START_SHORT_CODE:
+        case MPEG_SC_PICTURE:
             rez = decodePicture(buff);
             return rez;
         default:;
@@ -364,16 +364,16 @@ int MPEG2StreamReader::intDecodeNAL(uint8_t* buff)
 
 int MPEG2StreamReader::processSeqStartCode(uint8_t* buff)
 {
-    uint8_t* nextNal = MPEGHeader::findNextMarker(buff, m_bufEnd);
+    uint8_t* nextNal = MpegUnitHeader::nextStartCode(buff, m_bufEnd);
     if (nextNal == m_bufEnd)
     {
         return NOT_ENOUGH_BUFFER;
     }
     try
     {
-        if (m_sequence.deserialize(buff + 1, nextNal - buff - 1) == nullptr)
+        if (m_sequence.parseSequence(buff + 1, nextNal - buff - 1) == nullptr)
             return NALUnit::UNSUPPORTED_PARAM;
-        m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspect_ratio_info);
+        m_streamAR = static_cast<VideoAspectRatio>(m_sequence.aspectCode);
     }
     catch (BitStreamException&)
     {
@@ -415,12 +415,12 @@ int MPEG2StreamReader::processExtStartCode(uint8_t* buff)
     {
         bitReader.setBuffer(buff + 1, m_bufEnd);
         const auto extType = bitReader.getBits<uint8_t>(4);
-        if (extType == SEQUENCE_EXT)
+        if (extType == MPEG_EXT_SEQUENCE)
         {
-            m_sequence.deserializeExtension(bitReader);
+            m_sequence.parseSequenceExt(bitReader);
             m_seqExtFound = true;
         }
-        else if (extType == QUANT_MATRIX_EXT)
+        else if (extType == MPEG_EXT_QUANT_MATRIX)
             m_matrixSinceSeqHeader = true;
         return 0;
     }
@@ -455,7 +455,7 @@ int MPEG2StreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Me
     const uint8_t* p = avPacket.payload;
     const uint8_t* end = avPacket.payload + avPacket.payloadSize;
     while (p < end && *p == 0) ++p;
-    if (p + 1 >= end || *p != 1 || p - avPacket.payload < 2 || p[1] == SEQ_START_SHORT_CODE)
+    if (p + 1 >= end || *p != 1 || p - avPacket.payload < 2 || p[1] == MPEG_SC_SEQUENCE)
         return 0;
     if (m_matrixSinceSeqHeader)
     {
@@ -498,7 +498,7 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
 
     try
     {
-        if (m_frame.deserialize(buff + 1, m_bufEnd - buff - 1) == nullptr)
+        if (m_frame.parsePicture(buff + 1, m_bufEnd - buff - 1) == nullptr)
             return NALUnit::UNSUPPORTED_PARAM;
     }
     catch (BitStreamException&)
@@ -509,9 +509,9 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
     // An I or P picture is shown after the B pictures that follow it in the stream, so its time is known only when
     // it is known how long those B pictures are shown: they are read first, and the picture waits for them. This comes
     // before findFrameExt: with delPulldown that takes the marks out of the picture, which is read again after a wait.
-    const bool anchor = m_frame.pict_type != PictureCodingType::B_FRAME;
+    const bool anchor = m_frame.pictureType != CodingType::Bidir;
     int64_t bShownFor = 0;
-    if (anchor && (m_frame.pict_type == PictureCodingType::I_FRAME || m_frame.ref != m_lastRef))
+    if (anchor && (m_frame.pictureType == CodingType::Intra || m_frame.tempRef != m_lastRef))
     {
         const int bRez = timeOfFollowingB(buff, bShownFor);
         if (bRez != 0)
@@ -527,27 +527,27 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
     // its own. When both fields of a picture are I pictures, the second one started a new count, as an I picture
     // does, and was counted as one more picture: a frame longer at each such picture.
     const bool field = m_frame.picture_structure == 1 || m_frame.picture_structure == 2;
-    const bool secondField = field && m_firstFieldPending && m_frame.ref == m_lastRef;
+    const bool secondField = field && m_firstFieldPending && m_frame.tempRef == m_lastRef;
     m_firstFieldPending = field && !secondField;
 
-    if (m_frame.pict_type == PictureCodingType::I_FRAME && !secondField)
+    if (m_frame.pictureType == CodingType::Intra && !secondField)
     {
         m_framesAtGop = -1;
         m_lastRef = -1;
     }
 
-    if (m_frame.ref != m_lastRef)
+    if (m_frame.tempRef != m_lastRef)
     {
         m_framesAtGop++;
-        m_lastRef = m_frame.ref;
+        m_lastRef = m_frame.tempRef;
         m_totalFrameNum++;
         if (StreamReport::counts)
         {
             // A group begins at an I picture: closed or open as its group header says, open where it has none.
-            const bool intra = m_frame.pict_type == PictureCodingType::I_FRAME;
-            const auto type = intra                                             ? StreamReport::Picture::I
-                              : m_frame.pict_type == PictureCodingType::B_FRAME ? StreamReport::Picture::B
-                                                                                : StreamReport::Picture::P;
+            const bool intra = m_frame.pictureType == CodingType::Intra;
+            const auto type = intra                                      ? StreamReport::Picture::I
+                              : m_frame.pictureType == CodingType::Bidir ? StreamReport::Picture::B
+                                                                         : StreamReport::Picture::P;
             const auto group = !intra                     ? StreamReport::Group::None
                                : m_reportGroupHeader == 1 ? StreamReport::Group::Closed
                                                           : StreamReport::Group::Open;
@@ -595,8 +595,8 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
         m_curDts = dts + m_pcrIncPerFrame;
         // after a loss: the I picture goes on at its PES time, and the pictures after it with it, the B pictures
         // shown before it too (MPEGStreamReader::lossMove)
-        if (const int64_t move = lossMove(byteOf(buff), m_frame.pict_type == PictureCodingType::I_FRAME && !secondField,
-                                          m_curPts, m_curDts);
+        if (const int64_t move =
+                lossMove(byteOf(buff), m_frame.pictureType == CodingType::Intra && !secondField, m_curPts, m_curDts);
             move > 0)
         {
             m_curPts += move;
@@ -616,32 +616,32 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
     else
         lossField(byteOf(buff));  // the second field of a picture: not a picture of its own (lossMove)
     m_isFirstFrame = false;
-    m_lastIFrame = m_frame.pict_type == PictureCodingType::I_FRAME;
+    m_lastIFrame = m_frame.pictureType == CodingType::Intra;
 
     return 0;
 }
 
 int MPEG2StreamReader::findFrameExt(uint8_t* buffer)
 {
-    for (uint8_t* nal = MPEGHeader::findNextMarker(buffer, m_bufEnd); nal < m_bufEnd - 4;
-         nal = MPEGHeader::findNextMarker(nal + 4, m_bufEnd))
+    for (uint8_t* nal = MpegUnitHeader::nextStartCode(buffer, m_bufEnd); nal < m_bufEnd - 4;
+         nal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd))
     {
-        if (nal[3] == EXT_START_SHORT_CODE)
+        if (nal[3] == MPEG_SC_EXTENSION)
         {
             BitStreamReader bitReader{};
             try
             {
                 bitReader.setBuffer(nal + 4, m_bufEnd);
                 const auto extType = bitReader.getBits<uint8_t>(4);
-                if (extType == PICTURE_CODING_EXT)
+                if (extType == MPEG_EXT_PICTURE_CODING)
                 {
-                    m_frame.deserializeCodingExtension(bitReader);
+                    m_frame.parseCodingExt(bitReader);
 
                     if (m_removePulldown)
                     {
-                        updateBits(bitReader, m_frame.repeat_first_field_bitpos, 1, 0);
+                        updateBits(bitReader, m_frame.rffBitOffset, 1, 0);
                         if (m_sequence.progressive_sequence)
-                            updateBits(bitReader, m_frame.top_field_first_bitpos, 1, 0);
+                            updateBits(bitReader, m_frame.tffBitOffset, 1, 0);
                     }
                     return 0;
                 }
@@ -674,33 +674,33 @@ int MPEG2StreamReader::timeOfFollowingB(uint8_t* buff, int64_t& shownFor)
     // A limit for a stream that never comes to another I or P picture: the buffer is not filled with it
     static constexpr int MAX_B_PICTURES = 64;
     shownFor = 0;
-    int lastRef = m_frame.ref;
+    int lastRef = m_frame.tempRef;
     int bPictures = 0;
-    for (uint8_t* nal = MPEGHeader::findNextMarker(buff + 1, m_bufEnd);;
-         nal = MPEGHeader::findNextMarker(nal + 4, m_bufEnd))
+    for (uint8_t* nal = MpegUnitHeader::nextStartCode(buff + 1, m_bufEnd);;
+         nal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd))
     {
         if (m_bufEnd - nal < 6)
             return m_eof ? 0 : NOT_ENOUGH_BUFFER;
-        if (nal[3] == SEQ_END_SHORT_CODE)
+        if (nal[3] == MPEG_SC_SEQ_END)
             return 0;
-        if (nal[3] == GOP_START_SHORT_CODE)
+        if (nal[3] == MPEG_SC_GOP)
             lastRef = -1;
-        if (nal[3] != PICTURE_START_SHORT_CODE)
+        if (nal[3] != MPEG_SC_PICTURE)
             continue;
         const int ref = nal[4] << 2 | nal[5] >> 6;
-        const auto type = static_cast<PictureCodingType>((nal[5] >> 3) & 7);
+        const auto type = static_cast<CodingType>((nal[5] >> 3) & 7);
         // The picture coding extension follows the picture header; MPEG-1 has none
-        uint8_t* ext = MPEGHeader::findNextMarker(nal + 4, m_bufEnd);
+        uint8_t* ext = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd);
         if (m_bufEnd - ext < 8)
             return m_eof ? 0 : NOT_ENOUGH_BUFFER;
         const bool codingExt =
-            ext[3] == EXT_START_SHORT_CODE && static_cast<unsigned>(ext[4] >> 4) == PICTURE_CODING_EXT;
+            ext[3] == MPEG_SC_EXTENSION && static_cast<unsigned>(ext[4] >> 4) == MPEG_EXT_PICTURE_CODING;
         const bool frame = !codingExt || (ext[6] & 3) == 3;
         // the second field of a picture coded as two fields, counted as decodePicture counts it, also when both
         // fields are I pictures: such an I field ended the B pictures early
-        if (ref == lastRef && (type != PictureCodingType::I_FRAME || !frame))
+        if (ref == lastRef && (type != CodingType::Intra || !frame))
             continue;
-        if (type != PictureCodingType::B_FRAME)
+        if (type != CodingType::Bidir)
             return 0;
         lastRef = ref;
         bool repeatFirstField = false, topFieldFirst = false;
@@ -725,8 +725,8 @@ void MPEG2StreamReader::updateStreamAR(void* nalUnit, uint8_t* buff, uint8_t* ne
 {
     if (m_ar != VideoAspectRatio::AR_KEEP_DEFAULT)
     {
-        MPEGSequenceHeader::setAspectRatio(buff + 1, m_ar);
-        m_sequence.aspect_ratio_info = static_cast<uint8_t>(m_ar);
+        MpegSequenceInfo::setAspectRatio(buff + 1, m_ar);
+        m_sequence.aspectCode = static_cast<uint8_t>(m_ar);
         m_streamAR = m_ar;
     }
 }
@@ -795,8 +795,8 @@ bool MPEG2StreamReader::sameSequence(const std::vector<uint8_t>& a, const std::v
     const auto extension = [](const std::vector<uint8_t>& v) -> const uint8_t*
     {
         for (size_t i = HEADER_END; i + 10 <= v.size(); ++i)
-            if (v[i] == 0 && v[i + 1] == 0 && v[i + 2] == 1 && v[i + 3] == EXT_START_SHORT_CODE &&
-                (v[i + 4] >> 4) == SEQUENCE_EXT)
+            if (v[i] == 0 && v[i + 1] == 0 && v[i + 2] == 1 && v[i + 3] == MPEG_SC_EXTENSION &&
+                (v[i + 4] >> 4) == MPEG_EXT_SEQUENCE)
                 return v.data() + i + 4;
         return nullptr;
     };
@@ -829,8 +829,8 @@ int MPEG2StreamReader::readPacket(MediaPacket& avPacket)
     {
         // the first unit of the later file
         m_joinPos = nullptr;
-        m_joinHeader = m_curPos[3] == SEQ_START_SHORT_CODE && m_lastUnitCode != SEQ_END_SHORT_CODE &&
-                       m_lastUnitCode != -1 && !m_seqHeaderCopy.empty();
+        m_joinHeader = m_curPos[3] == MPEG_SC_SEQUENCE && m_lastUnitCode != MPEG_SC_SEQ_END && m_lastUnitCode != -1 &&
+                       !m_seqHeaderCopy.empty();
         if (m_joinHeader)
             m_partBefore = m_seqHeaderCopy;
     }
@@ -846,7 +846,7 @@ int MPEG2StreamReader::readPacket(MediaPacket& avPacket)
             m_joinHeader = false;
             if (!sameSequence(m_partBefore, m_seqHeaderCopy))
             {
-                static uint8_t sequenceEnd[4] = {0, 0, 1, SEQ_END_SHORT_CODE};
+                static uint8_t sequenceEnd[4] = {0, 0, 1, MPEG_SC_SEQ_END};
                 m_held = avPacket;
                 m_heldFrame = true;
                 avPacket.payload = sequenceEnd;
@@ -867,7 +867,7 @@ int MPEG2StreamReader::readPacket(MediaPacket& avPacket)
     const uint8_t* d = avPacket.payload;
     if (d != nullptr && avPacket.payloadSize >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 1)
     {
-        if (m_lastUnitCode == SEQ_END_SHORT_CODE)
+        if (m_lastUnitCode == MPEG_SC_SEQ_END)
             ++m_endCodesInside;
         m_lastUnitCode = d[3];
     }
@@ -885,7 +885,7 @@ int MPEG2StreamReader::flushPacket(MediaPacket& avPacket)
         for (int i = 0; i + 3 < avPacket.payloadSize; ++i)
             if (avPacket.payload[i] == 0 && avPacket.payload[i + 1] == 0 && avPacket.payload[i + 2] == 1)
             {
-                if (m_lastUnitCode == SEQ_END_SHORT_CODE)
+                if (m_lastUnitCode == MPEG_SC_SEQ_END)
                     ++m_endCodesInside;
                 m_lastUnitCode = avPacket.payload[i + 3];
                 i += 3;

@@ -39,7 +39,7 @@ class MPEG2StreamReader final : public MPEGStreamReader
         VideoCoding c;
         if (!m_seqExtFound)
             return c;
-        c.profile = m_sequence.profile_escape ? 0 : m_sequence.profile;
+        c.profile = m_sequence.escapedProfile ? 0 : m_sequence.profile;
         c.level = m_sequence.level;
         c.bitDepth = 8;
         c.chroma = m_sequence.chroma_format;
@@ -51,11 +51,11 @@ class MPEG2StreamReader final : public MPEGStreamReader
     {
         return m_nextProgressive >= 0 ? m_nextProgressive == 0 : interlacedBy(curNalUnit);
     }
-    // a sequence header says only the rates of frame_rate_code 1 to 8 (MPEGSequenceHeader::setFrameRate)
+    // a sequence header says only the rates of frame_rate_code 1 to 8 (MpegSequenceInfo::setFrameRate)
     [[nodiscard]] bool carriesFps(const double fps) const override
     {
         for (uint8_t i = 1; i < 9; i++)
-            if (std::abs(frame_rates[i] - fps) < 3e-5)
+            if (std::abs(mpegFpsTable[i] - fps) < 3e-5)
                 return true;
         return false;
     }
@@ -106,9 +106,9 @@ class MPEG2StreamReader final : public MPEGStreamReader
     int64_t m_anchorDuration = 0;
     // When the next B picture is shown
     int64_t m_nextShownPts = PTS_CONST_OFFSET;
-    MPEGSequenceHeader m_sequence;
-    MPEGGOPHeader m_gop;
-    MPEGPictureHeader m_frame;
+    MpegSequenceInfo m_sequence;
+    MpegGopInfo m_gop;
+    MpegPictureInfo m_frame;
     int findFrameExt(uint8_t* buffer);
     [[nodiscard]] int64_t pictureDuration(bool repeatFirstField, bool topFieldFirst) const;
     int timeOfFollowingB(uint8_t* buff, int64_t& shownFor);

@@ -3,42 +3,27 @@
 #ifndef MP3_CODEC_H_
 #define MP3_CODEC_H_
 
-#include <types/types.h>
+#include <cstdint>
 
-class MP3Codec
+// Reads the four-byte frame header of MPEG audio (Layer I, II and III; MPEG-1, MPEG-2 and MPEG-2.5).
+class MpegAudioHeaderParser
 {
    public:
-    MP3Codec()
-        : m_frame_size(0),
-          m_nb_channels(0),
-          m_mode_ext(0),
-          m_mode(0),
-          m_bitrate_index(0),
-          m_sample_rate_index(0),
-          m_sample_rate(0),
-          m_layer(0),
-          m_samples(0),
-          m_bit_rate(0)
-    {
-    }
+    MpegAudioHeaderParser();
 
-    static uint8_t* mp3FindFrame(uint8_t* buff, const uint8_t* end);
-    // The length of the frame whose header is at p, from the header alone; 0 when p holds no header with a length or
-    // the four header bytes are not all there.
-    static int frameSizeAt(const uint8_t* p, const uint8_t* end);
-    int mp3DecodeFrame(uint8_t* buff, const uint8_t* end);
+    // First position from start at which a frame header is found and confirmed, or nullptr.
+    static uint8_t* locateFrame(uint8_t* start, const uint8_t* end);
+    // Frame length in bytes given by the header at p, or 0 when the header gives none.
+    static int lengthFromHeader(const uint8_t* p, const uint8_t* end);
+    // Frame length in bytes of the header at frame, or 0; stores what the header tells in the fields below.
+    int parseFrame(uint8_t* frame, const uint8_t* end);
 
    protected:
-    int m_frame_size;
-    int m_nb_channels;
-    uint8_t m_mode_ext;
-    uint8_t m_mode;
-    uint8_t m_bitrate_index;
-    uint8_t m_sample_rate_index;
-    int m_sample_rate;
-    int8_t m_layer;
-    int m_samples;
-    int m_bit_rate;
+    int m_mpaBitRate;
+    int m_mpaSampleRate;
+    int m_mpaChannels;
+    int8_t m_mpaLayer;
+    int m_mpaFrameSamples;
 };
 
 #endif

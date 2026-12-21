@@ -5471,7 +5471,7 @@ static double mpeg2RateIn(const uint8_t* p, const int size, bool& interlaced)
         if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1 && p[i + 3] == 0xB3)
         {
             const int index = p[i + 7] & 15;
-            fps = index < static_cast<int>(sizeof(frame_rates) / sizeof(frame_rates[0])) ? frame_rates[index] : 0.0;
+            fps = index < static_cast<int>(sizeof(mpegFpsTable) / sizeof(mpegFpsTable[0])) ? mpegFpsTable[index] : 0.0;
             break;
         }
     for (int i = 0; i + 5 < size; i++)
@@ -7343,7 +7343,7 @@ int64_t MatroskaDemuxer::readerRateNs(const int track)
     const bool ownKept =
         hasOwn && given > 0.0 &&
         (std::fabs(given - own) <= own * 0.001 || (interlaced && std::fabs(given - 2 * own) <= 2 * own * 0.001) ||
-         (mpeg2 && !std::any_of(std::begin(frame_rates) + 1, std::end(frame_rates),
+         (mpeg2 && !std::any_of(std::begin(mpegFpsTable) + 1, std::end(mpegFpsTable),
                                 [given](const double rate) { return std::abs(rate - given) < 3e-5; })));
     if (const auto line = m_lineFps.find(trackId); line != m_lineFps.end() && line->second > 0 && hasOwn)
     {

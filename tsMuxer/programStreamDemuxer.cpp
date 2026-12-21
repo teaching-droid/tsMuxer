@@ -642,7 +642,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
     }
 
     const uint8_t* prevBuf = curBuf;
-    curBuf = MPEGHeader::findNextMarker(curBuf, end);
+    curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
     discardSize += curBuf - prevBuf;
 
     while (curBuf <= end - 9)
@@ -682,7 +682,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
                 discardSize += (std::min)(static_cast<int64_t>(packetLen), static_cast<int64_t>(end - curBuf));
                 curBuf += (std::min)(static_cast<ptrdiff_t>(packetLen), end - curBuf);
                 prevBuf = curBuf;
-                curBuf = MPEGHeader::findNextMarker(curBuf, end);
+                curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
                 discardSize += curBuf - prevBuf;
                 continue;
             }
@@ -839,7 +839,7 @@ int ProgramStreamDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSe
             discardSize += 4;
         }
         prevBuf = curBuf;
-        curBuf = MPEGHeader::findNextMarker(curBuf, end);
+        curBuf = MpegUnitHeader::nextStartCode(curBuf, end);
         discardSize += curBuf - prevBuf;
     }
     // ** THE FIRST BYTES OF A START CODE ARE KEPT TOO. ** The search for the next start code takes one or two 0 at the
@@ -1181,7 +1181,7 @@ void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room,
 {
     first = last = -1;
     bool reached = false;  // the unit before ends at cur
-    uint8_t* cur = MPEGHeader::findNextMarker(buf, end);
+    uint8_t* cur = MpegUnitHeader::nextStartCode(buf, end);
     while (end - cur >= room)
     {
         uint8_t* const next = nextUnit(cur, end, fileEnd);
@@ -1197,7 +1197,7 @@ void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room,
             }
         }
         reached = next != nullptr;
-        cur = next ? next : MPEGHeader::findNextMarker(cur + 4, end);
+        cur = next ? next : MpegUnitHeader::nextStartCode(cur + 4, end);
     }
 }
 }  // namespace

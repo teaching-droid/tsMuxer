@@ -1,8 +1,20 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
+
 #include "mp3Codec.h"
 
-static constexpr uint16_t ff_mpa_bitrate_tab[2][3][15] = {
+namespace
+{
+constexpr int HEADER_BYTES = 4;
+constexpr uint32_t SYNC_MASK = 0xFFE00000;
+// Sync, version, layer code and sample-rate index: the fields two neighbouring frame headers must share.
+constexpr uint32_t SAME_STREAM_MASK = 0xFFFE0C00;
+constexpr int BITRATE_FREE = 0;
+constexpr int BITRATE_BAD = 15;
+constexpr int RATE_BAD = 3;
+
+// kbit/s by bit-rate index 0..14; [0] MPEG-1, [1] MPEG-2 and MPEG-2.5; then Layer I, II, III.
+constexpr int KBIT_RATES[2][3][15] = {
     {
         {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448},
         {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},
@@ -15,218 +27,132 @@ static constexpr uint16_t ff_mpa_bitrate_tab[2][3][15] = {
     },
 };
 
-static constexpr uint16_t ff_mpa_freq_tab[3] = {44100, 48000, 32000};
+// MPEG-1 sample rates in Hz by sample-rate index 0..2.
+constexpr int BASE_RATES[3] = {44100, 48000, 32000};
 
-// static constexpr int MPA_STEREO = 0;
-// static constexpr int MPA_JSTEREO = 1;
-// static constexpr int MPA_DUAL = 2;
-static constexpr int MPA_MONO = 3;
-
-// Frame length in bytes from a header alone, or 0 when it cannot be worked out. Deliberately a
-// copy of the arithmetic in mp3DecodeFrame rather than a call to it: this runs while SEARCHING,
-// on bytes that are very often not a frame at all, and it must not disturb the decoder's state.
-static int mp3FrameSizeFromHeader(const uint32_t header)
+struct HeaderFields
 {
-    int lsf, mpeg25;
-    if (header & (1 << 20))
-    {
-        lsf = (header & (1 << 19)) ? 0 : 1;
-        mpeg25 = 0;
-    }
-    else
-    {
-        lsf = 1;
-        mpeg25 = 1;
-    }
-    const int layer = 4 - static_cast<int>((header >> 17) & 3);
-    if (layer == 4)
-        return 0;
-    const unsigned sampleRateIndex = (header >> 10) & 3;
-    if (sampleRateIndex == 3)
-        return 0;
-    const int sampleRate = ff_mpa_freq_tab[sampleRateIndex] >> (lsf + mpeg25);
-    if (sampleRate <= 0)
-        return 0;
-    const unsigned bitrateIndex = (header >> 12) & 0xf;
-    // A free format stream, index 0, has no length in its header. mp3DecodeFrame already refuses
-    // those, so requiring a length here takes nothing away that works today.
-    if (bitrateIndex == 0 || bitrateIndex == 15)
-        return 0;
-    const int padding = static_cast<int>((header >> 9) & 1);
-    int size = ff_mpa_bitrate_tab[lsf][layer - 1][bitrateIndex];
-    switch (layer)
-    {
-    case 1:
-        size = (size * 12000) / sampleRate;
-        size = (size + padding) * 4;
-        break;
-    case 2:
-        size = (size * 144000) / sampleRate;
-        size += padding;
-        break;
-    default:
-    case 3:
-        size = (size * 144000) / (sampleRate << lsf);
-        size += padding;
-        break;
-    }
-    return size;
+    uint32_t word;
+    int layer;      // 1..3, or 4 for the reserved layer code
+    int rateShift;  // 0 MPEG-1, 1 MPEG-2, 2 MPEG-2.5 and the reserved version
+    int bitRateIndex;
+    int rateIndex;
+    int padding;
+    int channels;
+};
+
+bool haveHeaderBytes(const uint8_t* p, const uint8_t* end)
+{
+    return p != nullptr && end != nullptr && end - p >= HEADER_BYTES;
 }
 
-int MP3Codec::frameSizeAt(const uint8_t* p, const uint8_t* end)
+uint32_t readWord(const uint8_t* p)
 {
-    if (end - p < 4)
-        return 0;
-    const uint32_t header = my_ntohl(loadUnaligned<uint32_t>(p));
-    if ((header & 0xffe00000) != 0xffe00000)
-        return 0;
-    return mp3FrameSizeFromHeader(header);
+    return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 |
+           static_cast<uint32_t>(p[3]);
 }
 
-// The fields a real stream keeps constant from one frame to the next: the sync word, the version,
-// the layer and the sample rate. Bitrate and padding are excluded because a variable bitrate file
-// changes both legitimately, frame by frame.
-static constexpr uint32_t MP3_CONSTANT_FIELDS = 0xfffe0c00;
-
-uint8_t* MP3Codec::mp3FindFrame(uint8_t* buff, const uint8_t* end)
+HeaderFields splitHeader(const uint8_t* p)
 {
-    if (buff == nullptr)
+    HeaderFields f{};
+    f.word = readWord(p);
+    const uint32_t version = f.word >> 19 & 3;
+    f.rateShift = version == 3 ? 0 : (version == 2 ? 1 : 2);
+    f.layer = 4 - static_cast<int>(f.word >> 17 & 3);
+    f.bitRateIndex = static_cast<int>(f.word >> 12 & 15);
+    f.rateIndex = static_cast<int>(f.word >> 10 & 3);
+    f.padding = static_cast<int>(f.word >> 9 & 1);
+    f.channels = (f.word >> 6 & 3) == 3 ? 1 : 2;
+    return f;
+}
+
+bool hasSync(const HeaderFields& f) { return (f.word & SYNC_MASK) == SYNC_MASK; }
+
+int sampleRateOf(const HeaderFields& f) { return BASE_RATES[f.rateIndex] >> f.rateShift; }
+
+int kbitRateOf(const HeaderFields& f) { return KBIT_RATES[f.rateShift == 0 ? 0 : 1][f.layer - 1][f.bitRateIndex]; }
+
+int samplesOf(const HeaderFields& f)
+{
+    if (f.layer == 1)
+        return 384;
+    if (f.layer == 3 && f.rateShift != 0)
+        return 576;
+    return 1152;
+}
+
+// Needs a header with sync, a used layer code, bit-rate index 1..14 and sample-rate index 0..2.
+int lengthOf(const HeaderFields& f)
+{
+    const int kbit = kbitRateOf(f);
+    const int rate = sampleRateOf(f);
+    if (f.layer == 1)
+        return (kbit * 12000 / rate + f.padding) * 4;
+    if (f.layer == 3 && f.rateShift != 0)
+        return kbit * 144000 / (2 * rate) + f.padding;
+    return kbit * 144000 / rate + f.padding;
+}
+
+int lengthIfValid(const HeaderFields& f)
+{
+    if (!hasSync(f) || f.layer == 4 || f.rateIndex == RATE_BAD || f.bitRateIndex == BITRATE_FREE ||
+        f.bitRateIndex == BITRATE_BAD)
+        return 0;
+    return lengthOf(f);
+}
+}  // namespace
+
+MpegAudioHeaderParser::MpegAudioHeaderParser()
+    : m_mpaBitRate(0), m_mpaSampleRate(0), m_mpaChannels(0), m_mpaLayer(0), m_mpaFrameSamples(0)
+{
+}
+
+int MpegAudioHeaderParser::lengthFromHeader(const uint8_t* p, const uint8_t* end)
+{
+    if (!haveHeaderBytes(p, end))
+        return 0;
+    return lengthIfValid(splitHeader(p));
+}
+
+uint8_t* MpegAudioHeaderParser::locateFrame(uint8_t* start, const uint8_t* end)
+{
+    if (!haveHeaderBytes(start, end))
         return nullptr;
-    // header
-    for (uint8_t* cur = buff; cur + 4 <= end; cur++)  // a header in the last 4 bytes is tested too
+    for (uint8_t* p = start; end - p >= HEADER_BYTES; ++p)
     {
-        const uint32_t header = my_ntohl(loadUnaligned<uint32_t>(cur));
-        if ((header & 0xffe00000) != 0xffe00000)
+        if (p[0] != 0xFF)
             continue;
-        // layer check
-        if ((header & (3 << 17)) == 0)
+        const HeaderFields f = splitHeader(p);
+        if (!hasSync(f) || f.layer == 4 || f.bitRateIndex == BITRATE_BAD || f.rateIndex == RATE_BAD)
             continue;
-        // bit rate
-        if ((header & (0xf << 12)) == 0xf << 12)
+        const int len = f.bitRateIndex == BITRATE_FREE ? 0 : lengthOf(f);
+        if (len <= HEADER_BYTES)
             continue;
-        // frequency
-        if ((header & (3 << 10)) == 3 << 10)
-            continue;
-
-        // A LONE HEADER IS NOT ENOUGH. The four tests above examine eleven sync bits and three
-        // small fields, which arbitrary data satisfies roughly once every few thousand bytes, so
-        // any sizeable block of non-audio in front of the stream is certain to contain matches. A
-        // metadata tag is exactly that: measured on a real file, a UTF-16 byte order mark inside
-        // the tag passed every test above, and the bytes from there to the true first frame were
-        // written into the output as if they were sound. Demuxing an ordinary tagged file produced
-        // an elementary stream beginning with the track title.
-        //
-        // So require the frame to be CONFIRMED by its successor: a second header exactly one frame
-        // later, agreeing on the fields a stream does not change. Two independent matches at a
-        // computed distance are far beyond coincidence, and this is what the detection path has
-        // always done with its ten frame run; only this search accepted a single hit.
-        const int frameSize = mp3FrameSizeFromHeader(header);
-        if (frameSize <= 4)
-            continue;
-        if (cur + frameSize + 4 <= end)
-        {
-            const uint32_t next = my_ntohl(loadUnaligned<uint32_t>(cur + frameSize));
-            if ((next & MP3_CONSTANT_FIELDS) != (header & MP3_CONSTANT_FIELDS))
-                continue;
-        }
-        // Too near the end of the buffer to look: accept it. Refusing here would discard the last
-        // frame of every stream, which is a certain loss traded against a possible one.
-        return cur;
+        if (end - p < static_cast<int64_t>(len) + HEADER_BYTES)
+            return p;  // too near the end for a second header: one header is enough
+        if ((readWord(p + len) & SAME_STREAM_MASK) == (f.word & SAME_STREAM_MASK))
+            return p;
     }
     return nullptr;
 }
 
-int MP3Codec::mp3DecodeFrame(uint8_t* buff, const uint8_t* end)
+int MpegAudioHeaderParser::parseFrame(uint8_t* frame, const uint8_t* end)
 {
-    // int sample_rate, frame_size, mpeg25, padding;
-    // int sample_rate_index, bitrate_index;
-    int mpeg25, lsf;
-    if (end - buff < 4)
+    if (!haveHeaderBytes(frame, end))
         return 0;
-    const uint32_t header = my_ntohl(loadUnaligned<uint32_t>(buff));
-
-    // ** THE ELEVEN SYNC BITS, WHICH THIS NEVER CHECKED. **
-    //
-    // mp3FindFrame tests them before it will even consider a candidate. This function did not, so
-    // anything at all handed to it came back as a frame with a length derived from whatever the
-    // bytes happened to say. An ID3v2 tag header is the ordinary way to meet that: the four bytes
-    // "ID3" and a version byte parse as Layer II at 11 kHz and return a length of 314.
-    //
-    // The reader is at a real frame boundary when it meets a tag mid stream, so it took those 314
-    // bytes as audio, wrote them out, and landed 58 bytes INSIDE the first real frame after the
-    // tag, which was then thrown away. Measured on a clean stream with a tag pushed in on a frame
-    // boundary: a tag SHORTER than 314 bytes destroys one whole 835 byte frame of audio, a longer
-    // one does not, because the bogus frame stays inside the tag and the resync lands correctly.
-    //
-    // Nothing that is a real frame can fail this test, because a real frame carries these bits by
-    // definition, and the search path already required them of every candidate it returns.
-    if ((header & 0xffe00000) != 0xffe00000)
+    const HeaderFields f = splitHeader(frame);
+    if (!hasSync(f))
         return 0;
-
-    if (header & (1 << 20))
-    {
-        lsf = (header & (1 << 19)) ? 0 : 1;
-        mpeg25 = 0;
-    }
-    else
-    {
-        lsf = 1;
-        mpeg25 = 1;
-    }
-
-    m_layer = static_cast<int8_t>(4 - ((header >> 17) & 3));
-    if (m_layer == 4)
+    m_mpaLayer = static_cast<int8_t>(f.layer);
+    if (f.layer == 4 || f.rateIndex == RATE_BAD)
         return 0;
-    /* extract frequency */
-    m_sample_rate_index = static_cast<uint8_t>((header >> 10) & 3);
-    if (m_sample_rate_index == 3)
-        return 0;  // invalid sample rate
-    m_sample_rate = ff_mpa_freq_tab[m_sample_rate_index] >> (lsf + mpeg25);
-    m_sample_rate_index += 3 * (lsf + mpeg25);
-    // error_protection = ((header >> 16) & 1) ^ 1;
-
-    m_bitrate_index = static_cast<uint8_t>((header >> 12) & 0xf);
-    if (m_bitrate_index == 15)
-        return 0;  // invalid bitrate index
-    const auto padding = static_cast<uint8_t>((header >> 9) & 1);
-    // extension = (header >> 8) & 1;
-    m_mode = static_cast<uint8_t>((header >> 6) & 3);
-    m_mode_ext = static_cast<uint8_t>((header >> 4) & 3);
-    // copyright = (header >> 3) & 1;
-    // original = (header >> 2) & 1;
-    // emphasis = header & 3;
-
-    m_nb_channels = (m_mode == MPA_MONO) ? 1 : 2;
-
-    if (m_bitrate_index != 0)
-    {
-        m_frame_size = ff_mpa_bitrate_tab[lsf][m_layer - 1][m_bitrate_index];
-        m_bit_rate = m_frame_size * 1000;
-        switch (m_layer)
-        {
-        case 1:
-            m_samples = 384;
-            m_frame_size = (m_frame_size * 12000) / m_sample_rate;
-            m_frame_size = (m_frame_size + padding) * 4;
-            break;
-        case 2:
-            m_samples = 1152;
-            m_frame_size = (m_frame_size * 144000) / m_sample_rate;
-            m_frame_size += padding;
-            break;
-        default:
-        case 3:
-            // 1152 samples in MPEG-1, but 576 in MPEG-2 and 2.5, whose frames are half as long
-            m_samples = lsf ? 576 : 1152;
-            m_frame_size = (m_frame_size * 144000) / (m_sample_rate << lsf);
-            m_frame_size += padding;
-            break;
-        }
-    }
-    else
-    {
-        /* if no frame size computed, signal it */
+    m_mpaSampleRate = sampleRateOf(f);
+    if (f.bitRateIndex == BITRATE_BAD)
         return 0;
-    }
-    return m_frame_size;
+    m_mpaChannels = f.channels;
+    if (f.bitRateIndex == BITRATE_FREE)
+        return 0;
+    m_mpaBitRate = kbitRateOf(f) * 1000;
+    m_mpaFrameSamples = samplesOf(f);
+    return lengthOf(f);
 }
