@@ -3016,7 +3016,7 @@ uint8_t* SimplePacketizerReader::frameChainBreak(uint8_t* from, uint8_t* end, co
         if (decodeFrame(frame, end, skipBytes, skipBeforeBytes) <= 0)
         {
             // ** NO FRAME AT OR PAST THE END OF THE DATA. ** A search that does not look at the data, as that of the
-            // DVB subtitle reader, which answers the next byte every time, walked the frame past the end of a file
+            // DVB subtitle reader, which answers the place it is given, walked the frame past the end of a file
             // of a few bytes in these tries. The chain below then read no frame at all, "ran to the end of the data"
             // and was taken: any file of up to ten bytes, abc or a 1 and a new line, under any name, was listed as
             // SUP subtitles.
