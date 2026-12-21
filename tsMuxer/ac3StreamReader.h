@@ -48,6 +48,15 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     bool isIFrame(MediaPacket* packet) override { return isPriorityData(packet); }
     bool isSecondary() override;
     void addTimeGap(int64_t atNs, int64_t gapNs) override;
+    // TrueHD with its AC-3 core: where its first core frame and its first unit are
+    [[nodiscard]] int64_t startGapNs() const override
+    {
+        return m_firstCoreNs >= 0 ? m_firstCoreNs : SimplePacketizerReader::startGapNs() + m_leadNs;
+    }
+    [[nodiscard]] int64_t losslessStartGapNs() const override
+    {
+        return m_firstUnitNs >= 0 ? m_firstUnitNs : startGapNs();
+    }
     // TrueHD with its core times its units by samples (readPacketTHD): the gap, as before; AC-3 alone by its data.
     // Which it is, is known once the reader reads (probeTrueHD): decided there (takePendingJumps).
     void addTimeJump(const int64_t atByte, const int64_t toNs, const int64_t atNs, const int64_t gapNs) override
@@ -146,7 +155,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     int flushPacket(MediaPacket& avPacket) override;
     int readPacketTHD(MediaPacket& avPacket);
 
-    [[nodiscard]] bool needMPLSCorrection() const override;
+    bool overlapsJoin() override;
 
    private:
     bool m_useNewStyleAudioPES;
@@ -156,6 +165,9 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // The TrueHD access units in front of the first AC-3 core frame, which are left out, counted once from the start of
     // the track; -1 when they could not be counted
     int m_leadUnits = 0;
+    int64_t m_leadNs = 0;        // the time of those units, where only the core is written (down-to-ac3)
+    int64_t m_firstCoreNs = -1;  // the times of the first core frame and the first unit handed on (readPacketTHD)
+    int64_t m_firstUnitNs = -1;
     bool m_leadCounted = false;
     bool m_leadApplied = false;
     void applyLeadUnits();
@@ -169,7 +181,9 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     int m_coreMplsIndex = -1;
     double m_coreLastMplsTime = 0.0;
     double m_coreMplsOffset = 0.0;
+    bool m_coreTimeLeftOut = false;  // a core frame was left out whose time is still to be added (overlapsJoin)
     bool m_coreJoinPending = false;  // the next core frame is the first after a seamless join
+    void startCoreMpls();
     bool coreOverlapped();
 };
 

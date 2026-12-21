@@ -591,7 +591,10 @@ void AC3StreamReader::applyLeadUnits()
     const int64_t samples = static_cast<int64_t>(m_leadUnits) * mlp.samplesPerUnit;
     const int64_t lead = samplesToInternal(samples, mlp.sampleRate);
     if (m_downconvertToAC3)
+    {
         m_curPts += static_cast<double>(lead);
+        m_leadNs = llround(static_cast<double>(samples) * 1e9 / mlp.sampleRate);
+    }
     else
     {
         m_totalTHDSamples += samples;
@@ -784,7 +787,62 @@ int AC3StreamReader::flushPacket(MediaPacket& avPacket)
     return rez;
 }
 
-bool AC3StreamReader::needMPLSCorrection() const { return !m_true_hd_mode || m_downconvertToAC3; }
+void AC3StreamReader::startCoreMpls()
+{
+    if (m_coreMplsStarted)
+        return;
+    m_coreMplsStarted = true;
+    if (!m_mplsInfo.empty())
+    {
+        m_coreMplsIndex = 0;
+        m_coreLastMplsTime = (m_mplsInfo[0].OUT_time - m_mplsInfo[0].IN_time) * (INTERNAL_PTS_FREQ / 45000.0);
+    }
+}
+
+// Of a TrueHD track of which the AC-3 core alone is taken (down-to-ac3): the demuxer places the packets of such a track
+// by its TrueHD units, whose clips end closer to the picture than the core's do. At each seamless join the core is set
+// against the times of the playlist, with what the joins before left over; the frames that makes, more than half of
+// one, are left out. Units come here as packets of no data; a core frame's time is added at the last unit behind it.
+bool AC3StreamReader::overlapsJoin()
+{
+    if (!m_true_hd_mode || !m_downconvertToAC3)
+        return false;
+    const double added = getFrameDuration();
+    if (m_coreTimeLeftOut && added > 0)
+    {
+        m_curPts -= added;
+        m_coreTimeLeftOut = false;
+        return false;
+    }
+    startCoreMpls();
+    const auto frame = static_cast<double>(m_frameDuration);
+    if (!m_frameIsCore || m_coreMplsIndex < 0 || frame <= 0)
+        return false;
+    const double begins = m_curPts - added;  // of this core frame
+    static constexpr double eps = INTERNAL_PTS_FREQ / 45000.0 / 2.0;
+    if (begins >= m_coreLastMplsTime - eps && m_coreMplsIndex < static_cast<int>(m_mplsInfo.size()) - 1)
+    {
+        m_coreMplsIndex++;
+        // the sound of a clip cut to the part played is cut by the demuxer (TSDemuxer::keptInPart)
+        if (m_mplsInfo[m_coreMplsIndex].connection_condition == 5 && !m_mplsInfo[m_coreMplsIndex].part.isCut() &&
+            !m_mplsInfo[m_coreMplsIndex - 1].part.isCut())
+            m_coreMplsOffset += begins - m_coreLastMplsTime;
+        m_coreLastMplsTime += (m_mplsInfo[m_coreMplsIndex].OUT_time - m_mplsInfo[m_coreMplsIndex].IN_time) *
+                              (INTERNAL_PTS_FREQ / 45000.0);
+    }
+    if (m_coreMplsOffset <= frame / 2.0)
+        return false;
+    m_coreMplsOffset -= frame;
+    if (added <= 0)
+    {
+        m_coreTimeLeftOut = true;
+        LTRACE(LT_INFO, 2,
+               getCodecInfo().displayName
+                   << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
+                   << floatToTime((begins - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',') << ". Remove frame.");
+    }
+    return true;
+}
 
 // A gap a join puts in the times of the track (addTimeGap). TrueHD with its AC-3 core stamps its core frames and its
 // access units from clocks of their own (readPacketTHD), which the gap of the base class did not reach: the join said
@@ -803,22 +861,14 @@ void AC3StreamReader::addTimeGap(const int64_t atNs, const int64_t gapNs)
 // is gone.
 // ** THE CORE OF TRUEHD LEAVES OUT ITS OVERLAP AT A SEAMLESS JOIN, AS OTHER SOUND DOES. ** At a seamless join
 // (connection_condition 5) of a playlist the sound of the clip before can run on past the end of its play item by up
-// to one frame. A sound track leaves out the frames past the end (SimplePacketizerReader::doMplsCorrection); TrueHD
-// with its AC-3 core did not (needMPLSCorrection), and its core frames were all kept and timed one after another, so
+// to one frame. The demuxer leaves out the frames past the end (TSDemuxer::keepJoinSound); of TrueHD with its AC-3 core
+// it goes by the units, and its core frames were all kept and timed one after another, so
 // the core moved later against the picture at each such join. The access units keep their own times, which follow
 // the picture. At the first core frame after such a join the core clock is set against them: the core frames it is
 // ahead by, more than half of one, are left out (the frame across the end of the clip before is kept).
 bool AC3StreamReader::coreOverlapped()
 {
-    if (!m_coreMplsStarted)
-    {
-        m_coreMplsStarted = true;
-        if (!m_mplsInfo.empty())
-        {
-            m_coreMplsIndex = 0;
-            m_coreLastMplsTime = (m_mplsInfo[0].OUT_time - m_mplsInfo[0].IN_time) * (INTERNAL_PTS_FREQ / 45000.0);
-        }
-    }
+    startCoreMpls();
     if (m_coreMplsIndex < 0 || m_frameDuration <= 0)
         return false;
     const double frame = static_cast<double>(m_frameDuration);
@@ -845,7 +895,7 @@ bool AC3StreamReader::coreOverlapped()
     if (end >= m_coreLastMplsTime - eps && m_coreMplsIndex < static_cast<int>(m_mplsInfo.size()) - 1)
     {
         m_coreMplsIndex++;
-        // as doMplsCorrection: the sound of a clip cut to the part played has no frame to remove at the join
+        // as in overlapsJoin: the sound of a clip cut to the part played has no frame to remove at the join
         if (m_mplsInfo[m_coreMplsIndex].connection_condition == 5 && !m_mplsInfo[m_coreMplsIndex].part.isCut() &&
             !m_mplsInfo[m_coreMplsIndex - 1].part.isCut())
             m_coreJoinPending = true;
@@ -894,6 +944,8 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
             if (coreOverlapped())
                 continue;  // a core frame of the clip before a seamless join that lies past its end: left out
             avPacket.decodeTime = avPacket.presentTime = m_nextAc3Time;
+            if (m_firstCoreNs < 0)
+                m_firstCoreNs = llround(static_cast<double>(m_nextAc3Time) * 1e9 / INTERNAL_PTS_FREQ);
             avPacket.packetFlags |= MediaPacket::IS_CORE_PACKET;
             m_nextAc3Time += m_frameDuration;
             return 0;
@@ -912,6 +964,8 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
             // 192 kHz; the conversion is shared now. A rate of 0 means no major sync was decoded yet.
             if (mlp.sampleRate)
                 avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, mlp.sampleRate);
+            if (mlp.sampleRate && m_firstUnitNs < 0)
+                m_firstUnitNs = llround(static_cast<double>(m_totalTHDSamples) * 1e9 / mlp.sampleRate);
 
             // ** A LATER FILE OF ANOTHER RATE IS SAID. ** The header of the TrueHD (mlp) is read once, and its rate
             // stays the rate of the track: the Decoding line, the descriptor and the clip information give it, as

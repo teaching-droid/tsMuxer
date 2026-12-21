@@ -314,6 +314,11 @@ int MLPStreamReader::readPacket(MediaPacket& avPacket)
         // must not divide by it.
         if (sampleRate)
             avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, sampleRate);
+        if (sampleRate && !m_firstUnitKnown)
+        {
+            m_firstUnitKnown = true;
+            m_firstUnitNs = llround(static_cast<double>(m_totalTHDSamples) * 1e9 / sampleRate);
+        }
 
         m_totalTHDSamples += samplesPerUnit;
         return 0;

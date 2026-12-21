@@ -29,6 +29,14 @@ class SingleFileMuxer final : public AbstractMuxer
     bool close() override;
     void openDstFile() override;
 
+    // The demux of a --cut-start: the time of the first picture written, or of the cut where no picture is (atPicture
+    // false). The name of a sound file says where its sound starts against it.
+    void setCutStart(const int64_t time, const bool atPicture)
+    {
+        m_cut = atPicture ? Cut::AtPicture : Cut::AtTime;
+        m_cutStart = time;
+    }
+
    protected:
     void parseMuxOpt(const std::string& opts) override;
 
@@ -55,6 +63,9 @@ class SingleFileMuxer final : public AbstractMuxer
             CoreOnly       // the core on its own, .ac3
         };
         Part m_part_of = Part::Everything;
+        bool m_sound = false;
+        bool m_begun = false;     // a packet was written,
+        int64_t m_firstTime = 0;  // and the time of the first one
         [[nodiscard]] bool takes(const bool isCorePacket) const
         {
             return m_part_of == Part::Everything || (m_part_of == Part::CoreOnly) == isCorePacket;
@@ -73,6 +84,14 @@ class SingleFileMuxer final : public AbstractMuxer
         ~StreamInfo() { delete[] m_buffer; }
     };
     int m_lastIndex;
+    enum class Cut
+    {
+        None,
+        AtTime,
+        AtPicture
+    };
+    Cut m_cut = Cut::None;  // setCutStart
+    int64_t m_cutStart = 0;
     // ** THE FORCED PICTURES OF A PGS TRACK AS A FILE OF THEIR OWN ** (pgsForcedFilter.h): <name>.forced.sup beside
     // <name>.sup, for a track that has forced pictures and others. The file is made when its first picture is
     // written, so a track without forced pictures, or of forced pictures alone, leaves none.

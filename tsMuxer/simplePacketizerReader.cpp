@@ -34,9 +34,6 @@ SimplePacketizerReader::SimplePacketizerReader()
     m_containerDataType = 0;
     m_containerStreamIndex = 0;
     m_stretch = 1.0;
-    m_curMplsIndex = -1;
-    m_lastMplsTime = 0;
-    m_mplsOffset = 0;
     m_halfFrameLen = 0;
 }
 
@@ -654,27 +651,6 @@ static int64_t tagCeilingRunAt(const uint8_t* p, const uint8_t* end)
         total += len;
     }
     return total;
-}
-
-static constexpr double mplsEps = INTERNAL_PTS_FREQ / 45000.0 / 2.0;
-
-void SimplePacketizerReader::doMplsCorrection()
-{
-    if (m_curMplsIndex == -1)
-        return;
-    if (m_curPts >= (m_lastMplsTime - mplsEps) && m_curMplsIndex < static_cast<int>(m_mplsInfo.size() - 1))
-    {
-        m_curMplsIndex++;
-        // The sound of a clip cut to the part played is cut to it by the demuxer (TSDemuxer::keptInPart), and has no
-        // frame to remove where it meets another part
-        if (m_mplsInfo[m_curMplsIndex].connection_condition == 5 && !m_mplsInfo[m_curMplsIndex].part.isCut() &&
-            !m_mplsInfo[m_curMplsIndex - 1].part.isCut())
-        {
-            m_mplsOffset += m_curPts - m_lastMplsTime;
-        }
-        m_lastMplsTime +=
-            (m_mplsInfo[m_curMplsIndex].OUT_time - m_mplsInfo[m_curMplsIndex].IN_time) * (INTERNAL_PTS_FREQ / 45000.0);
-    }
 }
 
 void SimplePacketizerReader::setBuffer(uint8_t* data, const uint32_t dataLen, bool lastBlock)
@@ -2756,7 +2732,6 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
         m_curPts += frameStep;
         int64_t nextDts = static_cast<int64_t>(m_curPts * m_stretch) + m_timeOffset;
         avPacket.shownDuration = nextDts - avPacket.decodeTime;
-        // doMplsCorrection();
         m_frameNum++;
         m_sentCodec = &getCodecInfo();
         const int taken = frameLen + skipBytes + skipBeforeBytes;
@@ -2775,21 +2750,16 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
         if (m_tagCredit < 0)
             m_tagCredit = 0;
 
-        if (needMPLSCorrection())
+        if (overlapsJoin())
         {
-            if (/*m_demuxMode && */ m_mplsOffset > m_halfFrameLen)
-            {  // overlap frame detected. skip frame
-                if (avPacket.shownDuration)
-                    LTRACE(LT_INFO, 2,
-                           getCodecInfo().displayName
-                               << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
-                               << floatToTime((double)(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                               << ". Remove frame.");
-                m_mplsOffset -= getFrameDuration();
-                m_curPts -= getFrameDuration();
-                return readPacket(avPacket);  // ignore overlapped packet, get next one
-            }
-            doMplsCorrection();
+            if (avPacket.shownDuration)
+                LTRACE(LT_INFO, 2,
+                       getCodecInfo().displayName
+                           << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
+                           << floatToTime((double)(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                           << ". Remove frame.");
+            m_curPts -= getFrameDuration();
+            return readPacket(avPacket);  // ignore overlapped packet, get next one
         }
 
         // The start-up samples an encoder puts in front of the sound (the codec delay of a DTS-HD file) are left out,

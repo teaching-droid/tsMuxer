@@ -304,6 +304,7 @@ class TSDemuxer final : public AbstractDemuxer
         int64_t stepBytes = 0;     // the bytes of the sound of the PES (of one time) that gave the step
         int64_t pesBytes = 0;      // the bytes of the sound of the PES (of one time) being read
         bool sizedFrames = false;  // a constant bit rate: the size of a PES tells its length
+        bool dtsCore = false;      // a PES began with a DTS core frame
         // where the sound of the file being read is on the timeline of the join, less its own times; INT64_MIN: not
         // known
         int64_t onTimeline = INT64_MIN;
@@ -341,6 +342,8 @@ class TSDemuxer final : public AbstractDemuxer
     // or the first file), on that timeline (endJoinFile); m_joinTimelineTrusted: the file being read is one of them
     std::vector<int64_t> m_joinTimeline;
     bool m_joinTimelineTrusted = true;
+    bool m_playlist = false;  // the files are the clips of a playlist (keepJoinSound, endJoinFile)
+    std::vector<std::pair<int64_t, int64_t>> m_clipTimes;  // where they begin and end (FileListIterator)
     bool m_joinSoundDenied = false;  // at the last joint, the pictures refused the base of the sound
     [[nodiscard]] bool shownRunsOn(int pid, int64_t nextShown, int64_t step) const;
     [[nodiscard]] int64_t shownHole(int pid, int64_t end, int count, bool byDts, int64_t step,

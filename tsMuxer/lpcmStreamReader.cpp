@@ -2155,7 +2155,6 @@ int LPCMStreamReader::readSourcePacket(MediaPacket& avPacket)
     const double frameDuration = getFrameDuration();
     avPacket.shownDuration = static_cast<int64_t>(frameDuration);  // m_ptsIncPerFrame;
     m_curPts += frameDuration;
-    doMplsCorrection();
     if ((m_headerType == LPCMHeaderType::htWAVE || m_headerType == LPCMHeaderType::htWAVE64) && !m_demuxMode)
     {
         avPacket.payloadSize = convertWavToPCM(avPacket.payload, avPacket.payload + avPacket.payloadSize);

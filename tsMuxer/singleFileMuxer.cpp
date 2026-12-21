@@ -3,6 +3,8 @@
 #include "singleFileMuxer.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 
 #include <fs/directory.h>
@@ -337,6 +339,7 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
     if (streamInfo->m_fileName.size() > 254)
         LTRACE(LT_ERROR, 2, "Error: File name too long.");
     streamInfo->m_codecReader = codecReader;
+    streamInfo->m_sound = !codecName.empty() && codecName[0] == 'A';
     if (strEndWith(fileExt, string(".thd")) && codecName == "A_AC3")
         streamInfo->m_part_of = StreamInfo::Part::LosslessOnly;
     m_streamInfo[streamIndex].push_back(streamInfo);
@@ -362,6 +365,7 @@ void SingleFileMuxer::intAddStream(const std::string& streamName, const std::str
                 LTRACE(LT_ERROR, 2, "Error: File name too long.");
             extra->m_codecReader = codecReader;
             extra->m_part_of = part;
+            extra->m_sound = true;
             m_streamInfo[streamIndex].push_back(extra);
         }
     }
@@ -638,6 +642,11 @@ bool SingleFileMuxer::muxPacketTo(StreamInfo* streamInfo, MediaPacket& avPacket)
             streamInfo->m_buffer + blockSize + MAX_AV_PACKET_SIZE + ADD_DATA_SIZE, avPacket, nullptr);
         writeOutBuffer(streamInfo);
     }
+    if (!streamInfo->m_begun)
+    {
+        streamInfo->m_begun = true;
+        streamInfo->m_firstTime = avPacket.presentTime;
+    }
     m_lastIndex = avPacket.trackNo;
     streamInfo->m_dts = avPacket.decodeTime;
     streamInfo->m_pts = avPacket.presentTime;
@@ -831,8 +840,20 @@ bool SingleFileMuxer::close()
             // a gap where its first PES are left out (TSDemuxer::demuxOnePacket), which a mux puts in its times; a raw
             // file has none, and the demuxed files muxed again put that sound early by the gap. Known only once the
             // track is read, so it is added to the name here, to the delay the name says already.
-            if (const auto* sound = dynamic_cast<const SimplePacketizerReader*>(streamInfo->m_codecReader);
-                sound && sound->startGapNs() > 0 && streamInfo->m_part <= 1)
+            // ** THE SOUND OF A CUT HAS THE DELAY OF THE CUT. ** With --cut-start the name kept the delay of the whole
+            // track, and the demuxed files muxed again put the sound of a track that starts 500 ms after its picture
+            // those 500 ms late, where the cut left 4 ms. The name says where the first sound written is against the
+            // first picture written (or against the cut, where no picture is written and the name says a delay).
+            const auto* sound = dynamic_cast<const SimplePacketizerReader*>(streamInfo->m_codecReader);
+            const int64_t gapNs = sound == nullptr ? 0
+                                  : streamInfo->m_part_of == StreamInfo::Part::LosslessOnly
+                                      ? sound->losslessStartGapNs()
+                                      : sound->startGapNs();
+            const bool cut = m_cut != Cut::None;
+            const bool namedByCut =
+                cut && streamInfo->m_sound && streamInfo->m_begun &&
+                (m_cut == Cut::AtPicture || stripDelayToken(streamInfo->m_fileName) != streamInfo->m_fileName);
+            if ((namedByCut || (!cut && gapNs > 0)) && streamInfo->m_part <= 1)
             {
                 // only the name of the file changes, not its folder (whose name can hold a dot or a DELAY too)
                 const std::string& old = streamInfo->m_fileName;
@@ -842,7 +863,9 @@ bool SingleFileMuxer::close()
                 const size_t dot = name.find_last_of('.');
                 const std::string base = dot == std::string::npos ? name : name.substr(0, dot);
                 const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
-                const int64_t ms = delayFromFileName(name) + (sound->startGapNs() + 500000) / 1000000;
+                const int64_t ms = cut ? llround(static_cast<double>(streamInfo->m_firstTime - m_cutStart) * 1000.0 /
+                                                 static_cast<double>(INTERNAL_PTS_FREQ))
+                                       : delayFromFileName(name) + (gapNs + 500000) / 1000000;
                 const std::string newName = dir + stripDelayToken(base) + " DELAY " + int64ToStr(ms) + "ms" + ext;
                 // a name that is too long, a source, or a rename that fails: the file keeps its name, and it is said;
                 // the other files are finished all the same
@@ -874,7 +897,11 @@ bool SingleFileMuxer::close()
                     streamInfo->m_fileName = newName;
                 else
                     LTRACE(LT_WARN, 2,
-                           "Warning: " << old << " starts " << ms << " ms after the start of the film, which its name "
+                           "Warning: " << old << " starts " << std::llabs(ms) << (ms < 0 ? " ms before" : " ms after")
+                                       << (!cut                      ? " the start of the film"
+                                           : m_cut == Cut::AtPicture ? " the first picture"
+                                                                     : " the cut")
+                                       << ", which its name "
                                        << "does not say (" << why << "). Give the track timeshift=" << ms
                                        << "ms when it is muxed again.");
             }

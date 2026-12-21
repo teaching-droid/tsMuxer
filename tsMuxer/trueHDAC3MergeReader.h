@@ -62,7 +62,6 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     int readPacket(MediaPacket& avPacket) override;
     int flushPacket(MediaPacket& avPacket) override;
     void writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket) override;
-    [[nodiscard]] bool needMPLSCorrection() const override;
     const std::string getStreamInfo() override;
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override;
 

@@ -3205,6 +3205,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     std::vector<MPLSParser> mplsInfoList;
     std::vector<ClipPart> clipParts;  // the part of each clip that is muxed (cutPlayItems); empty for whole clips
     bool anyPart = false;
+    std::vector<FileListIterator::ClipTimes> clipTimes;  // of the clips of a playlist (FileListIterator::setPlaylist)
 
     // filds for SS PG
     int leftEyeSubStreamIdx = -1;
@@ -3264,6 +3265,9 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 fileList.push_back(fileName);
                 clipParts.push_back(isSubStream ? ClipPart() : mplsInfo.m_playItems[i].part);
                 anyPart = anyPart || clipParts.back().isCut();
+                const MPLSPlayItem& item = mplsInfo.m_playItems[i];
+                clipTimes.emplace_back(item.part.isCut() ? -1 : int64_t{item.IN_time} * 2,
+                                       item.part.isCut() ? -1 : int64_t{item.OUT_time} * 2);
             }
 
             MPLSStreamInfo streamInfo = mplsInfo.getStreamByPID(pid);
@@ -3449,6 +3453,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 timelineRanges.erase(timelineRanges.begin() + i);
             if (static_cast<size_t>(i) < clipParts.size())
                 clipParts.erase(clipParts.begin() + i);
+            if (static_cast<size_t>(i) < clipTimes.size())
+                clipTimes.erase(clipTimes.begin() + i);
         }
     }
     for (const auto& key : keys) m_processedTracks.insert(key);
@@ -3586,6 +3592,8 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     {
         listIterator = new FileListIterator();
         m_iterators.push_back(listIterator);
+        if (fileExt == "mpls" || fileExt == "mpl")
+            listIterator->setPlaylist(clipTimes);
         for (size_t i = 0; i < fileList.size(); ++i)
             if (i < timelineRanges.size())
                 listIterator->addFile(fileList[i], timelineRanges[i]);

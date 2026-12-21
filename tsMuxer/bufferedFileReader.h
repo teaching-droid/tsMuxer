@@ -48,6 +48,17 @@ class FileListIterator final : public FileNameIterator
     }
     // One for each file when any of them is cut to a part; empty otherwise.
     [[nodiscard]] const std::vector<ClipPart>& getClipParts() const { return m_parts; }
+    // Where a clip of a playlist begins and ends on its own clock, as the playlist says (90 kHz), -1 for a clip cut to
+    // a part
+    typedef std::pair<int64_t, int64_t> ClipTimes;
+    // The files are the clips of a Blu-ray playlist, not files joined by the user
+    void setPlaylist(const std::vector<ClipTimes>& times)
+    {
+        m_playlist = true;
+        m_clipTimes = times;
+    }
+    [[nodiscard]] bool isPlaylist() const { return m_playlist; }
+    [[nodiscard]] const std::vector<ClipTimes>& getClipTimes() const { return m_clipTimes; }
     bool getByteRange(int64_t& first, int64_t& end) const override
     {
         if (m_index >= m_parts.size() || !m_parts[m_index].isCut())
@@ -61,7 +72,9 @@ class FileListIterator final : public FileNameIterator
     std::vector<std::string> m_files;
     std::vector<JoinRange> m_ranges;
     std::vector<ClipPart> m_parts;
+    std::vector<ClipTimes> m_clipTimes;
     size_t m_index;
+    bool m_playlist = false;
 };
 
 struct FileReaderData final : ReaderData

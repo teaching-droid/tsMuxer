@@ -427,8 +427,6 @@ void TrueHDAC3MergeReader::reportCoreCoverage()
     LTRACE(LT_WARN, 2, msg.str());
 }
 
-bool TrueHDAC3MergeReader::needMPLSCorrection() const { return false; }
-
 void TrueHDAC3MergeReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     if (m_useNewStyleAudioPES)

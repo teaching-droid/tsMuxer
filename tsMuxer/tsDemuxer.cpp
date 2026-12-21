@@ -201,7 +201,34 @@ enum JoinStart
     JOIN_FEW = 8,  // (a flag) the file holds fewer pictures than its first time shown is looked for in (fileVideoStart)
     // (a flag) the file holds fewer than 8 pictures
     JOIN_SHORT = 16,
+    // (a flag) JOIN_ON, but the picture is no sign that the file goes on inside a group of pictures: an I picture of
+    // MPEG-1, MPEG-2 or VC-1 or an IDR or CRA picture of VVC (their readers go on in the order), or a start that holds
+    // no picture yet, only headers
+    JOIN_NOT_INSIDE = 32,
 };
+// The start of a PES of MPEG-1 or MPEG-2, of VC-1, where an entry point tells it, or of VVC (startKind)
+int otherStartKind(const std::vector<uint8_t>& start, const StreamType stream)
+{
+    const bool vc1 = stream == StreamType::VIDEO_VC1;
+    for (size_t i = 0; i + 5 < start.size(); ++i)
+    {
+        if (start[i] != 0 || start[i + 1] != 0 || start[i + 2] != 1)
+            continue;
+        if (stream == StreamType::VIDEO_H266)
+        {
+            const int type = start[i + 4] >> 3;  // (NAL unit types up to 11 are slices, 7 to 9 of IDR and CRA)
+            if (type < 12)
+                return type >= 7 && type <= 9 ? JOIN_ON | JOIN_NOT_INSIDE : JOIN_ON;
+            continue;
+        }
+        const int code = start[i + 3];
+        if (vc1 && (code == 0x0e || code == 0x0f))
+            return JOIN_ON | JOIN_NOT_INSIDE;
+        if (vc1 ? code == 0x0d : code == 0)
+            return !vc1 && (start[i + 5] >> 3 & 7) == 1 ? JOIN_ON | JOIN_NOT_INSIDE : JOIN_ON;
+    }
+    return JOIN_ON | JOIN_NOT_INSIDE;
+}
 int startKind(const std::vector<uint8_t>& start, const bool h265)
 {
     for (size_t i = 0; i + 4 < start.size(); ++i)
@@ -246,7 +273,7 @@ int startKind(const std::vector<uint8_t>& start, const bool h265)
         const int64_t sliceType = ue();
         return sliceType >= 0 && (sliceType % 5 == 2 || sliceType % 5 == 4) ? JOIN_INTRA : JOIN_ON;
     }
-    return JOIN_ON;
+    return JOIN_ON | JOIN_NOT_INSIDE;
 }
 }  // namespace
 
@@ -2264,6 +2291,16 @@ void TSDemuxer::endJoinFile()
             fileDts.second = last;
     }
     int64_t firstPicture = m_firstVideoPTS;
+    // ** CLIPS OF SOUND ALONE. ** A clip of a playlist without a picture is laid by the times the playlist gives it.
+    const auto clipTimes = [this](const size_t clip)
+    { return clip < m_clipTimes.size() ? m_clipTimes[clip] : std::pair<int64_t, int64_t>{-1, -1}; };
+    const std::pair<int64_t, int64_t> ownTimes = clipTimes(m_curFileNum);
+    const bool soundAlone = firstPicture == -1 && fileDts.first == -1 && ownTimes.first != -1;
+    if (soundAlone)
+    {
+        firstPicture = ownTimes.first;
+        fileDts = {firstPicture, firstPicture + clockDelta(ownTimes.second, firstPicture)};
+    }
     int ownProgram = -1;
     if (const auto stream = m_pmt.pidList.find(m_joinLaidPid); byOwn && stream != m_pmt.pidList.end())
         ownProgram = stream->second.m_programNumber;
@@ -2345,8 +2382,11 @@ void TSDemuxer::endJoinFile()
                 fileVideoStart(next, m_firstVideoPid, nullptr, &nextShown, false, &nextStart, &nextFirstTimes);
             m_joinLaidPid = -1;
         }
+        if (m_joinVideoStart == -1)
+            m_joinVideoStart = nextShown = clipTimes(nextFile).first;
     }
-    const int64_t step = (std::max)(byOwn               ? own->second.joinStep()
+    const int64_t step = (std::max)(soundAlone          ? 0
+                                    : byOwn             ? own->second.joinStep()
                                     : m_videoStepOfJoin ? m_videoDtsGap
                                                         : m_videoShownStep.stepOr(m_videoDtsGap, m_videoDtsGapShown),
                                     int64_t{0});
@@ -2357,6 +2397,9 @@ void TSDemuxer::endJoinFile()
     // file). soundBase: the base that lays the next file so, whatever its decoding times are taken for; INT64_MIN
     // where no track gives it or the tracks disagree.
     static constexpr int64_t SOUND_SLACK = 90;  // 1 ms
+    // ** NOT THE CLIPS OF A PLAYLIST. ** They are cut to the picture, and their sound runs over its end by up to a
+    // frame: laid by it, each clip came up to an eighth of a picture late for its pictures, and that added up over the
+    // joints.
     int64_t soundBase = INT64_MIN;
     int64_t soundStep = 0;  // the step of the sound, of the first track that has one
     for (const auto& [pid, sound] : m_joinSound)
@@ -2365,7 +2408,7 @@ void TSDemuxer::endJoinFile()
             soundStep = sound.step;
             break;
         }
-    if (m_joinVideoStart != -1 && known && m_joinBaseKnown)
+    if (m_joinVideoStart != -1 && known && m_joinBaseKnown && !m_playlist)
     {
         bool agree = true;
         for (const auto& [pid, sound] : m_joinSound)
@@ -2486,6 +2529,7 @@ void TSDemuxer::endJoinFile()
         // refused the base of the sound at the joint before, and this file was not laid on a known place, the sound
         // has no say here.
         static constexpr int64_t SOUND_STEPS = 8;
+        int64_t offStep = 0;  // how far the base of the sound puts that picture beside the step
         const auto onFreePlace = [&]
         {
             const auto tail = m_joinShownTail.find(byOwn ? own->first : m_firstVideoPid);
@@ -2495,15 +2539,42 @@ void TSDemuxer::endJoinFile()
                 return false;
             const int64_t at = soundBase + clockDelta(nextShown, m_joinVideoStart);
             std::vector<int64_t> times = m_joinTimeline;
-            if (m_joinTimelineTrusted)
-                for (const int64_t t : tail->second.times)
-                    times.push_back(baseIn - fileDts.first + fileDts.second + clockDelta(t, fileDts.second));
+            // (the sound of this file is where its pictures are, whether the place of both is known or not: a base
+            // that puts the next file onto one of them comes from sound that ends short of the picture. Not those of
+            // the files before it, which are kept as they were laid, nor those of a file without sound)
+            const std::vector<int64_t>& kept = tail->second.times;
+            const size_t before =
+                shown.count < static_cast<int64_t>(kept.size()) ? kept.size() - static_cast<size_t>(shown.count) : 0;
+            for (size_t i = 0; i < kept.size(); ++i)
+            {
+                const int64_t ownTime = baseIn - fileDts.first + fileDts.second + clockDelta(kept[i], fileDts.second);
+                if (m_joinTimelineTrusted)
+                    times.push_back(ownTime);
+                else if (soundHandedOn && i >= before && ownTime - at < step / 2 && at - ownTime < step / 2)
+                    return false;
+            }
             for (const int64_t t : times)
                 if (t - at < step / 2 && at - t < step / 2)
                     return false;
             const int64_t d = at - *std::max_element(times.begin(), times.end());
             const int64_t steps = d >= 0 ? (d + step / 2) / step : -((-d + step / 2) / step);
-            return std::abs(d - steps * step) <= step / 8;
+            offStep = d - steps * step;
+            // (the step is in whole ticks of 90 kHz: counted from a place many pictures back it says no more than the
+            // sound against the place after this file, which is laid by whole pictures as well)
+            static constexpr int64_t NEAR_STEPS = 32;
+            if (steps > NEAR_STEPS || -steps > NEAR_STEPS)
+            {
+                const int64_t off = soundBase - m_joinBase;
+                offStep = off - (off >= 0 ? (off + step / 2) / step : -((-off + step / 2) / step)) * step;
+            }
+            // (not a picture or more after the place straight after the latest one, where the next file begins with an
+            // I picture: the pictures are shown on without a hole there, and sound that runs over the end of its file
+            // by that much is no sign of one. One that begins with another picture is the rest of a recording split
+            // inside a group of pictures, whose pictures shown before it can come in the file after it)
+            const bool intra = (nextStart & JOIN_KIND) != JOIN_ON || (nextStart & JOIN_NOT_INSIDE) != 0;
+            if (intra && steps > 1 && soundBase - m_joinBase > step / 2)
+                return false;
+            return std::abs(offStep) <= step / 8;
         };
         if (soundBase != INT64_MIN)
         {
@@ -2514,7 +2585,11 @@ void TSDemuxer::endJoinFile()
                     soundDenied = true;
                 else if (m_joinTimelineTrusted || !m_joinSoundDenied)
                 {
-                    m_joinBase = soundBase;
+                    // ** BY WHOLE PICTURES. ** The sound says which place of the pictures it is, and no more: the end
+                    // of the sound of a file is known to a frame or to a packet. Taken as it stood, each file came some
+                    // ms late for its pictures, 172 ms after 60 files with LPCM.
+                    if (std::abs(d) > step / 8)
+                        m_joinBase = soundBase - offStep;
                     bySound = true;
                 }
             }
@@ -2852,6 +2927,28 @@ void TSDemuxer::checkPesRest(const int pid, const bool pesStart, const int count
         m_joinDrop[pid] = 1;  // to its next PES, which decides anew (keepJoinSound)
 }
 
+static bool beginsDtsCore(const uint8_t* data, const uint8_t* end)
+{
+    return data != nullptr && end - data >= 4 && data[0] == 0x7F && data[1] == 0xFE && data[2] == 0x80 &&
+           data[3] == 0x01;
+}
+
+// Whether the PES begins with a frame that stands on its own: an AC-3 frame, a DTS core or, as each of its packets has
+// a header, LPCM. Not one that belongs to the frame before it, as an extension of DTS-HD in a track with cores
+// (dtsCore), a dependent E-AC-3 frame or a TrueHD unit.
+static bool beginsOwnFrame(const StreamType type, const uint8_t* data, const uint8_t* end, const bool dtsCore)
+{
+    if (data == nullptr || end - data < 6)
+        return false;
+    if (type == StreamType::AUDIO_LPCM)
+        return true;
+    if (data[0] == 0x0B && data[1] == 0x77)
+        return (data[5] >> 3) <= 10 || (data[2] >> 6) != 1;  // bsid above 10 is E-AC-3, whose strmtyp 1 is dependent
+    if (!dtsCore && data[0] == 0x64 && data[1] == 0x58 && data[2] == 0x20 && data[3] == 0x25)
+        return true;
+    return beginsDtsCore(data, end);
+}
+
 // Whether a PES of the sound of a join of files is kept, decided where it starts.
 //
 // The audio readers count the frames they are given: the sound of a later file followed on from the end of the sound
@@ -2866,6 +2963,7 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
 {
     soundGapRunsOn(pid, pts);
     JoinSound& sound = m_joinSound[pid];
+    sound.dtsCore = sound.dtsCore || beginsDtsCore(data, dataEnd);
     m_joinSkip.erase(pid);
     m_joinSkipTime.erase(pid);
     // the PES as it is read, for the rest of it that the next file may carry (checkPesRest); a PES left out declares
@@ -2890,7 +2988,10 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             // 60.032 s of AC-3, have the first frame of the next file due where the last frame of the file before
             // starts. That frame was kept as the rest of the one before, and every frame after it with it: the
             // sound of each later file came a frame later than its picture, and over 8 files 224 ms.
-            if (due == sound.lastPes && sound.pesBytes >= 0 && m_joinOneClock)
+            // Nor a whole frame of its own at the start of a clip of a playlist: both clips can hold the frame across
+            // the joint, each with the same time.
+            if (due == sound.lastPes && sound.pesBytes >= 0 && m_joinOneClock &&
+                !(m_playlist && beginsOwnFrame(type, data, dataEnd, sound.dtsCore)))
                 return true;
             // Where the sound before ends: the last PES of the file before may hold fewer frames than the others,
             // which for a sound of a constant bit rate its size tells, against the PES that gave the step. A PES
@@ -5504,14 +5605,17 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                     m_joinOpenField = field > 0 && !second;
                 }
                 // (of a later file of a join: the kind of its first picture, fileVideoStart)
-                if (m_laterJoinProbe && !loneSecondField && m_fileFirstDts.find(pid) == m_fileFirstDts.end() &&
-                    (streamInfo->second.m_streamType == StreamType::VIDEO_H264 ||
-                     streamInfo->second.m_streamType == StreamType::VIDEO_H265))
+                if (const StreamType type = streamInfo->second.m_streamType;
+                    m_laterJoinProbe && !loneSecondField && m_fileFirstDts.find(pid) == m_fileFirstDts.end() &&
+                    (type == StreamType::VIDEO_H264 || type == StreamType::VIDEO_H265 ||
+                     type == StreamType::VIDEO_MPEG1 || type == StreamType::VIDEO_MPEG2 ||
+                     type == StreamType::VIDEO_VC1 || type == StreamType::VIDEO_H266))
                 {
                     bool complete = true;
-                    m_fileStartKind[pid] =
-                        startKind(pesStart(pkt, pid, frameData + pesPacket->getHeaderLength(), 16384, &complete),
-                                  streamInfo->second.m_streamType == StreamType::VIDEO_H265);
+                    const auto start = pesStart(pkt, pid, frameData + pesPacket->getHeaderLength(), 16384, &complete);
+                    m_fileStartKind[pid] = type == StreamType::VIDEO_H264 || type == StreamType::VIDEO_H265
+                                               ? startKind(start, type == StreamType::VIDEO_H265)
+                                               : otherStartKind(start, type);
                 }
                 if (!loneSecondField)
                     m_fileFirstDts.try_emplace(pid, curDts);
@@ -7172,6 +7276,8 @@ void TSDemuxer::setFileIterator(FileNameIterator* itr)
     {
         m_joinFiles = list->getFiles();
         m_clipParts = list->getClipParts();
+        m_playlist = list->isPlaylist();
+        m_clipTimes = list->getClipTimes();
     }
     const auto br = dynamic_cast<BufferedFileReader*>(m_bufferedReader);
     if (br)

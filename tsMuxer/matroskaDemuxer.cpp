@@ -2779,7 +2779,9 @@ int MatroskaDemuxer::readInfo()
         case kIdDuration:
         {
             double ns = readFloatValue(length) * static_cast<double>(m_timestampScale);
-            if (!(ns > 0))  // below 0 or not a number: none given
+            // Below 0 or not a number: none given. Nor where a subtitle without an end, a duration of 2^32-1 ms (as in
+            // parseBlock), was counted in.
+            if (!(ns > 0) || ns >= 4294967295e6)
                 ns = 0;
             fileDuration =
                 ns >= -9223372036854775808.0 && ns < 9223372036854775808.0 ? static_cast<int64_t>(ns) : INT64_MIN;
@@ -3497,7 +3499,9 @@ void MatroskaDemuxer::readBlockGroup(const int64_t clusterTime)
             readElementSize(&length);
             if (m_isEOF)
                 break;
-            duration = static_cast<int64_t>(readUintValue(length));
+            // (a writer gives a subtitle whose end it does not know 2^32 - 1: no duration)
+            if (const uint64_t ticks = readUintValue(length); ticks != UINT32_MAX)
+                duration = static_cast<int64_t>(ticks);
             break;
         case kIdDiscardPadding:
             readElementId(&id, nullptr);
@@ -3758,7 +3762,8 @@ void MatroskaDemuxer::parseBlock(uint8_t* body, const int bodySize, const int64_
         {
             unpackFrame(frame, frameSize);
             limitClusterUnpack(frameSize);
-            cur = m_tmpBuffer.data();
+            if (!m_tmpBuffer.isEmpty())  // else an empty frame, at a place that can be read
+                cur = m_tmpBuffer.data();
             curSize = sliceSize = static_cast<int>(m_tmpBuffer.size());
         }
         if (!sliceFits(curSize, sliceSize, strip))
@@ -4248,7 +4253,7 @@ void walkTrackBlocks(EbmlScan& scan, const int64_t from, const int64_t segmentEn
                     blockEnd = fieldBody + fieldSize;
                 }
                 else if (field == kIdBlockDuration && scan.readUInt(fieldBody, fieldSize, value))
-                    duration = static_cast<int64_t>(value);
+                    duration = value == UINT32_MAX ? duration : static_cast<int64_t>(value);
                 else if (field == kIdReferenceBlock)
                     key = false;
                 scan.pos = fieldBody + fieldSize;

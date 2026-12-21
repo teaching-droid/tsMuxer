@@ -31,6 +31,8 @@ class MLPStreamReader : public SimplePacketizerReader, public TrueHdHeader
     int readPacket(MediaPacket& avPacket) override;
     int flushPacket(MediaPacket& avPacket) override;
     void addTimeGap(int64_t atNs, int64_t gapNs) override { m_thdGaps.emplace_back(atNs, gapNs); }
+    // The units left out before the first major sync, and a gap of a cut part
+    [[nodiscard]] int64_t startGapNs() const override { return m_firstUnitNs; }
     void addTimeJump(int64_t, int64_t, const int64_t atNs, const int64_t gapNs) override
     {
         if (gapNs >= 0)  // a PES mark is no gap
@@ -46,6 +48,8 @@ class MLPStreamReader : public SimplePacketizerReader, public TrueHdHeader
     // access unit has been handed on yet; -1 when they could not be counted
     int m_preSyncUnits = 0;
     bool m_started = false;
+    int64_t m_firstUnitNs = 0;  // the time of the first unit handed on
+    bool m_firstUnitKnown = false;
     // The gaps of addTimeGap: the times of the units are counted in samples (m_totalTHDSamples), from the first
     // access unit of the track, not by the base class
     std::vector<std::pair<int64_t, int64_t>> m_thdGaps;

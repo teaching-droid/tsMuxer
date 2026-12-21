@@ -37,6 +37,7 @@
 #include "mkvCopyStreamReader.h"
 #include "mpegStreamReader.h"
 #include "scanChecks.h"
+#include "singleFileMuxer.h"
 #include "subTrackFilter.h"
 #include "tsMuxer.h"
 #include "utf8Converter.h"
@@ -1956,6 +1957,36 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         METADemuxer::packetLeftOut(packet);
     };
 
+    // ** A DISPLAY SET OF SUBTITLES IS CUT WHOLE, BY THE TIME OF ITS COMPOSITION. ** The palette, the picture and the
+    // end of a set are decoded before the time it is shown, up to about 70 ms, and each segment was left out by its own
+    // time: a --cut-start between them wrote the composition without its picture, and the subtitle was not shown. As in
+    // the parts of a playlist (TSDemuxer::keptInPart). A segment before the first composition goes by its own time.
+    struct DisplaySet
+    {
+        bool open = false;
+        int64_t shown = 0;
+    };
+    std::map<int, DisplaySet> displaySets;
+    const auto shownTime = [&](const MediaPacket& packet)
+    {
+        if (packet.codecNumber != CODEC_S_PGS)
+            return packet.presentTime;
+        DisplaySet& set = displaySets[packet.trackNo];
+        // (a segment drawn for a demux has its "PG" header and two times in front of it; only the first piece of a
+        // segment handed on in pieces starts one)
+        int segment = -1;
+        if (packet.payload != nullptr && packet.payloadSize > 0 && (packet.packetFlags & MediaPacket::FORCE_NEW_FRAME))
+            segment =
+                packet
+                    .payload[packet.payloadSize > 10 && packet.payload[0] == 'P' && packet.payload[1] == 'G' ? 10 : 0];
+        if (segment == 0x16)  // the composition
+            set = {true, packet.presentTime};
+        const int64_t shown = set.open ? set.shown : packet.presentTime;
+        if (segment == 0x80)  // the end of the set
+            set.open = false;
+        return shown;
+    };
+
     // Only this loop looks at the signal: a signal before or after it ends the program as before (main). It stops
     // watching where it ends, not where the mux does: a request that came while the output was being finished was
     // taken, nobody looked at it any more, and the job ran on to its end.
@@ -2008,6 +2039,7 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
                 m_pausesNoted = 0;
             from->second = (std::min)(from->second, avPacket.presentTime);
         }
+        const int64_t shownAt = m_cutStart > 0 || m_cutEnd > 0 ? shownTime(avPacket) : avPacket.presentTime;
         if (m_cutStart > 0)
         {
             if (avPacket.presentTime >= m_cutStart)
@@ -2035,7 +2067,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             if (avPacket.codecNumber == CODEC_S_MKVCOPY && avPacket.presentTime < from && avPacket.presentTime + avPacket.shownDuration > from)
                 if (auto* copy = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.producer); copy && copy->endsAtCut())
                     copy->reshapeLast(avPacket, from, avPacket.presentTime + avPacket.shownDuration - from);
-            if (avPacket.presentTime < from || !keptAfterCutStart(avPacket))
+            if ((avPacket.codecNumber == CODEC_S_PGS ? shownAt : avPacket.presentTime) < from ||
+                !keptAfterCutStart(avPacket))
             {
                 leftOut(avPacket);
                 continue;
@@ -2136,7 +2169,9 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
                         endedByCut.insert(avPacket.trackNo);
                 }
             }
-            else if ((endByDecoding ? avPacket.decodeTime : avPacket.presentTime) >= m_cutEnd)
+            else if ((endByDecoding
+                          ? avPacket.decodeTime
+                          : (avPacket.codecNumber == CODEC_S_PGS ? shownAt : avPacket.presentTime)) >= m_cutEnd)
                 endedByCut.insert(avPacket.trackNo);
             // With cover, the first picture of the main video shown at or after the cut, kept or not: the one a disc
             // stops before, and the next part starts with. It is known once a picture decoded after its time is read.
@@ -2240,6 +2275,10 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     // at a key picture, before the cut (--cut-pictures=cover) or after it (inside), and nothing said by how much they
     // differ, which a mux of the files needs to know.
     const auto mainFirst = firstMuxed.find(m_cutMainVideo);
+    // (the names of the sound files say it too: they carried the delay of the track that is not cut)
+    if (auto* files = dynamic_cast<SingleFileMuxer*>(m_mainMuxer.get()); files && m_cutStart > 0)
+        files->setCutStart(mainFirst != firstMuxed.end() ? mainFirst->second : m_cutStart,
+                           mainFirst != firstMuxed.end());
     if (m_demuxMode && m_cutStart > 0 && mainFirst != firstMuxed.end())
         for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
         {

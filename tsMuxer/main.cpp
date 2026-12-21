@@ -7565,6 +7565,8 @@ static int runMakeSample(int argc, char** argv, const std::string& reportFile, c
             "The sample is written to " + zipName + ". Attach that file to the problem report: it holds " +
             (discFilesOnly.empty() ? inZip : std::string("the files of the disc")) + " and this run's report.";
         diagReport::traceShownLater(LT_INFO, written);
+        exitCode = withReadErrors(exitCode);  // (the report tells it, and how this run ends)
+        g_readErrorDone = failedReads::any();
         diagReport::close(exitCode);
         try
         {

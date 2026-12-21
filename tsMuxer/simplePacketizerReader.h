@@ -69,19 +69,11 @@ class SimplePacketizerReader : public AbstractStreamReader
     void addTimeGap(int64_t atNs, int64_t gapNs) override;
     // A gap at the very start of the track (a cut part's sound that begins after PES left out,
     // TSDemuxer::demuxOnePacket), in ns, once applied: a demux writes it into the name of the file (SingleFileMuxer)
-    [[nodiscard]] int64_t startGapNs() const { return m_startGapNs; }
+    [[nodiscard]] virtual int64_t startGapNs() const { return m_startGapNs; }
+    // The same for the TrueHD alone of a track that carries an AC-3 core
+    [[nodiscard]] virtual int64_t losslessStartGapNs() const { return startGapNs(); }
     void addTimeJump(int64_t atByte, int64_t toNs, int64_t atNs, int64_t gapNs) override;
-    void setMPLSInfo(const std::vector<MPLSPlayItem>& mplsInfo)
-    {
-        m_mplsInfo = mplsInfo;
-        if (!m_mplsInfo.empty())
-        {
-            m_curMplsIndex = 0;
-            m_lastMplsTime = (m_mplsInfo[0].OUT_time - m_mplsInfo[0].IN_time) * (INTERNAL_PTS_FREQ / 45000.0);
-        }
-        else
-            m_curMplsIndex = -1;
-    }
+    void setMPLSInfo(const std::vector<MPLSPlayItem>& mplsInfo) { m_mplsInfo = mplsInfo; }
 
     // split point can be on any frame
     virtual bool isIFrame(MediaPacket* packet) { return true; }
@@ -114,7 +106,10 @@ class SimplePacketizerReader : public AbstractStreamReader
     // whose description needs more than that frame reads ahead in it; the others give getStreamInfo().
     virtual std::string getStreamInfoAt(const uint8_t* frame, const uint8_t* end) { return getStreamInfo(); }
     virtual void setTestMode(bool value) {}
-    [[nodiscard]] virtual bool needMPLSCorrection() const { return true; }
+    // Whether the frame just read lies past the end of its clip at a seamless join of a playlist and is left out. The
+    // demuxer leaves out such frames (TSDemuxer::keepJoinSound), but where it cannot tell them apart: the AC-3 core
+    // alone of a TrueHD track (AC3StreamReader).
+    virtual bool overlapsJoin() { return false; }
 
     /// Called by probeStream() after a successful checkStream() to let each
     /// codec fill codec-specific fields in the discovery data.  Override in
@@ -190,7 +185,6 @@ class SimplePacketizerReader : public AbstractStreamReader
 
    protected:
     // uint8_t* m_tmpBuffer;
-    int m_curMplsIndex;
     double m_stretch;
     std::vector<uint8_t> m_tmpBuffer;
     int64_t m_processedBytes;
@@ -333,14 +327,11 @@ class SimplePacketizerReader : public AbstractStreamReader
     }
 
    protected:
-    double m_lastMplsTime;
-    double m_mplsOffset;
     double m_halfFrameLen;
 
     int m_containerDataType;
     int m_containerStreamIndex;
     std::vector<MPLSPlayItem> m_mplsInfo;
-    void doMplsCorrection();
 
    public:
     // For the end of the job, beside getLostSize: what the frames found carry (with what a frame skips), what the tags
