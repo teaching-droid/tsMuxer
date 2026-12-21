@@ -1,79 +1,75 @@
+// Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
+// Apache License 2.0, see LICENSE and NOTICE.
 #include "checkboxedheaderview.h"
 
 #include <QPainter>
+#include <QStyle>
+#include <QStyleOptionButton>
 
-QnCheckBoxedHeaderView::QnCheckBoxedHeaderView(QWidget* parent)
-    : base_type(Qt::Horizontal, parent), m_checkState(Qt::Unchecked), m_checkColumnIndex(0)
+namespace
 {
-    connect(this, &QnCheckBoxedHeaderView::sectionClicked, this, &QnCheckBoxedHeaderView::at_sectionClicked);
+constexpr int kTickSection = 0;   // section that carries the box
+constexpr int kBoxLeftInset = 4;  // gap between the section's left edge and the box area
+constexpr int kTickHintWidth = 15;
+}  // namespace
+
+TrackTickHeader::TrackTickHeader(QWidget* parent) : QHeaderView(Qt::Horizontal, parent)
+{
+    connect(this, &QHeaderView::sectionClicked, this, &TrackTickHeader::onSectionClicked);
 }
 
-void QnCheckBoxedHeaderView::setCheckState(Qt::CheckState state)
+void TrackTickHeader::setTickState(Qt::CheckState state)
 {
-    if (state == m_checkState)
+    if (state == m_tick)
         return;
-    m_checkState = state;
-    emit checkStateChanged(state);
-
+    m_tick = state;
     viewport()->update();
+    emit tickStateChanged(state);
 }
 
-void QnCheckBoxedHeaderView::paintSection(QPainter* painter, const QRect& rect, int logicalIndex) const
+Qt::CheckState TrackTickHeader::tickState() const { return m_tick; }
+
+void TrackTickHeader::onSectionClicked(int logicalIndex)
+{
+    if (logicalIndex != kTickSection)
+        return;
+    setTickState(m_tick == Qt::Checked ? Qt::Unchecked : Qt::Checked);
+}
+
+void TrackTickHeader::paintSection(QPainter* painter, const QRect& rect, int logicalIndex) const
 {
     painter->save();
-    base_type::paintSection(painter, rect, logicalIndex);
+    QHeaderView::paintSection(painter, rect, logicalIndex);
     painter->restore();
 
-    if (logicalIndex == m_checkColumnIndex)
-    {
-        if (!rect.isValid())
-            return;
-        QStyleOptionButton opt;
-        opt.initFrom(this);
-
-        QStyle::State state = QStyle::State_Raised;
-        if (isEnabled())
-            state |= QStyle::State_Enabled;
-        if (window()->isActiveWindow())
-            state |= QStyle::State_Active;
-
-        switch (m_checkState)
-        {
-        case Qt::Checked:
-            state |= QStyle::State_On;
-            break;
-        case Qt::Unchecked:
-            state |= QStyle::State_Off;
-            break;
-        default:
-            state |= QStyle::State_NoChange;
-            break;
-        }
-
-        opt.rect = rect.adjusted(4, 0, 0, 0);
-        opt.state |= state;
-        opt.text = QString();
-        painter->save();
-        style()->drawControl(QStyle::CE_CheckBox, &opt, painter, this);
-        painter->restore();
-    }
-}
-
-QSize QnCheckBoxedHeaderView::sectionSizeFromContents(int logicalIndex) const
-{
-    QSize size = base_type::sectionSizeFromContents(logicalIndex);
-    if (logicalIndex != m_checkColumnIndex)
-        return size;
-    size.setWidth(15);
-    return size;
-}
-
-void QnCheckBoxedHeaderView::at_sectionClicked(int logicalIndex)
-{
-    if (logicalIndex != m_checkColumnIndex)
+    if (logicalIndex != kTickSection || !rect.isValid())
         return;
-    if (m_checkState != Qt::Checked)
-        setCheckState(Qt::Checked);
+
+    QStyleOptionButton box;
+    box.initFrom(this);
+    box.state |= QStyle::State_Raised;
+    if (isEnabled())
+        box.state |= QStyle::State_Enabled;
+    if (window()->isActiveWindow())
+        box.state |= QStyle::State_Active;
+    if (m_tick == Qt::Checked)
+        box.state |= QStyle::State_On;
+    else if (m_tick == Qt::Unchecked)
+        box.state |= QStyle::State_Off;
     else
-        setCheckState(Qt::Unchecked);
+        box.state |= QStyle::State_NoChange;
+    box.text.clear();
+    box.rect = rect.adjusted(kBoxLeftInset, 0, 0, 0);
+
+    painter->save();
+    style()->drawControl(QStyle::CE_CheckBox, &box, painter, this);
+    painter->restore();
+}
+
+QSize TrackTickHeader::sectionSizeFromContents(int logicalIndex) const
+{
+    QSize size = QHeaderView::sectionSizeFromContents(logicalIndex);
+    if (logicalIndex == kTickSection)
+        size.setWidth(kTickHintWidth);
+    return size;
 }

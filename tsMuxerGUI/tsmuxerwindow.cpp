@@ -1121,13 +1121,13 @@ TsMuxerWindow::TsMuxerWindow()
 
     ui->outFileName->setText(getDefaultOutputFileName());
 
-    m_header = new QnCheckBoxedHeaderView(this);
+    m_header = new TrackTickHeader(this);
     ui->trackLV->setHorizontalHeader(m_header);
     ui->trackLV->horizontalHeader()->setStretchLastSection(true);
     m_header->setVisible(true);
     m_header->setSectionsClickable(true);
 
-    connect(m_header, &QnCheckBoxedHeaderView::checkStateChanged, this, &TsMuxerWindow::at_sectionCheckstateChanged);
+    connect(m_header, &TrackTickHeader::tickStateChanged, this, &TsMuxerWindow::at_sectionCheckstateChanged);
 
     /////////////////////////////////////////////////////////////
     for (int i = 0; i <= 3600; i += 5 * 60) ui->memoChapters->insertPlainText(floatToTime(i, '.') + '\n');
@@ -5020,11 +5020,11 @@ void TsMuxerWindow::trackLVItemChanged(QTableWidgetItem* item)
             uncheckedExist = true;
     }
     if (checkedExist && uncheckedExist)
-        m_header->setCheckState(Qt::PartiallyChecked);
+        m_header->setTickState(Qt::PartiallyChecked);
     else if (checkedExist)
-        m_header->setCheckState(Qt::Checked);
+        m_header->setTickState(Qt::Checked);
     else
-        m_header->setCheckState(Qt::Unchecked);
+        m_header->setTickState(Qt::Unchecked);
     update();
     disableUpdatesCnt--;
 }

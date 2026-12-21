@@ -1,29 +1,33 @@
+// Copyright 2026 teaching-droid (https://github.com/teaching-droid/tsMuxer).
+// Apache License 2.0, see LICENSE and NOTICE.
 #ifndef CHECKBOXEDHEADERVIEW_H
 #define CHECKBOXEDHEADERVIEW_H
 
 #include <QHeaderView>
 
-class QnCheckBoxedHeaderView : public QHeaderView
+// Horizontal header whose first section shows a tri-state check box. A click on that section ticks the box, or
+// clears it when it is ticked.
+class TrackTickHeader : public QHeaderView
 {
     Q_OBJECT
-    typedef QHeaderView base_type;
 
    public:
-    explicit QnCheckBoxedHeaderView(QWidget* parent = nullptr);
+    explicit TrackTickHeader(QWidget* parent = nullptr);
 
-    Qt::CheckState checkState() const { return m_checkState; }
-    void setCheckState(Qt::CheckState state);
+    void setTickState(Qt::CheckState state);
+    Qt::CheckState tickState() const;
+
    signals:
-    void checkStateChanged(Qt::CheckState state);
+    void tickStateChanged(Qt::CheckState state);
 
    protected:
     void paintSection(QPainter* painter, const QRect& rect, int logicalIndex) const override;
     QSize sectionSizeFromContents(int logicalIndex) const override;
 
    private:
-    void at_sectionClicked(int logicalIndex);
-    Qt::CheckState m_checkState;
-    int m_checkColumnIndex;
+    void onSectionClicked(int logicalIndex);
+
+    Qt::CheckState m_tick = Qt::Unchecked;
 };
 
 #endif

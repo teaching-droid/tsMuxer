@@ -42,7 +42,7 @@ namespace Ui
 class TsMuxerWindow;
 }
 
-class QnCheckBoxedHeaderView;
+class TrackTickHeader;
 class FontSettingsTableModel;
 class LangCodesModel;
 class QSettings;
@@ -477,7 +477,7 @@ class TsMuxerWindow : public QWidget
     QStringList m_madeCores;
     QString m_coreEncoderPath;  // the program chosen by the user, kept in the settings
     QString m_lastBuiltMeta;    // the meta file last built from the settings
-    QnCheckBoxedHeaderView* m_header;
+    TrackTickHeader* m_header;
     PlayerLauncher* m_player = nullptr;  // made at the first preview (previewPlayer)
     QString lastSourceDir;
 
