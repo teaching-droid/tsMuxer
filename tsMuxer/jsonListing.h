@@ -76,6 +76,7 @@ Value& doc();
 
 // The reason a listing failed, for "error"; without one, finish() takes the last line of the error output.
 void fail(const std::string& message);
+void failAlso(const std::string& message);  // added to the message of fail, if there is one
 
 // Writes the document to the standard output. With an exit code other than 0 it has "error": the code and the message.
 void finish(int exitCode);

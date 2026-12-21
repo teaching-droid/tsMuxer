@@ -4,6 +4,7 @@
 #define AUDIO_CONVERT_H_
 
 #include <string>
+#include <vector>
 
 // ** SOUND A DISC DOES NOT CARRY, CONVERTED BY THE USER'S FFMPEG. ** A Blu-ray carries LPCM, AC-3 and DTS (and their
 // extensions); a player has to play only those. AAC, MP3, Opus, Vorbis, FLAC and the like from an MKV or MP4 file
@@ -88,6 +89,12 @@ std::string codecOf(const Spec& spec);
 // Converts the track into a file of the folder for temporary files and returns its name in `made`. ffmpeg is the
 // one found (dvLayer::ffmpegToUse). Returns the reason when it failed; empty when the file was made.
 std::string run(const std::string& ffmpeg, const Source& source, const Spec& spec, std::string& made, bool& aligned);
+
+// Reads each file run() converted a track of to its end, but for those of `readHere`, which the job itself read, and
+// those run() has read whole already:
+// ffmpeg takes a read the system refused for the end of the file and ends well, with the sound cut short there. The
+// refused read is noted then (failedReads).
+void readSources(const std::vector<std::string>& readHere);
 
 // Of a file run() made: the name a demux gives it, as the track it was made from would have, "film.mkv" for the name of
 // the source and ".track_2" for its track (empty for a raw file). False for any other file.

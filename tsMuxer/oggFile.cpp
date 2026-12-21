@@ -86,6 +86,7 @@ class PageReader
     const uint8_t* at() const { return m_buf.data() + m_pos; }
     void skip(const size_t n) { m_pos += n; }
     int64_t offset() const { return m_offset + static_cast<int64_t>(m_pos); }
+    int64_t bytesRead() const { return m_offset + static_cast<int64_t>(m_len); }
     // Another page begins after the current position, in the data read; after a need() that failed that is all the
     // rest of the file
     bool pageAfter() const
@@ -398,6 +399,12 @@ bool prepareOggFile(const std::string& fileName)
     if (ec || !file)
         return false;  // said by whatever opens it, as for any file that cannot be opened
     readFiles::note(name);
+    // a file stream takes a read the system refused for the end of the file
+    const auto readShort = [&fileSize](const int64_t got)
+    {
+        if (got < fileSize)
+            failedReads::note("the system gave " + std::to_string(got) + " bytes of " + std::to_string(fileSize));
+    };
     if (fileSize > MAX_OGG_BYTES)
         THROW(ERR_SOURCE, "The Ogg file " << name << " is " << fileSize / (1024 * 1024)
                                           << " MiB. tsMuxeR reads an Ogg file into memory, up to "
@@ -548,6 +555,7 @@ bool prepareOggFile(const std::string& fileName)
             s->ended = true;
         in.skip(pageSize);
     }
+    readShort(in.bytesRead());
     // a file cut off: the packets of its last page with a position are placed, the rest go on from them
     for (Stream& s : streams)
         if ((s.kind == Kind::opus || s.kind == Kind::vorbis) && s.lengths.size() > s.timed && s.pos != INT64_MIN)
@@ -612,7 +620,7 @@ bool prepareOggFile(const std::string& fileName)
                        << MAX_FILLED_SAMPLES / 48000 / 3600
                        << " hours in one file). There the sound after the hole comes that much earlier.");
     }
-    if (endsInsidePage)
+    if (endsInsidePage && in.bytesRead() >= fileSize)
         LTRACE(LT_WARN, 2,
                "Warning: the Ogg file " << name
                                         << " ends inside a page: it was cut off there, and the sound of that page is "

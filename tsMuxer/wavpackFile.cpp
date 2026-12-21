@@ -191,6 +191,13 @@ bool prepareWavpackFile(const std::string& fileName)
     std::vector<uint8_t> data(static_cast<size_t>(fileSize));
     file.read(reinterpret_cast<char*>(data.data()), fileSize);
     data.resize(static_cast<size_t>(file.gcount()));
+    // a file stream takes a read the system refused for the end of the file
+    const auto readShort = [](const size_t got, const int64_t size)
+    {
+        if (static_cast<int64_t>(got) < size)
+            failedReads::note("the system gave " + std::to_string(got) + " bytes of " + std::to_string(size));
+    };
+    readShort(data.size(), fileSize);
 
     // the blocks, a frame each run from an initial to a final block
     std::vector<Frame> frames;
@@ -299,6 +306,8 @@ bool prepareWavpackFile(const std::string& fileName)
         {
             readFiles::note(correction);
             std::vector<uint8_t> cdata((std::istreambuf_iterator<char>(cfile)), std::istreambuf_iterator<char>());
+            const auto csize = static_cast<int64_t>(std::filesystem::file_size(sourcePath(correction), ec));
+            readShort(cdata.size(), ec ? 0 : csize);
             const auto cframes = readCorrection(cdata);
             size_t c = 0;
             int64_t matched = 0;

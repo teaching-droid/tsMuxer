@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <vector>
@@ -24,6 +25,9 @@
 #include <csignal>
 #endif
 
+#include <fs/discImage.h>
+#include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include "batchRunner.h"
@@ -51,6 +55,7 @@ struct Done
     bool aligned = false;
 };
 std::map<std::string, Done> doneFiles;
+std::set<std::string> sources;  // the files whose tracks were converted (readSources)
 // the files are removed when the program ends, also after an error
 struct RemoveAtExit
 {
@@ -175,6 +180,26 @@ std::filesystem::path tempFile(const std::string& ext, std::string& why)
     }
 }
 
+// The reason ffmpeg gives for ending before the end of the source, from its messages; empty where it gives none. The
+// words of the newer versions, and the older ones' "<file>: <reason>". "Input/output error", on Windows "I/O error"
+// with some versions, and "Invalid data" can be damage inside the file as well as a refused read.
+std::string refusedRead(const std::filesystem::path& messages, const std::string& file)
+{
+    std::ifstream in(messages);
+    const std::string starts[] = {
+        "Error during demuxing: ", "Error retrieving a packet from demuxer: ", inputName(file) + ": "};
+    for (std::string line; std::getline(in, line);)
+        for (const std::string& start : starts)
+            if (const size_t at = line.find(start); at != std::string::npos)
+            {
+                std::string reason = line.substr(at + start.size());
+                while (!reason.empty() && (reason.back() == '\r' || reason.back() == ' ')) reason.pop_back();
+                if (reason.find("End of file") == std::string::npos)
+                    return reason.empty() ? "read error" : reason;
+            }
+    return {};
+}
+
 int channelsOut(const Spec& spec, const Source& source)
 {
     if (spec.stereo)
@@ -207,6 +232,54 @@ std::string channelText(const int channels)
 {
     removeMade();
     THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(stopSignal()) << " before it was finished.")
+}
+
+std::set<std::string> wholeFiles;  // read to their end by readToEnd
+
+// Reads a file to its end. A read the system refuses is noted (failedReads), and false is returned.
+bool readToEnd(const std::string& name)
+{
+    std::vector<uint8_t> block(4 * 1024 * 1024);
+    if (discImage::isInside(name))  // it was read into memory before (WavPack, Ogg): the file on the disc is meant
+    {
+        std::error_code ec;
+        uintmax_t left = std::filesystem::file_size(pathOf(inputName(name)), ec);
+        const std::string size = std::to_string(ec ? 0 : left);
+        std::ifstream in(pathOf(inputName(name)), std::ios::binary);
+        if (ec || !in)
+        {
+            failedReads::note(name + " cannot be opened");
+            return false;
+        }
+        while (left > 0)
+        {
+            in.read(reinterpret_cast<char*>(block.data()),
+                    static_cast<std::streamsize>((std::min)(left, static_cast<uintmax_t>(block.size()))));
+            if (in.gcount() <= 0)
+            {
+                failedReads::note("the system gave less than the " + size + " bytes of " + name);
+                return false;
+            }
+            left -= static_cast<uintmax_t>(in.gcount());
+            if (stopSignal() != 0)
+                stopped();
+        }
+        wholeFiles.insert(nameAlias::resolve(name));
+        return true;
+    }
+    File file;
+    if (!file.open(name.c_str(), File::ofRead))
+    {
+        failedReads::note(name + " cannot be opened");
+        return false;
+    }
+    while (file.read(block.data(), static_cast<uint32_t>(block.size())) > 0)
+        if (stopSignal() != 0)
+            stopped();
+    if (file.readFailed())
+        return false;
+    wholeFiles.insert(nameAlias::resolve(name));
+    return true;
 }
 
 // ffmpeg's framecrc of `args` (the file it writes is added), as lines; false where ffmpeg failed. A stop request ends
@@ -645,17 +718,72 @@ std::string run(const std::string& ffmpeg, const Source& source, const Spec& spe
             args.insert(args.end(), {"-map", "0:V:0?", "-c", "copy", "-f", "framecrc", textOf(times)});
         }
     }
+    sources.insert(nameAlias::resolve(source.file));
+    // ** A READ THE SYSTEM REFUSED TO FFMPEG ALONE, ONCE. ** ffmpeg takes it for the end of the file and ends well, and
+    // the file read again (readSources) can be whole: the converted sound was short, without a word. ffmpeg's messages
+    // name it.
+    const std::filesystem::path messages = tempFile("log", why);
+    if (!messages.empty())
+        madeFiles.push_back(messages);
     int exitCode = 0;
     // A request to stop ends the conversion and the job (exit code 4), as it ends a mux (the stop is watched, above):
     // the ffmpeg it started would go on writing a file no one removes
-    const int ran = batch::runHelper(ffmpeg, args, MAX_SECONDS, exitCode, true);
-    if (ran == 3 || stopSignal() != 0)
-        stopped();
+    // ffmpeg can give the same reason for a file that is cut off or damaged. So a file that can be read to its end here
+    // is converted a second time: damage ends it at the same place, a read that was refused once does not.
+    int ran = 0;
+    std::string refused;
+    uintmax_t first = 0;
+    const auto canBeDamage = [&refused]
+    {
+        return refused.find("Input/output error") == 0 || refused.find("I/O error") == 0 ||
+               refused.find("Invalid data") == 0;
+    };
+    for (bool again = false;; again = true)
+    {
+        ran = batch::runHelper(ffmpeg, args, MAX_SECONDS, exitCode, true,
+                               messages.empty() ? std::string() : textOf(messages));
+        if (ran == 3 || stopSignal() != 0)
+            stopped();
+        refused = messages.empty() ? std::string() : refusedRead(messages, source.file);
+        if (refused.empty())
+            break;
+        std::error_code sizeError;
+        const uintmax_t size = std::filesystem::file_size(out, sizeError);
+        if (ran != 0 || exitCode != 0 || sizeError)
+        {
+            // it made nothing of the file, and that is said below
+            if (canBeDamage() && readToEnd(source.file))
+                refused.clear();
+            break;
+        }
+        if (!again)
+        {
+            if (!readToEnd(source.file))
+                break;
+            LTRACE(LT_INFO, 2, "ffmpeg could not read " << source.file << " to its end. It is converted once more...");
+            first = size;
+            continue;
+        }
+        if (size == first && canBeDamage())
+        {
+            LTRACE(LT_WARN, 2,
+                   "Warning: ffmpeg could not read "
+                       << source.file << " to its end (" << refused
+                       << "). The file may be cut off or damaged, and the converted sound "
+                          "may be shorter.");
+            refused.clear();
+        }
+        break;
+    }
+    if (!refused.empty() && !failedReads::any())
+        failedReads::note(source.file + ", by ffmpeg (" + refused + ")");
     if (ran == 1)
         return "ffmpeg (" + ffmpeg + ") could not be started";
     if (ran == 2)
         return "ffmpeg did not end within six hours";
     std::error_code ec;
+    if (!messages.empty())
+        std::filesystem::remove(messages, ec);
     if (const auto room = std::filesystem::space(out.parent_path(), ec);
         exitCode != 0 && !ec && room.available < 64ULL * 1024 * 1024)
         return "the folder for temporary files (" + textOf(out.parent_path()) +
@@ -733,6 +861,32 @@ std::string run(const std::string& ffmpeg, const Source& source, const Spec& spe
     made = textOf(out);
     doneFiles[key] = Done{made, aligned};
     return {};
+}
+
+void readSources(const std::vector<std::string>& readHere)
+{
+    std::set<std::string> left = sources;
+    std::erase_if(left, [](const std::string& name) { return wholeFiles.count(name) != 0; });
+    // the same file, also where its name is written in another way
+    std::erase_if(left,
+                  [&](const std::string& name)
+                  {
+                      return std::any_of(readHere.begin(), readHere.end(),
+                                         [&](const std::string& here)
+                                         {
+                                             const std::string resolved = nameAlias::resolve(here);
+                                             std::error_code ec;
+                                             return resolved == name ||
+                                                    std::filesystem::equivalent(pathOf(inputName(resolved)),
+                                                                                pathOf(inputName(name)), ec);
+                                         });
+                  });
+    for (const std::string& name : left)
+    {
+        LTRACE(LT_INFO, 2, "Checking that " << name << " can be read to its end, as ffmpeg does not say so...");
+        if (!readToEnd(name))
+            return;
+    }
 }
 
 static std::map<std::string, std::pair<std::string, std::string>>& demuxNames()

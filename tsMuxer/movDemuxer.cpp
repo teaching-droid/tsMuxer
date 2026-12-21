@@ -2582,7 +2582,9 @@ int MovDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepte
 
     if (m_processedBytes > startPos)
         return 0;
-    if (m_fileIterator)
+    // (not after a read the system refused: the job ends with an error, as in BufferedReader::thread_main)
+    auto* reader = dynamic_cast<BufferedReader*>(m_bufferedReader);
+    if (m_fileIterator && (reader == nullptr || !reader->readFailed(m_readerID)))
     {
         const std::string nextName = m_fileIterator->getNextName();
         if (!nextName.empty())

@@ -1204,6 +1204,8 @@ void packetTimes(uint8_t* buf, uint8_t* end, const bool fileEnd, const int room,
 
 int64_t getLastPCR(const File& file, const int bufferSize, const int64_t fileSize)
 {
+    // The mux reads the end itself where it comes to it: here a refused read only leaves the length unknown
+    const failedReads::Aside look;
     const int64_t readAt = largerOf(0, fileSize - bufferSize);
     file.seek(readAt, File::SeekMethod::smBegin);
     const auto tmpBuffer = new uint8_t[bufferSize];

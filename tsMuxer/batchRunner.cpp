@@ -334,7 +334,8 @@ string timeText(const int64_t seconds)
 
 string programFile() { return ownProgram(string()); }
 
-int runHelper(const string& program, const vector<string>& args, const int seconds, int& exitCode, const bool stoppable)
+int runHelper(const string& program, const vector<string>& args, const int seconds, int& exitCode, const bool stoppable,
+              const string& errorOutput)
 {
     fflush(stdout);
     fflush(stderr);
@@ -346,12 +347,22 @@ int runHelper(const string& program, const vector<string>& args, const int secon
     inherit.bInheritHandle = TRUE;
     const HANDLE nothing = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                        &inherit, OPEN_EXISTING, 0, nullptr);
+    HANDLE errors = nothing;
+    if (!errorOutput.empty())
+    {
+        const vector<wchar_t> errorFile = toWide(errorOutput);
+        errors = CreateFileW(errorFile.data(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (errors == INVALID_HANDLE_VALUE)
+            errors = nothing;
+    }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     if (nothing != INVALID_HANDLE_VALUE)
     {
         startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = startup.hStdOutput = startup.hStdError = nothing;
+        startup.hStdInput = startup.hStdOutput = nothing;
+        startup.hStdError = errors;
     }
     PROCESS_INFORMATION process{};
     const vector<wchar_t> wideProgram = toWide(program);
@@ -367,6 +378,8 @@ int runHelper(const string& program, const vector<string>& args, const int secon
     }
     const BOOL started = CreateProcessW(wideProgram.data(), commandLine.data(), nullptr, nullptr, TRUE,
                                         CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &process);
+    if (errors != nothing)
+        CloseHandle(errors);
     if (nothing != INVALID_HANDLE_VALUE)
         CloseHandle(nothing);
     if (!started)
@@ -454,6 +467,9 @@ int runHelper(const string& program, const vector<string>& args, const int secon
                 dup2(fileno(nothing), 1);
                 dup2(fileno(nothing), 2);
             }
+            if (!errorOutput.empty())
+                if (FILE* errors = fopen(errorOutput.c_str(), "w"))
+                    dup2(fileno(errors), 2);
             execv(program.c_str(), argv.data());
             _exit(127);  // the program could not be started
         }

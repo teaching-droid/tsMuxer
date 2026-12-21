@@ -6643,6 +6643,8 @@ static int tsPacketStride(const uint8_t* buf, const size_t len, const int prefer
 int64_t getLastPCR(const File& file, const int bufferSize, const int frameSize, const int64_t fileSize,
                    const int pcrPid, const size_t syncAt)
 {
+    // The mux reads the end itself where it comes to it: here a refused read only leaves the length unknown
+    const failedReads::Aside look;
     // pcr from end of file; read from a place a whole number of packets from the start, so the grid is the same
     const auto tmpBuffer = new uint8_t[bufferSize];
     file.seek(largerOf(fileSize - fileSize % frameSize - bufferSize, 0), File::SeekMethod::smBegin);

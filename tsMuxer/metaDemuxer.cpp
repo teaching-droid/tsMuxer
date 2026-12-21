@@ -6095,6 +6095,8 @@ static double transportStreamShare(const std::string& fileName, const std::map<i
                                    double* payload)
 {
     *payload = 1.0;
+    // An estimate: the mux itself may never come to a place that cannot be read
+    const failedReads::Aside look;
     File file;
     if (!file.open(fileName.c_str(), File::ofRead))
         return -1.0;

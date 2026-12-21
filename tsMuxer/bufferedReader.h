@@ -67,6 +67,9 @@ virtual void deleteNextBlocks()
 
     virtual bool closeStream() = 0;
 
+    // The system refused a read of the file: what is missing from it is not the end of a part of a join
+    virtual bool readFailed() const { return false; }
+
     // Shared with the reading thread. The block, its size and the facts set with it (m_firstBlock, the end of the
     // stream) are handed over under BufferedReader::m_readMtx, and m_bufferIndex is changed and read under it; the
     // flags read without it are atomic.
@@ -99,8 +102,10 @@ class BufferedReader : public AbstractReader, TerminatableThread
                 uint32_t dataReaded) override;  // reader must call notificate when part of data handled
     uint32_t getReaderCount();
     void terminate();
-    void stop();  // ends the thread; the owner calls it before it deletes the reader
+    void stop();  // ends the thread; the owner calls it before it deletes the reader. The next use starts it again
     void setFileIterator(FileNameIterator* itr, int readerID);
+    // The system refused a read of this reader's file (File::readFailed)
+    bool readFailed(int readerID);
     bool seek(int readerID, int64_t offset) override;
     bool incSeek(int readerID, int64_t offset) override;
     bool gotoByte(int readerID, int64_t seekDist) override { return false; }
@@ -110,6 +115,8 @@ class BufferedReader : public AbstractReader, TerminatableThread
    protected:
     virtual ReaderData* intCreateReader() = 0;
     void thread_main() override;
+
+    void start();
 
     bool m_started;
     std::atomic<bool> m_terminated;

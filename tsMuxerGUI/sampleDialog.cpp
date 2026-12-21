@@ -337,15 +337,24 @@ void SampleDialog::onFinished(const int exitCode, const QProcess::ExitStatus sta
     const QString output = QString::fromUtf8(m_proc.readAll());
     if (status != QProcess::NormalExit || exitCode != 0)
     {
-        m_state->setText(tr("No sample was made."));
         // the lines that say why: tsMuxeR's own, without its version line
         QStringList lines;
+        bool written = false;  // a sample of a file that could not be read to its end ends with an error, but is there
         for (const QString& line : output.split('\n'))
+        {
+            written = written || line.startsWith(QLatin1String("The sample is written to "));
             if (!line.trimmed().isEmpty() && !line.startsWith(QLatin1String("tsMuxeR version")))
                 lines << line.trimmed();
+        }
+        written = written && status == QProcess::NormalExit;
+        if (!written)
+            m_state->setText(tr("No sample was made."));
         QMessageBox::warning(this, windowTitle(), lines.join('\n'));
-        QFile::remove(m_sampleReport);
-        return;
+        if (!written)
+        {
+            QFile::remove(m_sampleReport);
+            return;
+        }
     }
     QFile file(m_sampleReport);
     if (file.open(QIODevice::ReadOnly))

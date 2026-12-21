@@ -38,9 +38,9 @@ std::string programFile();
 // it prints is not shown, and it opens no window. Returns 0 when it ended (exitCode is what it ended with), 1 when
 // it could not be started, 2 when it was ended here because it ran longer than the limit. With `stoppable`, a stop
 // request (stopSignal) ends it too, within a fifth of a second, and 3 is returned: the caller watches the stop
-// (setStopWatched) while it runs.
+// (setStopWatched) while it runs. What it prints on its error output goes to the file errorOutput, if one is named.
 int runHelper(const std::string& program, const std::vector<std::string>& args, int seconds, int& exitCode,
-              bool stoppable = false);
+              bool stoppable = false, const std::string& errorOutput = {});
 }  // namespace batch
 
 #endif

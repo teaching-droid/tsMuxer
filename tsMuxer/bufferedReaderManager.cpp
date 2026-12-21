@@ -28,6 +28,11 @@ void BufferedReaderManager::init(const uint32_t blockSize, const uint32_t allocS
     m_prereadThreshold = prereadThreshold > 0 ? prereadThreshold : m_blockSize / 2;
 }
 
+void BufferedReaderManager::stop() const
+{
+    for (const auto& reader : m_fileReaders) reader->stop();
+}
+
 BufferedReaderManager::~BufferedReaderManager()
 {
     for (const auto& m_fileReader : m_fileReaders)

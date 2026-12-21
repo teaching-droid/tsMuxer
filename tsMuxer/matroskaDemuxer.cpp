@@ -4948,6 +4948,7 @@ std::vector<MatroskaPlayPart> MatroskaDemuxer::playTimeline(const std::string& f
     std::map<std::string, std::string> byUuid;
     std::map<std::string, SegmentFacts> facts;
     facts[file] = first;
+    std::string unread;  // why a file of the folder could not be read
     {
         std::string dir = extractFileDir(file);
         if (dir.empty())
@@ -4955,6 +4956,7 @@ std::vector<MatroskaPlayPart> MatroskaDemuxer::playTimeline(const std::string& f
         while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
         std::vector<std::string> names;
         for (const char* mask : {"*.mkv", "*.mka", "*.mks", "*.mk3d", "*.webm"}) findFiles(dir, mask, &names, true);
+        failedReads::takeSkipped();  // (one of a look before this one says nothing of this folder)
         const readFiles::Pause others;
         for (const std::string& name : names)
         {
@@ -4967,7 +4969,16 @@ std::vector<MatroskaPlayPart> MatroskaDemuxer::playTimeline(const std::string& f
         }
         if (!first.uuid.empty())
             byUuid[first.uuid] = file;
+        unread = failedReads::takeSkipped();
     }
+    // A segment that is not found may be the one whose file could not be read: the job then ends with that error
+    const auto notFound = [&unread](const std::string& where)
+    {
+        if (unread.empty())
+            return " that is not in " + where;
+        failedReads::note(unread);
+        return std::string(" that was not found, as a file of the folder could not be read");
+    };
 
     std::ostringstream text;
     if (linked)
@@ -4987,13 +4998,17 @@ std::vector<MatroskaPlayPart> MatroskaDemuxer::playTimeline(const std::string& f
                     next = found->second;
                 else
                     LTRACE(LT_WARN, 2,
-                           "Warning: " << current << " is linked to a next segment (" << hexUuid(here.nextUuid)
-                                       << ") that is not in its folder. The linked files are read up to it.");
+                           "Warning: " << current << " is linked to a next segment (" << hexUuid(here.nextUuid) << ")"
+                                       << notFound("its folder") << ". The linked files are read up to it.");
             }
             else
                 for (const auto& [name, f] : facts)
                     if (!here.uuid.empty() && f.prevUuid == here.uuid && name != current)
                         next = name;
+            if (next.empty() && here.nextUuid.empty() && !unread.empty())
+                LTRACE(LT_WARN, 2,
+                       "Warning: a file of the folder could not be read ("
+                           << unread << "). Where it follows " << current << ", it is missing from the linked files.");
             current = next;
         }
         if (parts.size() < 2)
@@ -5038,7 +5053,7 @@ std::vector<MatroskaPlayPart> MatroskaDemuxer::playTimeline(const std::string& f
                 {
                     LTRACE(LT_WARN, 2,
                            "Warning: the chapter \"" << atom.name << "\" plays a segment (" << hexUuid(atom.segmentUuid)
-                                                     << ") that is not in the folder of " << path
+                                                     << ")" << notFound("the folder of " + path)
                                                      << ", so it is left out.");
                     continue;
                 }

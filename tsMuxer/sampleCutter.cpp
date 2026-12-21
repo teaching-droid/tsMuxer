@@ -5,6 +5,7 @@
 
 #include <fs/discImage.h>
 #include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <types/types.h>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <system_error>
 
 #include "encryptedInput.h"
 #include "vod_common.h"
@@ -138,6 +140,11 @@ class Source
             return b;
         b.resize(static_cast<size_t>(std::min(n, m_size - pos)));
         b.resize(std::fread(b.data(), 1, b.size(), m_file));
+        if (std::ferror(m_file) != 0)
+        {
+            failedReads::note(std::generic_category().message(errno));
+            std::clearerr(m_file);
+        }
         return b;
     }
     // the first place at or after from where match(bytes, at) holds, searched up to limit bytes; -1 if none

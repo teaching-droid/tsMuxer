@@ -3,6 +3,7 @@
 
 #include "bufferedReader.h"
 
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include "abstractReader.h"
@@ -70,11 +71,42 @@ bool BufferedReader::incSeek(const int readerID, const int64_t offset)
 // it starts, and only the end of the thread puts that read before them.
 void BufferedReader::stop()
 {
-    if (m_terminated)
+    if (!m_started)
         return;
     terminate();
     m_readQueue.push(0);
     join();
+    // A reader used after this (the report of a job lists its sources once more) starts the thread again. The requests
+    // the thread did not get to are taken back: a block a reader asked for is asked for again.
+    while (!m_readQueue.empty()) m_readQueue.pop();
+    std::lock_guard lock(m_readersMtx);
+    for (auto itr = m_readers.begin(); itr != m_readers.end();)
+    {
+        ReaderData* data = itr->second;
+        if (data->m_atQueue > 0)
+        {
+            data->m_atQueue = 0;
+            data->m_notified = false;
+        }
+        if (data->m_deleted)
+        {
+            delete data;
+            itr = m_readers.erase(itr);
+        }
+        else
+            ++itr;
+    }
+    m_started = false;
+    m_terminated = false;
+}
+
+// under m_readersMtx
+void BufferedReader::start()
+{
+    if (m_started)
+        return;
+    run(this);
+    m_started = true;
 }
 
 BufferedReader::~BufferedReader()
@@ -111,11 +143,7 @@ int BufferedReader::createReader(const int readBuffOffset)
     const int newReaderID = createNewReaderID();
     m_readers[newReaderID] = data;
     size_t rSize = m_readers.size();
-    if (!m_started)
-    {
-        run(this);
-        m_started = true;
-    }
+    start();
     LTRACE(LT_INFO, 0, "Reader #" << m_id << ". Start new stream " << newReaderID << ". stream(s): " << rSize);
 
     return newReaderID;
@@ -153,6 +181,7 @@ uint8_t* BufferedReader::readBlock(const int readerID, uint32_t& readCnt, int& r
             data = itr->second;
             if (!data->m_nextBlockSize && !data->m_notified)
             {  // No fragments of this block found, and no requests for reading this block
+                start();
                 data->m_notified = true;
                 data->m_atQueue++;
                 m_readQueue.push(readerID);
@@ -201,6 +230,7 @@ void BufferedReader::notify(const int readerID, const uint32_t dataReaded)
     if (dataReaded >= m_prereadThreshold && !data->m_notified)
     {
         std::lock_guard lock(m_readersMtx);
+        start();
         data->m_notified = true;
         data->m_atQueue++;
         m_readQueue.push(readerID);
@@ -252,7 +282,9 @@ void BufferedReader::thread_main()
 
                     if (bytesReaded <= 0 || (bytesReaded < static_cast<int>(data->m_blockSize) && data->itr))
                     {
-                        if (data->itr)
+                        // A read the system refused ends the reading: the job ends with an error (failedReads), and
+                        // the hours the next parts of a join take are not spent on it
+                        if (data->itr && !data->readFailed())
                         {
                             std::string nextFileName = data->itr->getNextName();
                             // The next part may be the same file again ("a.mkv"+"a.mkv"): it is opened again
@@ -297,7 +329,10 @@ void BufferedReader::thread_main()
                                             data->closeStream();
                                             data->m_streamName = moreName;
                                             if (!data->openStream())
+                                            {
+                                                failedReads::note(moreName + " cannot be opened");
                                                 break;
+                                            }
                                             bytesReaded = data->readBlock(buffer, m_blockSize);
                                         }
 
@@ -320,7 +355,12 @@ void BufferedReader::thread_main()
                                     }
                                 }
                                 else
+                                {
+                                    // the parts were all there when the job began
+                                    if (!data->m_streamName.empty())
+                                        failedReads::note(data->m_streamName + " cannot be opened");
                                     atEnd = true;
+                                }
                             }
                         }
                         else
@@ -374,4 +414,11 @@ void BufferedReader::setFileIterator(FileNameIterator* itr, const int readerID)
     const auto reader = m_readers.find(readerID);
     if (reader != m_readers.end())
         reader->second->itr = itr;
+}
+
+bool BufferedReader::readFailed(const int readerID)
+{
+    std::lock_guard lock(m_readersMtx);
+    const auto reader = m_readers.find(readerID);
+    return reader != m_readers.end() && reader->second->readFailed();
 }

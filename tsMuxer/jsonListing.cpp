@@ -359,6 +359,8 @@ void fail(const std::string& message)
     g_failure = message;
 }
 
+void failAlso(const std::string& message) { fail(g_failed ? g_failure + "\n" + message : message); }
+
 bool takeOption(int& argc, char** argv, const char* version)
 {
     bool given = false;

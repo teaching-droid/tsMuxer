@@ -5278,8 +5278,9 @@ static std::filesystem::path fileOfLink(const std::filesystem::path& link, std::
 // before its sources were read left a file, a disc folder or a demux folder that looked like a result. Only what this
 // job made goes: the file and its split parts, the BDMV and CERTIFICATE folders of a disc folder, the files of a demux
 // folder, and the folders made for them; a folder that was there before is never removed, nor anything in it the
-// job did not write. One line says so. A source that is cut off is the one exception: the job ends with an error that
-// says the output holds what the file has, and a new output is kept then (keepNewOutput), as that message says.
+// job did not write. One line says so. A source that is cut off is one exception: the job ends with an error that
+// says the output holds what the file has, and a new output is kept then (keepNewOutput), as that message says. A job
+// that read its sources through but for a read the system refused (checkReads) is the other: what it wrote is kept.
 // ** A JOB WITH ITS OWN NUMBERS ADDS TO A DISC FOLDER. ** --mplsOffset and --m2tsOffset are there to put a title beside
 // the others of a disc, one run for each title. Replacing the BDMV folder removed the titles of the runs before. With
 // either option the new files join the folder. The files a run writes for every title (index.bdmv, MovieObject.bdmv)
@@ -5519,7 +5520,12 @@ class KeepOldOutput
 
     // The job ends with an error over a source that is cut off, and that error says the output holds what the file
     // has: a new file or disc folder is kept, as before. An image still goes, and an old output stays as it was.
-    void keepNewOutput() { m_keepNew = true; }
+    // image: an .iso as well, which is complete as an image by then
+    void keepNewOutput(const bool image = false)
+    {
+        m_keepNew = true;
+        m_keepImage = image;
+    }
 
     // The new output stays under its temporary name, beside the old one, which stays as it was: an image refused as
     // too big for its disc, whose refusal names it
@@ -6135,7 +6141,7 @@ class KeepOldOutput
         bool keptAny = false;  // a file known to be another one stayed
         if (!m_freshFile.empty())
         {
-            if (m_keepNew && !m_freshIsImage)
+            if (m_keepNew && (!m_freshIsImage || m_keepImage))
                 return;
             // the file and its split parts: none of them was there (forFile). Only names of the form of a part,
             // name.split.<number>.ext: every name that began with name.split. went, also o.split.notes.txt and
@@ -6192,6 +6198,8 @@ class KeepOldOutput
         }
         else if (!m_freshDemux.empty())
         {
+            if (m_keepNew)
+                return;
             // the folder was not there (forDemuxFolder): the files in it are the job's
             std::vector<std::filesystem::path> files;
             for (const auto& e : std::filesystem::directory_iterator(m_freshDemux, ec))
@@ -6220,7 +6228,7 @@ class KeepOldOutput
     // A disc folder written in place whose job failed before any of its files had a byte in it: the BDMV and
     // CERTIFICATE folders made for it, and the folder itself when this job made it, go again. A refusal that can come
     // only during the mux, a program map table longer than 1021 bytes, left an empty disc skeleton. Now used only when
-    // a source is cut off (keepNewOutput): a disc with data in it is kept then.
+    // the output is kept (keepNewOutput): a disc with data in it stays then.
     void removeEmptySkeleton() const
     {
         std::error_code ec;
@@ -6262,6 +6270,7 @@ class KeepOldOutput
     std::vector<std::filesystem::path>
         m_createdDirs;           // the folders the output needs that were not there, deepest first
     bool m_keepNew = false;      // keepNewOutput
+    bool m_keepImage = false;    // the same
     bool m_keepWritten = false;  // keepWritten
     bool m_freshFolderExisted = false;
     bool m_demux = false;
@@ -6740,6 +6749,38 @@ static void checkSourceConsumed(MuxerManager& muxerManager)
                              "what it was asked to do.")
 }
 
+// How a read the system refused (failedReads) is told at the end of the run
+static bool g_readErrorDone = false;  // it was, or it left nothing out
+static bool g_listing = false;        // the run lists a source
+
+// For a run that is no job with an output (a listing, an image of a folder, a sample), and the reason beside the error
+// of a job that ended with another one before it. ** A LISTING IS SHOWN AS FAR AS IT GOES, WITH A WARNING. ** It writes
+// nothing that could be cut short, and the window adds only a file whose listing ends well: a recording with a bad spot
+// near its end could not have been added any more, to save what can be read of it.
+static int withReadErrors(const int exitCode)
+{
+    if (g_readErrorDone || exitCode == ExitCode::Stopped)
+        return exitCode;
+    const std::string skipped = failedReads::takeSkipped();
+    const bool alone = exitCode == ExitCode::Done || exitCode == ExitCode::ScanWarnings;
+    if (g_listing && alone)
+    {
+        if (const std::string reason = failedReads::any() ? failedReads::reason() : skipped; !reason.empty())
+            LTRACE(LT_WARN, 2,
+                   "Warning: a file could not be read to its end: " << reason << ". The listing may be incomplete.");
+        return exitCode;
+    }
+    if (!failedReads::any())
+        return exitCode;
+    const std::string text = (alone ? "Error: A file could not be read to its end: " : "There was a read error: ") +
+                             failedReads::reason() + (alone ? ". The result may be incomplete." : ".");
+    if (jsonListing::active)
+        jsonListing::failAlso(text);
+    else
+        LTRACE(LT_ERROR, 2, text);
+    return alone || exitCode == ExitCode::Usage ? ExitCode::Source : exitCode;  // (a time behind what was read)
+}
+
 // An MP4 or Matroska source that was cut off is read as far as it goes, and the job then ends with an error that says
 // what is missing, unless --cut-end stops before the first of it.
 static void checkSourcesCutOff(const MuxerManager& muxerManager)
@@ -6901,6 +6942,37 @@ static std::string leftAside(const bool tags, const bool padding, const bool las
         text += parts[i];
     }
     return text + " left aside,";
+}
+
+static void checkEmptyTracks(const MuxerManager& muxerManager);
+
+// ** A READ THE SYSTEM REFUSED ENDS THE JOB WITH AN ERROR ** (failedReads): what it wrote is cut short there, and kept.
+// So does one whose --cut-end came before the refused read, where the reading ahead met it. The reading threads are
+// ended first: a refused read takes a drive seconds, and one still in hand here came after "Mux successful complete". A
+// job that got nothing at all says so for its tracks.
+static void checkReads(const MuxerManager& muxerManager, KeepOldOutput& keepOld)
+{
+    readManager.stop();
+    const std::vector<StreamInfo>& tracks = muxerManager.getStreamInfo();
+    // what only ffmpeg read (convert=): it takes a refused read for the end of the file and ends well
+    std::vector<std::string> readHere;
+    for (const StreamInfo& si : tracks)
+    {
+        readHere.push_back(si.m_streamName);
+        readHere.insert(readHere.end(), si.m_sourceFiles.begin(), si.m_sourceFiles.end());
+    }
+    if (!failedReads::any())
+        audioConvert::readSources(readHere);
+    if (!failedReads::any())
+        return;
+    if (std::all_of(tracks.begin(), tracks.end(), isEmptyTrack))
+        checkEmptyTracks(muxerManager);
+    keepOld.keepNewOutput(true);
+    g_readErrorDone = true;
+    THROW(ERR_SOURCE,
+          "A file could not be read to its end: "
+              << failedReads::reason()
+              << (dryRun::enabled() ? ". The scan is incomplete." : ". What this job wrote may be incomplete."))
 }
 
 static void checkEmptyTracks(const MuxerManager& muxerManager)
@@ -8078,7 +8150,7 @@ static int runProgram(int argc, char** argv)
         int code;
         {
             FinishWatch sampleWatch;
-            code = runMakeSample(argc, argv, sampleReport, ownReport);
+            code = withReadErrors(runMakeSample(argc, argv, sampleReport, ownReport));
             if (code == 0)
                 markOutputInPlace();  // the zip is complete (see markOutputInPlace)
         }
@@ -8090,7 +8162,7 @@ static int runProgram(int argc, char** argv)
         }
         return endBySignal() ? ExitCode::Stopped : code;
     }
-    int exitCode = runTsMuxer(argc, argv);
+    int exitCode = withReadErrors(runTsMuxer(argc, argv));
     if (exitCode == 0)
     {
         printScanSummary();
@@ -8312,6 +8384,7 @@ static int runTsMuxer(int argc, char** argv)
                 refuseUnknownOption(argv[a]);
             if (a == argc - 1 && !oneTitle.empty())
             {
+                g_listing = true;
                 if (jsonListing::active)
                     jsonListing::doc().text("listing", "tracks");
                 // One title: listed as its playlist, or as the first run of cells of the DVD title, as any source is.
@@ -8397,6 +8470,7 @@ static int runTsMuxer(int argc, char** argv)
                 {
                     if (jsonListing::active)
                         jsonListing::doc().text("listing", "titles");
+                    g_listing = true;
                     DiscTitles titles = listDiscTitles(root, minSeconds, all);
                     addPictureLabels(titles, root);
                     if (jsonListing::active)
@@ -8408,6 +8482,7 @@ static int runTsMuxer(int argc, char** argv)
                 {
                     if (jsonListing::active)
                         jsonListing::doc().text("listing", "titles");
+                    g_listing = true;
                     DvdTitles titles = listDvdTitles(videoTs, minSeconds, all);
                     addPictureLabels(titles);
                     if (jsonListing::active)
@@ -8438,6 +8513,7 @@ static int runTsMuxer(int argc, char** argv)
                 return ExitCode::Usage;
             }
             refuseUnknownOption(str);
+            g_listing = true;
             if (jsonListing::active)
                 jsonListing::doc().text("listing", "tracks");
             string fileExt = extractFileExt(str);
@@ -8843,6 +8919,7 @@ static int runTsMuxer(int argc, char** argv)
                                nullptr);
 
             checkSourceConsumed(muxerManager);
+            checkReads(muxerManager, keepOld);
             try
             {
                 checkSourcesCutOff(muxerManager);
@@ -9186,6 +9263,7 @@ static int runTsMuxer(int argc, char** argv)
             // program without a message.
             blurayHelper.close();
             checkSourceConsumed(muxerManager);
+            checkReads(muxerManager, keepOld);
             try
             {
                 checkSourcesCutOff(muxerManager);
@@ -9300,6 +9378,7 @@ static int runTsMuxer(int argc, char** argv)
             sMuxer.setFinishingNote("Finishing the demux: closing the track files and checking the tracks...");
             FinishWatch finishWatch;  // (see FinishWatch)
             sMuxer.doMux(demuxDir, nullptr);
+            checkReads(sMuxer, keepOld);
             checkEmptyTracks(sMuxer);
             stopBeforeCommit();
             keepOld.commit();

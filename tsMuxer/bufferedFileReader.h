@@ -89,6 +89,7 @@ struct FileReaderData final : ReaderData
 
     bool openStream() override;
     bool closeStream() override { return m_file.close(); }
+    bool readFailed() const override { return m_file.readFailed(); }
     bool incSeek(const int64_t offset) override
     {
         m_readPos += offset;

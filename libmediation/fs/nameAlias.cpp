@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <utility>
 
 namespace
 {
@@ -66,6 +67,9 @@ struct ReadNames
     std::set<std::string> known;
     std::vector<std::string> names;
     bool stopped = false;
+    bool failed = false;  // failedReads
+    std::string failure;
+    std::string skipped;  // failedReads::takeSkipped
 };
 // never destroyed: a static object may read a file while the program ends
 ReadNames& readNames()
@@ -74,6 +78,8 @@ ReadNames& readNames()
     return *names;
 }
 thread_local int paused = 0;
+thread_local int aside = 0;  // failedReads::Aside
+thread_local int unkept = 0;
 }  // namespace
 
 namespace readFiles
@@ -106,3 +112,56 @@ std::vector<std::string> names()
 Pause::Pause() { ++paused; }
 Pause::~Pause() { --paused; }
 }  // namespace readFiles
+
+namespace failedReads
+{
+Aside::Aside(const bool keep) : m_keep(keep)
+{
+    ++aside;
+    if (!m_keep)
+        ++unkept;
+}
+
+Aside::~Aside()
+{
+    --aside;
+    if (!m_keep)
+        --unkept;
+}
+
+std::string takeSkipped()
+{
+    ReadNames& read = readNames();
+    const std::lock_guard<std::mutex> guard(read.lock);
+    return std::exchange(read.skipped, {});
+}
+
+void note(const std::string& reason)
+{
+    ReadNames& read = readNames();
+    const std::lock_guard<std::mutex> guard(read.lock);
+    if (paused > 0 || aside > 0)
+    {
+        if (read.skipped.empty() && unkept == 0)
+            read.skipped = reason;
+        return;
+    }
+    if (!read.failed)
+        read.failure = reason;
+    read.failed = true;
+}
+
+bool any()
+{
+    ReadNames& read = readNames();
+    const std::lock_guard<std::mutex> guard(read.lock);
+    return read.failed;
+}
+
+std::string reason()
+{
+    ReadNames& read = readNames();
+    const std::lock_guard<std::mutex> guard(read.lock);
+    return read.failure;
+}
+}  // namespace failedReads

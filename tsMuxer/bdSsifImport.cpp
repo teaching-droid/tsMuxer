@@ -2,6 +2,8 @@
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "bdSsifImport.h"
 
+#include <fs/nameAlias.h>
+
 #include <fs/directory.h>
 #include <fs/file.h>
 #include <fs/systemlog.h>
@@ -287,6 +289,8 @@ std::string bdFindSsifForM2ts(const std::string& m2tsPath, bool& isBaseView)
     if (!findFilesRecursive(root + "/BDMV/PLAYLIST/", "*.mpls", &playlists))
         return std::string();
 
+    // A playlist that cannot be read is no error here: the job takes the clip alone, whichever playlists name it
+    const failedReads::Aside look(false);
     for (const auto& mpls : playlists)
     {
         std::vector<std::pair<std::string, std::string>> pairs;

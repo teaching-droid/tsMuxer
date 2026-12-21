@@ -27,6 +27,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 #include "../directory.h"
@@ -285,6 +286,7 @@ bool File::open(const char* fName, unsigned int oflag, unsigned int systemDepend
     // first at the wrong places.
     m_pos = 0;
     m_noted = false;
+    m_readFailed = false;
 
     if (isOpen())
         close();
@@ -399,6 +401,11 @@ int File::read(void* buffer, uint32_t count) const
             continue;
         if (got < 0)
         {
+            if (errno != EISDIR)  // a folder opened as a file is no failed read
+            {
+                m_readFailed = true;
+                failedReads::note(std::generic_category().message(errno));
+            }
             if (done == 0)
                 return -1;
             break;

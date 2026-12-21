@@ -44,4 +44,28 @@ class Pause
 };
 }  // namespace readFiles
 
+// ** A READ THE SYSTEM REFUSED IS KNOWN AT THE END OF THE JOB. ** A bad spot of a drive or a network share that is gone
+// looked like the end of the file to whatever read it: a demux wrote tracks cut short and said that it was complete.
+// File notes each failed read here, with the system's reason, and the job ends with an error (main.cpp). What a look
+// into the other files of a folder meets (readFiles::Pause) is not noted, as the job may take none of them; nor what an
+// Aside looks at. The first of them is kept for a caller that finds it needed the file.
+namespace failedReads
+{
+class Aside
+{
+   public:
+    explicit Aside(bool keep = true);  // keep: for takeSkipped
+    ~Aside();
+    Aside(const Aside&) = delete;
+    Aside& operator=(const Aside&) = delete;
+
+   private:
+    const bool m_keep;
+};
+std::string takeSkipped();  // the reason of the first one not noted, or nothing; it is forgotten
+void note(const std::string& reason);
+bool any();
+std::string reason();  // of the first one
+}  // namespace failedReads
+
 #endif

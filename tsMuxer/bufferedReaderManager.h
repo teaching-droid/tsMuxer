@@ -11,6 +11,8 @@ class BufferedReaderManager
     BufferedReaderManager(uint32_t readersCnt, uint32_t blockSize = 0, uint32_t allocSize = 0,
                           uint32_t prereadThreshold = 0);
     ~BufferedReaderManager();
+    void stop()
+        const;  // ends the reading threads, once the block in hand of each is read; a later read starts them again
     AbstractReader* getReader(const char* streamName) const;
 
     void init(uint32_t blockSize = 0, uint32_t allocSize = 0, uint32_t prereadThreshold = 0);

@@ -6,6 +6,7 @@
 
 #include "discImage.h"
 #include "file.h"
+#include "nameAlias.h"
 
 struct File::ImageView
 {
@@ -86,14 +87,21 @@ int File::readInImage(void* buffer, const uint32_t count) const
                     m_view->image.close();
                 m_view->imagePos = -1;
                 m_view->imageIndex = -1;
-                if (e.file < 0 || static_cast<size_t>(e.file) >= file.files.size() ||
-                    !m_view->image.open(file.files[static_cast<size_t>(e.file)].c_str(), ofRead | ofOpenExisting))
+                if (e.file < 0 || static_cast<size_t>(e.file) >= file.files.size())
                     return done ? static_cast<int>(done) : -1;
+                if (!m_view->image.open(file.files[static_cast<size_t>(e.file)].c_str(), ofRead | ofOpenExisting))
+                {
+                    m_readFailed = true;
+                    failedReads::note(file.files[static_cast<size_t>(e.file)] + " cannot be opened");
+                    return done ? static_cast<int>(done) : -1;
+                }
                 m_view->imageIndex = e.file;
             }
             if (m_view->imagePos != at && m_view->image.seek(at) != at)
                 return done ? static_cast<int>(done) : -1;
             const int r = m_view->image.read(out + done, n);
+            if (m_view->image.readFailed())
+                m_readFailed = true;
             if (r <= 0)
             {
                 m_view->imagePos = -1;

@@ -3,6 +3,7 @@
 #ifndef LIBMEDIATION_FILE_H
 #define LIBMEDIATION_FILE_H
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,6 +141,8 @@ class File : public AbstractOutputStream
             \return Number of bytes actually read, 0 if the end of the file was reached, -1 in case of an error.
     */
     int read(void* buffer, uint32_t count) const;
+    // The system refused a read of this file since it was opened (failedReads): what it gave ends there, not the file
+    bool readFailed() const { return m_readFailed; }
     //! Write to the file
     /*!
             \return The number of bytes written into the file. -1 in case of an error (for example, if the disk is
@@ -231,6 +234,7 @@ class File : public AbstractOutputStream
     std::string m_name;
     mutable int64_t m_pos;
     mutable bool m_noted = false;  // this file is noted as read (readFiles)
+    mutable std::atomic<bool> m_readFailed = false;  // asked by another thread than the reading one
     ImageView* m_view = nullptr;
     DryView* m_dry = nullptr;
 };

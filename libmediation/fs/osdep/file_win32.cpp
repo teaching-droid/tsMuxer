@@ -210,12 +210,8 @@ void writtenFiles::removed(const std::string& name, const bool gone)
 // characters: every message stopped after its first letter, and a write Windows refused said only "T".
 // The text is asked for in UTF-16 on purpose now and turned into UTF-8, which is what tsMuxeR
 // prints everywhere, and the error number goes with it. The buffer Windows allocates is given back.
-// ** A FILE THAT CANNOT BE OPENED IS NAMED. ** On an open the message was the system's text alone ("The system
-// cannot find the file specified. (Windows error 2)"), without the file: a meta file or a folder that is not there
-// was not named. The open gives the name, and the message begins as on Linux: "Error opening file <name>: ".
-[[noreturn]] void throwFileError(const bool writing = false, const char* opening = nullptr)
+std::string windowsErrorText(const DWORD dw)
 {
-    const DWORD dw = GetLastError();
     LPWSTR msgBuf = nullptr;
     const DWORD len = FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, dw,
@@ -235,6 +231,16 @@ void writtenFiles::removed(const std::string& name, const bool gone)
         LocalFree(msgBuf);
     if (text.empty())
         text = "Windows could not complete a file operation.";
+    return text;
+}
+
+// ** A FILE THAT CANNOT BE OPENED IS NAMED. ** On an open the message was the system's text alone ("The system
+// cannot find the file specified. (Windows error 2)"), without the file: a meta file or a folder that is not there
+// was not named. The open gives the name, and the message begins as on Linux: "Error opening file <name>: ".
+[[noreturn]] void throwFileError(const bool writing = false, const char* opening = nullptr)
+{
+    const DWORD dw = GetLastError();
+    std::string text = windowsErrorText(dw);
     if (opening != nullptr)
         text = std::string("Error opening file ") + opening + ": " + text;
     if (writing)
@@ -329,6 +335,7 @@ bool File::open(const char* fName, const unsigned int oflag, unsigned int system
     m_name = fName;
     m_pos = 0;
     m_noted = false;
+    m_readFailed = false;
     if (m_view)
         closeInImage();
     closeDry();
@@ -411,7 +418,15 @@ int File::read(void* buffer, const uint32_t count) const
     DWORD bytesRead = 0;
     const BOOL res = ReadFile(m_impl, buffer, count, &bytesRead, nullptr);
     if (!res)
+    {
+        // the end of a pipe is told as an error
+        if (const DWORD dw = GetLastError(); dw != ERROR_BROKEN_PIPE && dw != ERROR_HANDLE_EOF)
+        {
+            m_readFailed = true;
+            failedReads::note(windowsErrorText(dw) + " (Windows error " + std::to_string(dw) + ")");
+        }
         return -1;
+    }
 
     m_pos += bytesRead;
 

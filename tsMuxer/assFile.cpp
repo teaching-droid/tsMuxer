@@ -94,6 +94,10 @@ bool prepareAssFile(const std::string& fileName)
         return false;  // said by whatever opens it, as for any file that cannot be opened
     readFiles::note(name);
     std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    // a file stream can take a read the system refused for the end of the file
+    std::error_code ec;
+    if (const auto size = std::filesystem::file_size(sourcePath(name), ec); !ec && text.size() < size)
+        failedReads::note("the system gave " + std::to_string(text.size()) + " bytes of " + std::to_string(size));
     if (text.size() >= 2 && ((static_cast<uint8_t>(text[0]) == 0xFF && static_cast<uint8_t>(text[1]) == 0xFE) ||
                              (static_cast<uint8_t>(text[0]) == 0xFE && static_cast<uint8_t>(text[1]) == 0xFF)))
         THROW(ERR_SOURCE, "The subtitle script " << name
