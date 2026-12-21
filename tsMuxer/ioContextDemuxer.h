@@ -58,9 +58,6 @@ enum class IOContextTrackType
     DATA = 0x40
 };
 
-double doubleFromBits(uint64_t v);
-float floatFromBits(uint32_t v);
-
 struct Track
 {
     // Everything zero, empty or null. The Matroska reader uses zero-filled memory as this record without running the

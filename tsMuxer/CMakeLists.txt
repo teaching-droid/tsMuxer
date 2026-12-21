@@ -20,6 +20,7 @@ add_executable (tsmuxer
   abstractDemuxer.cpp
   abstractMuxer.cpp
   ac3Codec.cpp
+  ac3ReducedRate.cpp
   ac3StreamReader.cpp
   assFile.cpp
   diagnosticReport.cpp
@@ -97,6 +98,7 @@ add_executable (tsmuxer
   tsPacket.cpp
   utf8Converter.cpp
   vc1Parser.cpp
+  vc1SimpleMain.cpp
   vc1StreamReader.cpp
   vod_common.cpp
   vvc.cpp

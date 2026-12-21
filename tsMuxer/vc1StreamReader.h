@@ -26,6 +26,7 @@ class VC1StreamReader final : public MPEGStreamReader
     int getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdmvDescriptors) override;
     CheckStreamRez checkStream(uint8_t* buffer, int len);
     bool skipNal(uint8_t* nal) override;
+    int flushPacket(MediaPacket& avPacket) override;
     [[nodiscard]] bool needSPSForSplit() const override { return true; }
     // The last sequence header and entry point seen, each with its 00 00 01 start code
     [[nodiscard]] const std::vector<uint8_t>& getSequenceHeader() const { return m_seqBuffer; }
@@ -64,6 +65,8 @@ class VC1StreamReader final : public MPEGStreamReader
     int decodeFrame(uint8_t* buff);
     int decodeEntryPoint(uint8_t* buff);
     int decodeSeqHeader(uint8_t* buff);
+    [[noreturn]] void refuseProfile() const;
+    void sayOtherProfile();  // once for each track
 
     int64_t m_prevDtsInc;
     bool m_lastIFrame;
@@ -72,6 +75,8 @@ class VC1StreamReader final : public MPEGStreamReader
     std::vector<uint8_t> m_seqBuffer;
     bool m_isFirstFrame;
     int m_spsFound;
+    bool m_brokenHeaderFirst = false;  // a simple or main header that breaks a rule came before any other header
+    bool m_otherProfileSaid = false;   // sayOtherProfile
     Vc1SequenceHeader m_sequence;
     Vc1FrameHeader m_frame;
     // run, where given: each B picture counted and the anchor picture after them, where it begins and how far its

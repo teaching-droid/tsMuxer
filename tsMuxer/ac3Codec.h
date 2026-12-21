@@ -43,7 +43,6 @@ class AC3Codec
           m_frmsizecod(0),
           m_bsmod(0),
           m_acmod(0),
-          m_halfratecod(0),
           m_sample_rate(0),
           m_frame_size(0),
           m_samples(0)
@@ -133,7 +132,6 @@ class AC3Codec
     uint8_t m_acmod;
     uint8_t m_dsurmod;
     uint8_t m_lfeon;
-    uint8_t m_halfratecod;
     int m_sample_rate;
     int m_bit_rate;
     uint8_t m_channels;

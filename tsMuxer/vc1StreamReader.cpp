@@ -15,6 +15,13 @@
 #include "vodCoreException.h"
 #include "vod_common.h"
 
+namespace
+{
+// Whether a sequence header, given from behind its start code, says the simple or the main profile. After a header of
+// the advanced profile that is a damaged one, or another stream joined to it.
+bool isSimpleOrMain(const uint8_t* header, const uint8_t* end) { return header < end && header[0] < 0x80; }
+}  // namespace
+
 void VC1StreamReader::writePESExtension(PESPacket* pesPacket, const MediaPacket& avPacket)
 {
     // 01 81 55
@@ -78,8 +85,8 @@ int VC1StreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hdm
             const uint8_t* nextNal = Vc1Unit::findNextStartCode(nal + 4, m_bufEnd);
             Vc1SequenceHeader sequence;
             sequence.unescapeBuffer(nal + 4, nextNal - nal - 4);
-            if (sequence.readSequence() != 0)
-                return 0;
+            if (sequence.readSequence() != 0 || sequence.ruleBroken)
+                continue;  // a damaged one: that of the stream may follow
 
             dstBuff[0] = static_cast<int>(TSDescriptorTag::REGISTRATION);  // descriptor tag
             dstBuff[1] = 0x06;                                             // descriptor len
@@ -162,6 +169,8 @@ CheckStreamRez VC1StreamReader::checkStream(uint8_t* buffer, const int len)
         case Vc1Code::SEQHDR:
         case Vc1Code::USER_SEQHDR:
             nextNal = Vc1Unit::findNextStartCode(nal + 4, end);
+            if (spsFound && m_sequence.profile == Vc1Profile::ADVANCED && isSimpleOrMain(nal + 4, nextNal))
+                break;
             m_sequence.unescapeBuffer(nal + 4, nextNal - nal - 4);
             if (m_sequence.readSequence() != 0)
                 break;
@@ -244,10 +253,25 @@ int VC1StreamReader::decodeSeqHeader(uint8_t* buff)
         return NOT_ENOUGH_BUFFER;
     }
     const int64_t oldSpsLen = nextNal - buff - 1;
+    if (m_spsFound > 0 && isSimpleOrMain(buff + 1, nextNal))
+    {
+        Vc1SequenceHeader other;
+        other.unescapeBuffer(buff + 1, oldSpsLen);
+        if (other.readSequence() == 0 && !other.ruleBroken)
+            refuseProfile();  // a whole one: of a stream of that profile, as in a join
+        sayOtherProfile();
+        return NALUnit::UNSUPPORTED_PARAM;
+    }
     m_sequence.unescapeBuffer(buff + 1, oldSpsLen);
     const int rez = m_sequence.readSequence();
     if (rez != 0)
         return rez;
+    if (m_sequence.ruleBroken)
+    {
+        // a damaged header of an advanced profile stream, if one of that profile follows (flushPacket)
+        m_brokenHeaderFirst = true;
+        return NALUnit::UNSUPPORTED_PARAM;
+    }
 
     fillAspectBySAR(m_sequence.sampleAspect.num / static_cast<double>(m_sequence.sampleAspect.den));
 
@@ -257,11 +281,9 @@ int VC1StreamReader::decodeSeqHeader(uint8_t* buff)
         LTRACE(LT_INFO, 2, "Decoding VC-1 stream (track " << m_streamIndex << "): " << m_sequence.getStreamDescr());
     }
     if (m_sequence.profile != Vc1Profile::ADVANCED)
-        THROW(ERR_VC1_ERR_PROFILE, "Track " << m_streamIndex
-                                            << ": only VC-1 of the Advanced profile is supported, and this stream "
-                                               "gives another profile. If the file is not VC-1 at all, the codec on "
-                                               "the meta line is not the codec the file holds. List the file on its "
-                                               "own to see what tsMuxeR makes of it.")
+        refuseProfile();
+    if (m_brokenHeaderFirst)
+        sayOtherProfile();
 
     m_spsFound++;
     nextNal = Vc1Unit::findNextStartCode(buff, m_bufEnd);
@@ -271,6 +293,33 @@ int VC1StreamReader::decodeSeqHeader(uint8_t* buff)
     m_seqBuffer.push_back(1);
     for (const uint8_t* cur = buff; cur < nextNal; cur++) m_seqBuffer.push_back(*cur);
     return 0;
+}
+
+void VC1StreamReader::sayOtherProfile()
+{
+    if (!m_otherProfileSaid)
+        LTRACE(LT_WARN, 2,
+               "Warning: track " << m_streamIndex
+                                 << ": a sequence header of the VC-1 stream is damaged and gives another profile than "
+                                    "Advanced. It is not used. If a file joined here is not VC-1 of the Advanced "
+                                    "profile, its pictures cannot be played.");
+    m_otherProfileSaid = true;
+}
+
+void VC1StreamReader::refuseProfile() const
+{
+    THROW(ERR_VC1_ERR_PROFILE, "Track " << m_streamIndex
+                                        << ": only VC-1 of the Advanced profile is supported, and this stream "
+                                           "gives another profile. If the file is not VC-1 at all, the codec on "
+                                           "the meta line is not the codec the file holds. List the file on its "
+                                           "own to see what tsMuxeR makes of it.")
+}
+
+int VC1StreamReader::flushPacket(MediaPacket& avPacket)
+{
+    if (m_brokenHeaderFirst && m_spsFound == 0)
+        refuseProfile();
+    return MPEGStreamReader::flushPacket(avPacket);
 }
 
 int VC1StreamReader::decodeFrame(uint8_t* buff)
@@ -467,11 +516,14 @@ uint8_t* VC1StreamReader::findNextFrame(uint8_t* buffer) const
 void VC1StreamReader::updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, const int oldSpsLen)
 {
     m_sequence.setFPS(m_fps);
-    auto tmpBuffer = std::make_unique<uint8_t[]>(oldSpsLen + 16);
+    // One byte is put in for two bytes at the most
+    auto tmpBuffer = std::make_unique<uint8_t[]>(oldSpsLen + oldSpsLen / 2 + 16);
     const int64_t newSpsLen = m_sequence.escapeBuffer(tmpBuffer.get());
     if (newSpsLen != oldSpsLen)
     {
         const int64_t sizeDiff = newSpsLen - oldSpsLen;
+        if (sizeDiff > m_tmpBuffer + m_tmpBufferSize - m_bufEnd)
+            return;  // no room for it behind what is read: the header stays as it is
         memmove(nextNal + sizeDiff, nextNal, m_bufEnd - nextNal);
         m_bufEnd += sizeDiff;
     }

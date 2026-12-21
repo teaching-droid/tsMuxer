@@ -25,6 +25,7 @@
 #include "bufferedFileReader.h"
 #include "diagnosticReport.h"
 #include "hevc.h"
+#include "ieeeFloat.h"
 #include "metaDemuxer.h"
 #include "mpegStreamReader.h"
 #include "mpegVideo.h"
@@ -2459,7 +2460,9 @@ int MatroskaDemuxer::readInfo()
             break;
         case kIdDuration:
         {
-            const double ns = readFloatValue(length) * static_cast<double>(m_timestampScale);
+            double ns = readFloatValue(length) * static_cast<double>(m_timestampScale);
+            if (!(ns > 0))  // below 0 or not a number: none given
+                ns = 0;
             fileDuration =
                 ns >= -9223372036854775808.0 && ns < 9223372036854775808.0 ? static_cast<int64_t>(ns) : INT64_MIN;
             break;
@@ -2877,8 +2880,15 @@ void MatroskaDemuxer::readVideo(MatroskaTrack* track)
     }
 }
 
-// A rate as the 32-bit signed number its track keeps; one too large for it (or infinite) is the lowest
-static int rateOf(const double hz) { return std::isfinite(hz) && hz < 2147483648.0 ? static_cast<int>(hz) : INT_MIN; }
+// A rate as the 32-bit signed number its track keeps, its sign left out; one too large for it (or infinite) is the
+// lowest, not a number is 0
+static int rateOf(const double value)
+{
+    const double hz = std::fabs(value);
+    if (!(hz > 0))
+        return 0;
+    return hz < 2147483648.0 ? static_cast<int>(hz) : INT_MIN;
+}
 
 void MatroskaDemuxer::readAudio(MatroskaTrack* track)
 {

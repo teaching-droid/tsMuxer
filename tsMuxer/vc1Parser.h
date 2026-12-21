@@ -121,10 +121,16 @@ class Vc1SequenceHeader : public Vc1Unit
     int tfcntrflag = 0;
     int rangered = 0;
     int finterpflag = 0;
-    uint8_t maxBFrames = 0;
+    uint8_t maxBFrames = 0;  // the most B pictures in a row
+    // Below the advanced profile: the field of the header, which decides how the picture type is coded. It can be set
+    // in a simple profile header too, whose pictures are never B pictures.
+    uint8_t maxBFramesField = 0;
     AVRational sampleAspect{1, 1};
+    bool ruleBroken = false;  // a simple or main profile header with a field that breaks a rule
 
    private:
+    int readSimpleMain();
+    int readComplex();
     void readAdvanced();
 
     int rateNum = 0;  // frame rate as rateDen / rateNum; 0 when none was found

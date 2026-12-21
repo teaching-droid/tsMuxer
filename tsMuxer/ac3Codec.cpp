@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <sstream>
 
+#include "ac3ReducedRate.h"
 #include "avCodecs.h"
 #include "bitStream.h"
 #include "vodCoreException.h"
@@ -17,12 +18,8 @@ namespace
 // Full-band channels by audio coding mode (1+1 counts two)
 constexpr uint8_t kChannelsByMode[8] = {2, 1, 2, 3, 3, 4, 4, 5};
 
-// Sample rate by sample rate code 0..2
+// E-AC-3 sample rate by sample rate code 0..2; AC-3 takes its rates from ac3Rates
 constexpr int kSampleRates[3] = {48000, 44100, 32000};
-
-// AC-3 nominal bit rate in kbit/s, by frame size code / 2
-constexpr int kBitRatesKbps[19] = {32,  40,  48,  56,  64,  80,  96,  112, 128, 160,
-                                   192, 224, 256, 320, 384, 448, 512, 576, 640};
 
 // AC-3 frame length in 16-bit words, by frame size code and sample rate code (48, 44.1, 32 kHz)
 constexpr int kFrameWords[38][3] = {
@@ -396,10 +393,9 @@ AC3Codec::HeaderCheck AC3Codec::readHeader(uint8_t* frame, const uint8_t* end)
     m_layoutFromFrame = true;
     m_channels = static_cast<uint8_t>(kChannelsByMode[m_acmod] + m_lfeon);
 
-    const int shift = std::max(bsid, 8) - 8;
-    m_halfratecod = static_cast<uint8_t>(shift);
-    m_sample_rate = kSampleRates[fscod] >> shift;
-    m_bit_rate = (kBitRatesKbps[frmsizecod >> 1] * 1000) >> shift;
+    const Ac3Rates rates = ac3Rates(m_fscod, static_cast<unsigned>(frmsizecod), m_bsid);
+    m_sample_rate = static_cast<int>(rates.sampleRate);
+    m_bit_rate = static_cast<int>(rates.bitRate);
 
     if (!m_testMode)
     {
@@ -738,9 +734,9 @@ int AC3Codec::keepDamagedFrame(const uint8_t* buf, const uint8_t* end)
         m_strmtyp = 2;
         startRatePeriod();
         m_samples = AC3_FRAME_SAMPLES;
-        m_halfratecod = std::max<int>(m_bsid, 8) - 8;
-        m_sample_rate = kSampleRates[m_fscod] >> m_halfratecod;
-        m_bit_rate = (kBitRatesKbps[m_frmsizecod >> 1] * 1000) >> m_halfratecod;
+        const Ac3Rates rates = ac3Rates(m_fscod, static_cast<unsigned>(m_frmsizecod), m_bsid);
+        m_sample_rate = static_cast<int>(rates.sampleRate);
+        m_bit_rate = static_cast<int>(rates.bitRate);
     }
     m_frameDamaged = true;
     return m_frame_size;

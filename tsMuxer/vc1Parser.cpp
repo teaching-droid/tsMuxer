@@ -9,6 +9,7 @@
 #include <fs/systemlog.h>
 
 #include "nalUnits.h"
+#include "vc1SimpleMain.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
 // ----------------------------------------------------------------------
@@ -44,22 +45,10 @@ int64_t Vc1Unit::unescapeBuffer(uint8_t* data, const int64_t count)
     m_nalBufferLen = 0;
     if (count <= 0)
         return 0;
-    m_nalBuffer = new uint8_t[static_cast<size_t>(count)];
-    uint8_t* out = m_nalBuffer;
-    bool afterRemoved = false;
-    for (int64_t i = 0; i < count; ++i)
-    {
-        const uint8_t b = data[i];
-        if (!afterRemoved && count >= 4 && b == 3 && i >= 2 && i <= count - 2 && data[i - 2] == 0 && data[i - 1] == 0 &&
-            data[i + 1] <= 3)
-        {
-            afterRemoved = true;  // the next byte is copied as it is
-            continue;
-        }
-        afterRemoved = false;
-        *out++ = b;
-    }
-    m_nalBufferLen = static_cast<size_t>(out - m_nalBuffer);
+    const std::vector<uint8_t> plain = vc1RemoveEmulationPrevention({data, static_cast<size_t>(count)});
+    m_nalBuffer = new uint8_t[plain.size()];
+    memcpy(m_nalBuffer, plain.data(), plain.size());
+    m_nalBufferLen = plain.size();
     return static_cast<int64_t>(m_nalBufferLen);
 }
 
@@ -190,86 +179,83 @@ int Vc1SequenceHeader::readSequence()
     try
     {
         bitReader.setBuffer(m_nalBuffer, m_nalBuffer + m_nalBufferLen);
+        ruleBroken = false;
         profile = static_cast<Vc1Profile>(bitReader.getBits(2));
         if (profile == Vc1Profile::ADVANCED)
-        {
             readAdvanced();
-            return 0;
-        }
-
-        const bool simple = profile == Vc1Profile::SIMPLE;
-        if (profile == Vc1Profile::COMPLEX)
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: complex profile streams are handled only in part");
-        }
+        else if (profile == Vc1Profile::COMPLEX)
+            return readComplex();
         else
-        {
-            const unsigned lowBits = bitReader.getBits(2);
-            if (lowBits != 0)
-            {
-                LTRACE(
-                    LT_ERROR, 0,
-                    "VC-1 sequence header: the low bits of the simple/main profile code are " << lowBits << ", not 0");
-                return NALUnit::UNSUPPORTED_PARAM;
-            }
-        }
-
-        bitReader.skipBits(8);  // frame rate and bit rate for post processing
-        if (bitReader.getBit() && simple)
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: LOOPFILTER is set, which the simple profile does not allow");
-        }
-        if (bitReader.getBit())
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: the reserved bit after LOOPFILTER is 1, it must be 0");
-        }
-        bitReader.skipBit();  // MULTIRES
-        const bool lastBitsPresent = !bitReader.getBit();
-        if (lastBitsPresent)
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: the reserved bit after MULTIRES is 0, it must be 1");
-        }
-        if (simple)
-        {
-            if (!bitReader.getBit())
-            {
-                LTRACE(LT_ERROR, 0, "VC-1 sequence header: FASTUVMC is 0, which the simple profile does not allow");
-                return NALUnit::UNSUPPORTED_PARAM;
-            }
-            if (bitReader.getBit())
-            {
-                LTRACE(LT_ERROR, 0,
-                       "VC-1 sequence header: EXTENDED_MV is set, which the simple profile does not allow");
-                return NALUnit::UNSUPPORTED_PARAM;
-            }
-        }
-        bitReader.skipBits(3);
-        if (bitReader.getBit())
-        {
-            LTRACE(LT_ERROR, 0, "VC-1 sequence header: the reserved bit after VSTRANSFORM is 1, it must be 0");
-            return NALUnit::UNSUPPORTED_PARAM;
-        }
-        bitReader.skipBits(2);
-        rangered = bitReader.getBit();
-        if (rangered && simple)
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: RANGERED is 1, a simple profile stream is expected to have it 0");
-        }
-        maxBFrames = static_cast<uint8_t>(bitReader.getBits(3));
-        bitReader.skipBits(2);
-        finterpflag = bitReader.getBit();
-        if (!bitReader.getBit())
-        {
-            LTRACE(LT_WARN, 0, "VC-1 sequence header: the stream uses an old version of the format");
-        }
-        if (lastBitsPresent)
-            bitReader.skipBits(16);
+            return readSimpleMain();
         return 0;
     }
     catch (BitStreamException&)
     {
         return NOT_ENOUGH_BUFFER;
     }
+}
+
+// A field that breaks a rule is said and the header taken all the same, as it is enough to name the stream. It can also
+// be a damaged header of an advanced profile stream (ruleBroken).
+int Vc1SequenceHeader::readSimpleMain()
+{
+    const Vc1SimpleMainResult read = vc1ReadSimpleMainHeader({m_nalBuffer, m_nalBufferLen});
+    if (read.isBroken(Vc1Field::Profile))
+    {
+        LTRACE(LT_ERROR, 0,
+               "VC-1 sequence header: " << vc1BrokenFieldText(Vc1Field::Profile) << " ("
+                                        << static_cast<int>(read.header.profile) << ")");
+        return NALUnit::UNSUPPORTED_PARAM;
+    }
+    for (auto i = static_cast<uint8_t>(Vc1Field::Profile); i < static_cast<uint8_t>(Vc1Field::Count); ++i)
+        if (const auto field = static_cast<Vc1Field>(i); read.isBroken(field))
+        {
+            LTRACE(LT_WARN, 0, "VC-1 sequence header: " << vc1BrokenFieldText(field));
+            ruleBroken = true;
+        }
+    if (read.status == Vc1HeaderStatus::TooShort)  // a broken field tells that more data does not make it whole
+        return ruleBroken ? NALUnit::UNSUPPORTED_PARAM : NOT_ENOUGH_BUFFER;
+    rangered = read.header.rangeRed;
+    finterpflag = read.header.fInterpFlag;
+    maxBFramesField = read.header.maxBFrames;
+    maxBFrames = vc1BFrameLimit(read.header.profile, maxBFramesField).value_or(0);
+    return 0;
+}
+
+// The complex profile is not in the standard. Its header is taken as that of the main profile with a profile code of 2
+// bits and without the two motion vector flags.
+int Vc1SequenceHeader::readComplex()
+{
+    LTRACE(LT_WARN, 0, "VC-1 sequence header: complex profile streams are handled only in part");
+    bitReader.skipBits(9);  // frame rate and bit rate for post processing, loop filter
+    if (bitReader.getBit())
+    {
+        LTRACE(LT_WARN, 0, "VC-1 sequence header: " << vc1BrokenFieldText(Vc1Field::Reserved3));
+    }
+    bitReader.skipBit();  // multi-resolution
+    const bool longHeader = !bitReader.getBit();
+    if (longHeader)
+    {
+        LTRACE(LT_WARN, 0, "VC-1 sequence header: " << vc1BrokenFieldText(Vc1Field::Reserved4));
+    }
+    bitReader.skipBits(3);  // quantizer change, transform size
+    if (bitReader.getBit())
+    {
+        LTRACE(LT_ERROR, 0, "VC-1 sequence header: " << vc1BrokenFieldText(Vc1Field::Reserved5));
+        return NALUnit::UNSUPPORTED_PARAM;
+    }
+    bitReader.skipBits(2);  // overlap, sync markers
+    rangered = bitReader.getBit();
+    maxBFrames = maxBFramesField = static_cast<uint8_t>(bitReader.getBits(3));
+    bitReader.skipBits(2);  // quantizer
+    finterpflag = bitReader.getBit();
+    if (!bitReader.getBit())
+    {
+        LTRACE(LT_WARN, 0, "VC-1 sequence header: " << vc1BrokenFieldText(Vc1Field::Reserved6));
+    }
+    if (longHeader)
+        bitReader.skipBits(16);
+    return 0;
 }
 
 void Vc1SequenceHeader::readAdvanced()
@@ -403,7 +389,7 @@ void Vc1FrameHeader::readSimpleMain(const Vc1SequenceHeader& seq)
         bitReader.skipBit();  // RANGEREDFRM
     if (bitReader.getBit())
         picType = Vc1PicType::P_TYPE;
-    else if (seq.maxBFrames == 0)
+    else if (seq.maxBFramesField == 0)
         picType = Vc1PicType::I_TYPE;
     else
         picType = bitReader.getBit() ? Vc1PicType::I_TYPE : Vc1PicType::B_TYPE;

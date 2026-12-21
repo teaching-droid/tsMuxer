@@ -22,6 +22,7 @@
 #include "bitStream.h"
 #include "diagnosticReport.h"
 #include "hevc.h"
+#include "ieeeFloat.h"
 #include "matroskaParser.h"
 #include "mpegStreamReader.h"
 #include "nalUnits.h"
@@ -5210,9 +5211,9 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
         else if (!m_isomBrand && version == 2)
         {
             readBE32();  // size of the structure
-            const double rate = doubleFromBits(static_cast<uint64_t>(readBE64()));
-            // a rate no int holds: the lowest int
-            st->sample_rate = rate > -2147483649.0 && rate < 2147483648.0 ? static_cast<int>(rate) : INT_MIN;
+            const double rate = std::fabs(doubleFromBits(static_cast<uint64_t>(readBE64())));  // its sign left out
+            // a rate no int holds: the lowest int; not a number: 0
+            st->sample_rate = !(rate > 0) ? 0 : rate < 2147483648.0 ? static_cast<int>(rate) : INT_MIN;
             st->channels = readBE32();
             readBE32();  // always 0x7F000000
             st->bits_per_coded_sample = readBE32();

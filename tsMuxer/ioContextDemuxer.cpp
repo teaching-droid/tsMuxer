@@ -12,19 +12,6 @@ using namespace std;
 
 namespace
 {
-// Fraction of a value whose exponent field is zero: the field is read as a leading 1 with the lowest exponent, which
-// needs one bit more than the format holds, so the stored fraction is (leading 1 + fraction) / 2, rounded half to
-// even. A carry out of the fraction lands in the exponent field, which gives the smallest normal number.
-template <typename T>
-T halveRoundEven(const T leadingOne, const T fraction)
-{
-    const T sum = leadingOne + fraction;
-    T half = sum >> 1;
-    if ((sum & 1) && (half & 1))
-        ++half;
-    return half;
-}
-
 // Asks the reader for its next block (waiting for it) and points the window at the block's data. Tells the reader the
 // bytes are taken only when there are some and the result code is 0. Returns the number of bytes in the block.
 uint32_t refillWindow(AbstractReader* reader, const int readerID, uint8_t*& windowStart, uint8_t*& windowEnd, int& rez)
@@ -48,49 +35,6 @@ uint32_t refillWindow(AbstractReader* reader, const int readerID, uint8_t*& wind
 }  // namespace
 
 /////////////////////////////////////
-
-// The sign is dropped, a NaN reads as 0, an infinity as +Inf, and an exponent field of zero as if the number had a
-// leading 1 with the lowest exponent (so zero reads as 2^-1023).
-double doubleFromBits(const uint64_t bits)
-{
-    constexpr uint64_t fractionMask = (1ULL << 52) - 1;
-    constexpr uint64_t exponentMask = 0x7FFULL << 52;
-    const uint64_t exponent = bits & exponentMask;
-    const uint64_t fraction = bits & fractionMask;
-
-    uint64_t out;
-    if (exponent == exponentMask)
-        out = fraction ? 0 : exponentMask;
-    else if (exponent == 0)
-        out = halveRoundEven<uint64_t>(1ULL << 52, fraction);
-    else
-        out = exponent | fraction;
-
-    double result;
-    memcpy(&result, &out, sizeof(result));
-    return result;
-}
-
-// The same rules for a 32-bit float (zero reads as 2^-127).
-float floatFromBits(const uint32_t bits)
-{
-    constexpr uint32_t fractionMask = (1U << 23) - 1;
-    constexpr uint32_t exponentMask = 0xFFU << 23;
-    const uint32_t exponent = bits & exponentMask;
-    const uint32_t fraction = bits & fractionMask;
-
-    uint32_t out;
-    if (exponent == exponentMask)
-        out = fraction ? 0 : exponentMask;
-    else if (exponent == 0)
-        out = halveRoundEven<uint32_t>(1U << 23, fraction);
-    else
-        out = exponent | fraction;
-
-    float result;
-    memcpy(&result, &out, sizeof(result));
-    return result;
-}
 
 IOContextDemuxer::IOContextDemuxer(const BufferedReaderManager& readManager)
     : tracks(), m_readManager(readManager), m_lastReadRez(0)
