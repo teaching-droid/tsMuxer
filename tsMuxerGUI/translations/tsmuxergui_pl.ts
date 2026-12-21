@@ -4836,6 +4836,14 @@ Utworzyć mimo to ISO?</translation>
         <translation>Zapisuje listę rozdziałów jako prosty tekstowy plik rozdziałów.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Zapisz pliki rozdziałów</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Demuksowanie zapisuje rozdziały źródła w dwóch plikach obok ścieżek: chapters.txt i chapters.xml. Odznacz, aby ich nie zapisywać. Ustawienie jest zapamiętywane i nie dotyczy żadnego innego wyjścia.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Wczytaj plik rozdziałów</translation>
     </message>

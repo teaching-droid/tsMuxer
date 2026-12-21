@@ -4836,6 +4836,14 @@ Build the ISO anyway?</source>
         <translation>把章節清單寫成簡單文字章節檔。</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>寫入章節檔</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>解封裝時會把來源的章節寫入軌道旁邊的兩個檔案：chapters.txt 和 chapters.xml。取消勾選則不寫入。此設定會被記住，且不影響其他輸出。</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>載入章節檔</translation>
     </message>

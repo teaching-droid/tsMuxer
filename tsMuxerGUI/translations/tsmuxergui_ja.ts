@@ -4976,6 +4976,14 @@ Build the ISO anyway?</source>
         <translation>チャプター一覧を単純なテキスト形式のチャプターファイルとして書き出します。</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>チャプターファイルを書き出す</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Demuxでは、ソースのチャプターをトラックと同じ場所の2つのファイル(chapters.txtとchapters.xml)に書き出します。チェックを外すと書き出しません。この設定は記憶され、ほかの出力には影響しません。</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>チャプターファイルを読み込む</translation>
     </message>

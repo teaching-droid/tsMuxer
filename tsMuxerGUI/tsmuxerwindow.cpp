@@ -1347,6 +1347,7 @@ TsMuxerWindow::TsMuxerWindow()
     connect(ui->radioButtonCustomChapters, &QAbstractButton::clicked, this, &TsMuxerWindow::onChapterParamsChanged);
     connect(ui->spinEditChapterLen, spinBoxValueChanged, this, &TsMuxerWindow::onChapterParamsChanged);
     connect(ui->memoChapters, &QPlainTextEdit::textChanged, this, &TsMuxerWindow::onChapterParamsChanged);
+    connect(ui->demuxChaptersCheck, &QAbstractButton::toggled, this, &TsMuxerWindow::updateMetaLines);
     connect(ui->noSplit, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->splitByDuration, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
     connect(ui->splitBySize, &QAbstractButton::clicked, this, &TsMuxerWindow::onSplitCutParamsChanged);
@@ -1771,6 +1772,15 @@ TsMuxerWindow::TsMuxerWindow()
                    "chooses which you see. It also decides what a mux writes, because the meta "
                    "file is built from what is shown. A language you type into a file name is "
                    "left exactly as you typed it. The setting is remembered.")));
+    const auto demuxChaptersTip = [this]()
+    {
+        ui->demuxChaptersCheck->setToolTip(
+            wrapTip(tr("A demux writes the chapters of the source into two files beside the tracks: "
+                       "chapters.txt and chapters.xml. Untick this to leave them out. The setting is "
+                       "remembered, and no other output looks at it.")));
+    };
+    demuxChaptersTip();
+    m_retranslateHooks.push_back(demuxChaptersTip);
     ui->splitByChapters->setToolTip(
         wrapTip(tr("Start a new file at every chapter. The marks come from the source: a Blu-ray "
                    "playlist's own chapters, or a Matroska's chapter list. A list typed on the "
@@ -3411,6 +3421,7 @@ static const char* const CHOICE_WIDGETS[] = {
     // General tab
     "checkBoxVBR", "checkBoxRVBR", "checkBoxCBR", "editMaxBitrate", "editMinBitrate", "editCBRBitrate", "editVBVLen",
     "radioButtonNoChapters", "radioButtonAutoChapter", "radioButtonCustomChapters", "spinEditChapterLen",
+    "demuxChaptersCheck",
     // sound a Blu-ray does not carry
     "convertAudioCombo", "convertChannelsCombo", "convertRateStereoCombo", "convertRateMultiCombo", "convertBitsCombo",
     // Blu-ray tab
@@ -7031,6 +7042,11 @@ QString TsMuxerWindow::getMuxOpts()
     // such word: its marks come only from the two options above.
     if (ui->radioButtonMKV->isChecked() && ui->radioButtonNoChapters->isChecked())
         rez += " --no-chapters";
+    // A demux writes the source's chapters into two files, and has a box of its own to leave them out. It does not
+    // look at the three choices above: they are remembered for the outputs that have chapters in them, and "No
+    // chapters" chosen here for the files would have left the next Matroska file or disc without its chapters.
+    if (ui->radioButtonDemux->isChecked() && !ui->demuxChaptersCheck->isChecked())
+        rez += " --no-chapters";
     // Only write these where they can be honoured. The tick is remembered either way, so choosing
     // an output that cannot split hides the option rather than discarding what was set.
     if (outputCanSplit())
@@ -8698,12 +8714,23 @@ void TsMuxerWindow::updateBluRayTabEnabled()
     // see getAudioMetaInfo and getSubMetaInfo, which test isDiskOutput() OR MKV, and the muxer,
     // which has written Matroska chapters since 2.16.0.
     const bool mkvOrDisk = disk || ui->radioButtonMKV->isChecked();
+    const bool demux = ui->radioButtonDemux->isChecked();
 
     // Whole groups, because everything inside them shares one condition. Disabling the group leaves
     // each child's own enabled flag untouched, so the rules that govern them individually still
     // apply when the group comes back.
     if (auto* chapters = findChild<QGroupBox*>("groupBox_3"))
-        chapters->setEnabled(mkvOrDisk);  // a custom list is written for MKV as well
+        chapters->setEnabled(mkvOrDisk || demux);  // a custom list is written for MKV as well
+    // A demux has one choice here, whether the chapter files are written, and only a demux has it: the box is shown
+    // for no other output. The choices for the outputs with chapters in them stay grey, as they are for a TS.
+    ui->demuxChaptersCheck->setVisible(demux);
+    ui->radioButtonNoChapters->setEnabled(!demux);
+    ui->radioButtonCustomChapters->setEnabled(!demux);
+    ui->label_9->setEnabled(!demux);
+    ui->memoChapters->setEnabled(!demux && ui->radioButtonCustomChapters->isChecked());
+    for (const char* name : {"chaptersLoadBtn", "chaptersSaveBtn"})
+        if (auto* button = findChild<QPushButton*>(QLatin1String(name)))
+            button->setEnabled(!demux);
     if (auto* threeD = findChild<QGroupBox*>("groupBox_11"))
         threeD->setEnabled(disk);  // --right-eye
     if (auto* defTracks = findChild<QGroupBox*>("defaultTracksGroupBox"))
@@ -8718,8 +8745,7 @@ void TsMuxerWindow::updateBluRayTabEnabled()
     // length are turned off rather than left looking live. The length also has a rule of its own in
     // onChapterParamsChanged, which tests the same two things.
     ui->radioButtonAutoChapter->setEnabled(disk);
-    if (auto* autoLenLabel = findChild<QLabel*>("label_4"))
-        autoLenLabel->setEnabled(disk);
+    ui->label_4->setEnabled(disk);
     ui->spinEditChapterLen->setEnabled(disk && ui->radioButtonAutoChapter->isChecked());
 
     // The Options group is mixed and cannot be greyed as a whole: the mux start time applies to
@@ -8753,7 +8779,7 @@ void TsMuxerWindow::onGeneralSpinboxValueChanged() { updateMetaLines(); }
 
 void TsMuxerWindow::onChapterParamsChanged()
 {
-    ui->memoChapters->setEnabled(ui->radioButtonCustomChapters->isChecked());
+    ui->memoChapters->setEnabled(ui->radioButtonCustomChapters->isChecked() && !ui->radioButtonDemux->isChecked());
     // A length only means something where --auto-chapters is honoured, which is BD and AVCHD.
     ui->spinEditChapterLen->setEnabled(ui->radioButtonAutoChapter->isChecked() && isDiskOutput());
     QObject* snd = sender();

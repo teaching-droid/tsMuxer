@@ -4977,6 +4977,14 @@ Mantener la imagen en torno a 66 GB (las dos primeras capas) mejora las probabil
         <translation>Escribe la lista de capítulos como un archivo de capítulos de texto simple.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Escribir los archivos de capítulos</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Al desmultiplexar, los capítulos del origen se escriben en dos archivos junto a las pistas: chapters.txt y chapters.xml. Desmarca esta casilla para omitirlos. El ajuste se recuerda y no afecta a ninguna otra salida.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Cargar un archivo de capítulos</translation>
     </message>

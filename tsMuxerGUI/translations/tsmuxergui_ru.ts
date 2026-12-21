@@ -4977,6 +4977,14 @@ Build the ISO anyway?</source>
         <translation>Записывает список глав в простой текстовый файл глав.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Записывать файлы глав</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>При демуксе главы источника записываются в два файла рядом с дорожками: chapters.txt и chapters.xml. Снимите флажок, чтобы не записывать их. Настройка запоминается и не влияет на другие виды вывода.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Загрузить файл глав</translation>
     </message>

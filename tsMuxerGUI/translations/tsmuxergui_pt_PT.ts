@@ -4836,6 +4836,14 @@ Criar o ISO mesmo assim?</translation>
         <translation>Escreve a lista de capítulos como um ficheiro de capítulos de texto simples.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Escrever os ficheiros de capítulos</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Um demux escreve os capítulos da origem em dois ficheiros ao lado das faixas: chapters.txt e chapters.xml. Desmarque para não os escrever. A definição é memorizada e não afeta nenhuma outra saída.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Carregar um ficheiro de capítulos</translation>
     </message>

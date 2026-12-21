@@ -4976,6 +4976,14 @@ Build the ISO anyway?</source>
         <translation>כותב את רשימת הפרקים כקובץ פרקים בטקסט פשוט.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>כתיבת קובצי הפרקים</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>פעולת Demux כותבת את פרקי המקור לשני קבצים לצד הרצועות: chapters.txt ו-chapters.xml. יש לבטל את הסימון כדי לא לכתוב אותם. ההגדרה נשמרת ואינה משפיעה על אף פלט אחר.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>טעינת קובץ פרקים</translation>
     </message>

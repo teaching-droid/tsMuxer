@@ -4976,6 +4976,14 @@ Build the ISO anyway?</source>
         <translation>把章节列表写成简单文本章节文件。</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>写入章节文件</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>分离时会把源的章节写入轨道旁边的两个文件：chapters.txt 和 chapters.xml。取消勾选则不写入。此设置会被记住，且不影响其他输出。</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>载入章节文件</translation>
     </message>

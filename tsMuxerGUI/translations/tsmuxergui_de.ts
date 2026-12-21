@@ -4976,6 +4976,14 @@ ISO trotzdem erstellen?</translation>
         <translation>Die Kapitelliste als einfache Text-Kapiteldatei schreiben.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Kapiteldateien schreiben</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Beim Demuxen werden die Kapitel der Quelle in zwei Dateien neben die Spuren geschrieben: chapters.txt und chapters.xml. Ohne Haken entfallen sie. Die Einstellung wird gespeichert und gilt für keine andere Ausgabe.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Kapiteldatei laden</translation>
     </message>

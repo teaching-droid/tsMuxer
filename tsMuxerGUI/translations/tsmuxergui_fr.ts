@@ -4976,6 +4976,14 @@ Créer l'ISO malgré tout ?</translation>
         <translation>Écrit la liste des chapitres dans un fichier de chapitres en texte simple.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Écrire les fichiers de chapitres</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>Un démultiplexage écrit les chapitres de la source dans deux fichiers à côté des pistes : chapters.txt et chapters.xml. Décochez cette case pour ne pas les écrire. Le réglage est mémorisé et ne concerne aucune autre sortie.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Charger un fichier de chapitres</translation>
     </message>

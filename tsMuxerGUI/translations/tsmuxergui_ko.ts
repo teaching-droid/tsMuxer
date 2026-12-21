@@ -4836,6 +4836,14 @@ Build the ISO anyway?</source>
         <translation>챕터 목록을 단순 텍스트 챕터 파일로 씁니다.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>챕터 파일 쓰기</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>디먹싱은 원본의 챕터를 트랙 옆의 두 파일(chapters.txt, chapters.xml)에 씁니다. 선택을 해제하면 쓰지 않습니다. 이 설정은 저장되며 다른 출력에는 영향을 주지 않습니다.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>챕터 파일 불러오기</translation>
     </message>

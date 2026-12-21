@@ -1609,6 +1609,16 @@
             <number>5</number>
            </property>
            <item>
+            <widget class="QCheckBox" name="demuxChaptersCheck">
+             <property name="text">
+              <string>Write the chapter files</string>
+             </property>
+             <property name="checked">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+           <item>
             <widget class="QRadioButton" name="radioButtonNoChapters">
              <property name="text">
               <string>No chapters</string>

@@ -4832,6 +4832,14 @@ Build the ISO anyway?</source>
         <translation>Write the chapter list as a simple text chapter file.</translation>
     </message>
     <message>
+        <source>Write the chapter files</source>
+        <translation>Write the chapter files</translation>
+    </message>
+    <message>
+        <source>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</source>
+        <translation>A demux writes the chapters of the source into two files beside the tracks: chapters.txt and chapters.xml. Untick this to leave them out. The setting is remembered, and no other output looks at it.</translation>
+    </message>
+    <message>
         <source>Load a chapter file</source>
         <translation>Load a chapter file</translation>
     </message>
