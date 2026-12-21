@@ -2634,7 +2634,7 @@
     <message>
         <location filename="../muxForm.cpp" line="242"/>
         <source>tsMuxeR finished with error code %1</source>
-        <translation>tsMuxeR mit Fehlercode beendet %1</translation>
+        <translation>tsMuxeR mit Fehlercode %1 beendet</translation>
     </message>
     <message>
         <source>The scan finished. Lines of warnings: %1</source>
@@ -2920,7 +2920,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="55"/>
         <source>Input files:</source>
-        <translation>Eingabe-Dateien:</translation>
+        <translation>Eingabedateien:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="100"/>
@@ -2989,7 +2989,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="393"/>
         <source>Change fps:</source>
-        <translation>Ändern fps ändern:</translation>
+        <translation>fps ändern:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="459"/>
@@ -2999,12 +2999,12 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="466"/>
         <source>Secondary (PIP)</source>
-        <translation>Sekundäre (PIP)</translation>
+        <translation>Sekundär (PIP)</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="585"/>
         <source>AR</source>
-        <translation>Verhältnis Höhe/Breite</translation>
+        <translation>Seitenverhältnis</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="605"/>
@@ -3019,7 +3019,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="633"/>
         <source>Change level:</source>
-        <translation>Ändern Stufe:</translation>
+        <translation>Level ändern:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="646"/>
@@ -3044,7 +3044,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="748"/>
         <source>Delay (in ms):</source>
-        <translation>Verzögerung (in ms) :</translation>
+        <translation>Verzögerung (in ms):</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="824"/>
@@ -3060,7 +3060,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="861"/>
         <source>Bind to video FPS</source>
-        <translation>Bindung an Video-FPS</translation>
+        <translation>An Video-FPS binden</translation>
     </message>
     <message>
         <source>Forced pictures:</source>
@@ -3085,7 +3085,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="868"/>
         <source>3d offset:</source>
-        <translation>3D Versatz:</translation>
+        <translation>3D-Versatz:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="676"/>
@@ -3137,7 +3137,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1270"/>
         <source>VBV Buffer size, ms</source>
-        <translation>VBV Puffergröße, in ms</translation>
+        <translation>VBV-Puffergröße, in ms</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1332"/>
@@ -3192,7 +3192,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1599"/>
         <source>Blu-ray</source>
-        <translation>Blu-Ray</translation>
+        <translation>Blu-ray</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1605"/>
@@ -3207,7 +3207,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1623"/>
         <source>Insert chapter every</source>
-        <translation>Immer Kapitel einfügen</translation>
+        <translation>Kapitel immer einfügen</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1646"/>
@@ -3257,22 +3257,22 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1856"/>
         <source>Start mux time</source>
-        <translation>Start Muxen Zeit</translation>
+        <translation>Startzeit des Muxens</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1882"/>
         <source>45 kHz clock:</source>
-        <translation>Uhr 45 kHz:</translation>
+        <translation>45-kHz-Takt:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1907"/>
         <source>3D settings</source>
-        <translation>3D Einstellungen</translation>
+        <translation>3D-Einstellungen</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1913"/>
         <source>Use base video stream for right eye</source>
-        <translation>Verwendung des Grund-Videostreams für das rechte Auge</translation>
+        <translation>Basis-Videostream für das rechte Auge verwenden</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1929"/>
@@ -3417,7 +3417,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2191"/>
         <source>Split by duration every</source>
-        <translation>Aufteilen immer nach Dauer</translation>
+        <translation>Nach Dauer aufteilen, alle</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2217"/>
@@ -3427,7 +3427,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2224"/>
         <source>Split by size every</source>
-        <translation>Aufteilen immer nach Größe</translation>
+        <translation>Nach Größe aufteilen, alle</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2257"/>
@@ -3517,12 +3517,12 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2643"/>
         <source>line spacing:</source>
-        <translation>Zeilenabstände:</translation>
+        <translation>Zeilenabstand:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2669"/>
         <source>Fade in/out animation:</source>
-        <translation>Verblassen Ein/Aus-Animation:</translation>
+        <translation>Ein- und Ausblenden:</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2680"/>
@@ -3592,17 +3592,17 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2942"/>
         <source>Blu-ray ISO</source>
-        <translation>Blu-ray ISO</translation>
+        <translation>Blu-ray-ISO</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2955"/>
         <source>Blu-ray folder</source>
-        <translation>Blu-ray Ordner</translation>
+        <translation>Blu-ray-Ordner</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2962"/>
         <source>AVCHD folder</source>
-        <translation>AVCHD Ordner</translation>
+        <translation>AVCHD-Ordner</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2975"/>
@@ -3613,7 +3613,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2999"/>
         <source>Disk label</source>
-        <translation>Disk Titel</translation>
+        <translation>Datenträgerbezeichnung</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3009"/>
@@ -3635,7 +3635,7 @@ ISO trotzdem erstellen?</translation>
         <location filename="../tsmuxerwindow.ui" line="3260"/>
         <location filename="../tsmuxerwindow.cpp" line="9499"/>
         <source>Start muxing</source>
-        <translation>Start muxen</translation>
+        <translation>Muxen starten</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3285"/>
@@ -3665,7 +3665,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="334"/>
         <source>BDAV Transport Stream</source>
-        <translation>BDAV Transportstream</translation>
+        <translation>BDAV-Transportstream</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="279"/>
@@ -3706,7 +3706,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="337"/>
         <source>Disk image</source>
-        <translation>Disk Abbild</translation>
+        <translation>Disc-Image</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="1852"/>
@@ -3874,7 +3874,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="2729"/>
         <source>Disk image (*.iso)</source>
-        <translation>Disk-Image (*.iso)</translation>
+        <translation>Disc-Image (*.iso)</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="2787"/>
@@ -4033,7 +4033,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="5667"/>
         <source>Track %1 (TrackID %2) was not recognized and ignored. File name: &quot;%3&quot;</source>
-        <translation>Track %1 (TrackID %2) wurde nicht erkannt und ignoriert. Dateiname: "%3"</translation>
+        <translation>Spur %1 (TrackID %2) wurde nicht erkannt und ignoriert. Dateiname: "%3"</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9497"/>
@@ -4063,7 +4063,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="6517"/>
         <source>tsMuxeR not found!</source>
-        <translation>tsMuxer nicht gefunden!</translation>
+        <translation>tsMuxeR nicht gefunden!</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="6348"/>
@@ -4135,17 +4135,17 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9851"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;.m2ts&quot;</source>
-        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte die Erweiterung der Datei ändern in &quot;.m2ts&quot;</translation>
+        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte ändern Sie die Erweiterung in &quot;.m2ts&quot;</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9887"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;.iso&quot;</source>
-        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte die Erweiterung der Datei ändern in &quot;.iso&quot;</translation>
+        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte ändern Sie die Erweiterung in &quot;.iso&quot;</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9871"/>
         <source>The output file &quot;%1&quot; has invalid extension. Please, change file extension to &quot;%2&quot;</source>
-        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte die Erweiterung der Datei ändern in &quot;%2&quot;</translation>
+        <translation>Die Ausgabedatei &quot;%1&quot; hat eine ungültige Erweiterung. Bitte ändern Sie die Erweiterung in &quot;%2&quot;</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="6478"/>
@@ -4171,12 +4171,12 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="10042"/>
         <source>Overwrite existing %1?</source>
-        <translation>Vorhandene Daten %1 überschreiben?</translation>
+        <translation>%1 vorhanden: überschreiben?</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="10044"/>
         <source>The output %1 &quot;%2&quot; already exists. Do you want to overwrite it?</source>
-        <translation>Die Ausgabe %1 &quot;%2&quot; existiert bereits. Möchten Sie sie überschreiben?</translation>
+        <translation>%1 &quot;%2&quot; existiert bereits. Überschreiben?</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="10088"/>
@@ -4196,7 +4196,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="10610"/>
         <source>Can&apos;t create temporary meta file &quot;%1&quot;</source>
-        <translation>Temporäre Metadatei kann nicht erstellt werden &quot;%1&quot;</translation>
+        <translation>Temporäre Metadatei &quot;%1&quot; kann nicht erstellt werden</translation>
     </message>
     <message>
         <source>Also fill before the break (advanced)</source>
@@ -4252,7 +4252,7 @@ ISO trotzdem erstellen?</translation>
     </message>
     <message>
         <source>3D video (MVC) detected: a Blu-ray folder gets no .ssif files, so a disc made from it plays in 3D only if the .ssif files are added. Choose Blu-ray ISO, or make the folder into an image on the BDMV folder -&gt; ISO tab, which adds them.</source>
-        <translation>3D-Video (MVC) erkannt: Ein Blu-ray-Ordner erhält keine .ssif-Dateien, daher spielt eine daraus erstellte Disc nur in 3D, wenn die .ssif-Dateien ergänzt werden. Wählen Sie Blu-ray ISO, oder machen Sie den Ordner im Reiter &quot;BDMV-Ordner -&gt; ISO&quot; zu einem Image, das sie ergänzt.</translation>
+        <translation>3D-Video (MVC) erkannt: Ein Blu-ray-Ordner erhält keine .ssif-Dateien, daher spielt eine daraus erstellte Disc nur in 3D, wenn die .ssif-Dateien ergänzt werden. Wählen Sie Blu-ray-ISO, oder machen Sie den Ordner im Reiter &quot;BDMV-Ordner -&gt; ISO&quot; zu einem Image, das sie ergänzt.</translation>
     </message>
     <message>
         <source>3D video (MVC) detected: the Blu-ray disc gets its .ssif files, so it plays in 3D.</source>
@@ -4358,7 +4358,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="3013"/>
         <source>Target disc size for the muxed output. Leave it Off to mux without a size limit. Pick the disc you intend to burn and tsMuxeR checks the finished size against that capacity and warns if it does not fit.</source>
-        <translation>Zielgröße des Datenträgers für die Ausgabe. Auf Off lassen, um ohne Größenbegrenzung zu muxen. Wähle den Datenträger, den du brennen willst; tsMuxeR prüft die fertige Größe gegen diese Kapazität und warnt, wenn sie nicht passt.</translation>
+        <translation>Zielgröße des Datenträgers für die Ausgabe. Auf Aus lassen, um ohne Größenbegrenzung zu muxen. Wählen Sie den Datenträger, den Sie brennen wollen; tsMuxeR prüft die fertige Größe gegen diese Kapazität und warnt, wenn sie nicht passt.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="3019"/>
@@ -4373,7 +4373,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="3026"/>
         <source>Mux even when the result does not fit the disc size chosen above. Useful when you burn to a larger disc than selected or write the image to disk only. The image will not fit the selected disc.</source>
-        <translation>Auch dann muxen, wenn das Ergebnis nicht auf die oben gewählte Datenträgergröße passt. Nützlich, wenn du auf einen größeren Datenträger brennst als ausgewählt oder das Abbild nur auf die Festplatte schreibst. Das Abbild passt dann nicht auf den gewählten Datenträger.</translation>
+        <translation>Auch dann muxen, wenn das Ergebnis nicht auf die oben gewählte Datenträgergröße passt. Nützlich, wenn Sie auf einen größeren Datenträger brennen als ausgewählt oder das Abbild nur auf die Festplatte schreiben. Das Abbild passt dann nicht auf den gewählten Datenträger.</translation>
     </message>
     <message>
         <source>Track %1: %2</source>
@@ -4600,7 +4600,7 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="1768"/>
         <source>Which form a language read from a disc or a container is shown in. Twenty languages have two codes in ISO 639-2: Greek is ell or gre, German deu or ger. Discs mostly carry the first kind and eac3to reports the second, so this chooses which you see. It also decides what a mux writes, because the meta file is built from what is shown. A language you type into a file name is left exactly as you typed it. The setting is remembered.</source>
-        <translation>In welcher Form eine aus einer Disc oder einem Container gelesene Sprache angezeigt wird. Zwanzig Sprachen haben in ISO 639-2 zwei Codes: Griechisch ist ell oder gre, Deutsch deu oder ger. Die Discs tragen meist die erste Form, eac3to meldet die zweite; hier wählst du, was du siehst. Es bestimmt auch, was beim Muxen geschrieben wird, denn die Metadatei entsteht aus dem Angezeigten. Eine Sprache, die du in einen Dateinamen schreibst, bleibt genau so stehen. Die Einstellung wird gespeichert.</translation>
+        <translation>In welcher Form eine aus einer Disc oder einem Container gelesene Sprache angezeigt wird. Zwanzig Sprachen haben in ISO 639-2 zwei Codes: Griechisch ist ell oder gre, Deutsch deu oder ger. Die Discs tragen meist die erste Form, eac3to meldet die zweite; hier wählen Sie, was Sie sehen. Es bestimmt auch, was beim Muxen geschrieben wird, denn die Metadatei entsteht aus dem Angezeigten. Eine Sprache, die Sie in einen Dateinamen schreiben, bleibt genau so stehen. Die Einstellung wird gespeichert.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2458"/>
@@ -4759,12 +4759,12 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3177"/>
         <source>Ticked, the meta file below is built from the settings of the tabs, and every change there goes into it. Editing the text by hand, or opening a meta file, unticks it: the text is then muxed as it stands, and changes in the tabs are not applied. Tick it again to build the meta file from the settings once more; the text edited by hand is replaced.</source>
-        <translation>Mit Häkchen wird die Metadatei unten aus den Einstellungen der Reiter erzeugt, und jede Änderung dort fließt in sie ein. Wird der Text von Hand bearbeitet oder eine Metadatei geöffnet, verschwindet das Häkchen: Der Text wird dann so gemuxt, wie er dasteht, und Änderungen in den Reitern werden nicht übernommen. Setze das Häkchen wieder, um die Metadatei erneut aus den Einstellungen zu erzeugen; der von Hand bearbeitete Text wird dabei ersetzt.</translation>
+        <translation>Mit Häkchen wird die Metadatei unten aus den Einstellungen der Reiter erzeugt, und jede Änderung dort fließt in sie ein. Wird der Text von Hand bearbeitet oder eine Metadatei geöffnet, verschwindet das Häkchen: Der Text wird dann so gemuxt, wie er dasteht, und Änderungen in den Reitern werden nicht übernommen. Setzen Sie das Häkchen wieder, um die Metadatei erneut aus den Einstellungen zu erzeugen; der von Hand bearbeitete Text wird dabei ersetzt.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3190"/>
         <source>This change is not in the meta file, because the meta file was edited by hand. Tick the box above to build it from the settings again.</source>
-        <translation>Diese Änderung steht nicht in der Metadatei, weil die Metadatei von Hand bearbeitet wurde. Setze das Häkchen oben, um sie wieder aus den Einstellungen zu erzeugen.</translation>
+        <translation>Diese Änderung steht nicht in der Metadatei, weil die Metadatei von Hand bearbeitet wurde. Setzen Sie das Häkchen oben, um sie wieder aus den Einstellungen zu erzeugen.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="10648"/>
@@ -5021,7 +5021,7 @@ ISO trotzdem erstellen?</translation>
     </message>
     <message>
         <source>A Blu-ray disc has no %1.</source>
-        <translation>Eine Blu-ray Disc kennt kein %1.</translation>
+        <translation>Eine Blu-ray-Disc kennt kein %1.</translation>
     </message>
     <message>
         <source>A standalone player will most likely not play such a track, though a player on a computer may. For sound, AC-3 and LPCM play on every player. Leave the track out or convert it first, or write the disc anyway.</source>
@@ -5209,7 +5209,7 @@ Wenn dies erschien, während eine Datei noch untersucht wurde, oder beim Schlie�
     <message>
         <location filename="../tsmuxerwindow.ui" line="1385"/>
         <source>A Blu-ray disc has numbers for 32 tracks of each kind (audio, subtitles, secondary audio, secondary video). More tracks can be written with --allow-extra-tracks: some players show the tracks past the 32nd, others leave them out. Ticked, Start muxing asks first; unticked, they are written without the question.</source>
-        <translation>Eine Blu-ray Disc hat Nummern für 32 Spuren jeder Art (Ton, Untertitel, Zweitton, Zweitvideo). Mehr Spuren lassen sich mit --allow-extra-tracks schreiben: Manche Player zeigen die Spuren nach der 32., andere lassen sie weg. Angehakt fragt &quot;Start muxen&quot; zuerst; ohne Haken werden sie ohne Frage geschrieben.</translation>
+        <translation>Eine Blu-ray-Disc hat Nummern für 32 Spuren jeder Art (Ton, Untertitel, Zweitton, Zweitvideo). Mehr Spuren lassen sich mit --allow-extra-tracks schreiben: Manche Player zeigen die Spuren nach der 32., andere lassen sie weg. Angehakt fragt &quot;Muxen starten&quot; zuerst; ohne Haken werden sie ohne Frage geschrieben.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1388"/>
@@ -5254,7 +5254,7 @@ Wenn dies erschien, während eine Datei noch untersucht wurde, oder beim Schlie�
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9981"/>
         <source>This disc gets %1. A Blu-ray disc has numbers for 32 tracks of each kind.</source>
-        <translation>Diese Disc bekommt %1. Eine Blu-ray Disc hat Nummern für 32 Spuren jeder Art.</translation>
+        <translation>Diese Disc bekommt %1. Eine Blu-ray-Disc hat Nummern für 32 Spuren jeder Art.</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.cpp" line="9950"/>
@@ -5753,7 +5753,7 @@ Wenn dies erschien, während eine Datei noch untersucht wurde, oder beim Schlie�
     <message>
         <location filename="../muxForm.ui" line="115"/>
         <source>tsMuxeR output:</source>
-        <translation>tsMuxeR Ausgabe:</translation>
+        <translation>tsMuxeR-Ausgabe:</translation>
     </message>
     <message>
         <location filename="../muxForm.ui" line="145"/>

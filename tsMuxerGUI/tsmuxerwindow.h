@@ -301,6 +301,7 @@ class TsMuxerWindow : public QWidget
     void setTextItemColor(QString str);
     QString getDefaultOutputFileName() const;
     void updateCurrentColor(int dr, int dg, int db, int rowIndex);
+    void updateCoreTexts(const QtvCodecInfo* codecInfo);
     void colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowIndex = -1);
     void colorizeAllRows();
     /// Returns true if the given audio codec is incompatible with the

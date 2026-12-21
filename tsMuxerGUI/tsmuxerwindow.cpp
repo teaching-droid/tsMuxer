@@ -834,15 +834,18 @@ static bool isChapterTime(const QString& t)
     return seconds <= 100000.0 * 3600.0;
 }
 
+// The name of the property that holds the field's own tooltip, as the tooltip itself can be the reason
+static constexpr const char* PLAIN_TOOLTIP = "plainToolTip";
+
 // A red frame and the reason as the tooltip, or the field as it was
 static void markWrongValue(QWidget* field, const QString& problem)
 {
-    if (!field->property("plainToolTip").isValid())
-        field->setProperty("plainToolTip", field->toolTip());
+    if (!field->property(PLAIN_TOOLTIP).isValid())
+        field->setProperty(PLAIN_TOOLTIP, field->toolTip());
     if (problem.isEmpty())
     {
         field->setStyleSheet(QString());
-        field->setToolTip(field->property("plainToolTip").toString());
+        field->setToolTip(field->property(PLAIN_TOOLTIP).toString());
     }
     else
     {
@@ -1300,10 +1303,16 @@ TsMuxerWindow::TsMuxerWindow()
     // 109 is the default because it is what a UHD Blu-ray is mastered to: two conformant UHD
     // sources measured here sit exactly on it. HD has one figure, 48, so the choice is offered only for V3.
     // The value is kbit/s, which is what --maxbitrate takes.
-    ui->comboRateLimit->addItem(tr("109 Mbit/s (66 or 100 GB)"), 109000);
-    ui->comboRateLimit->addItem(tr("81.7 Mbit/s (50 GB, or the inner zone of a larger disc)"), 81700);
-    ui->comboRateLimit->addItem(tr("64 Mbit/s (the inner zone of a 50 GB disc)"), 64000);
-    ui->comboRateLimit->addItem(tr("127.9 Mbit/s (high transfer rate zone)"), 127900);
+    for (const int limit : {109000, 81700, 64000, 127900}) ui->comboRateLimit->addItem(QString(), limit);
+    const auto rateLimitTexts = [this]()
+    {
+        ui->comboRateLimit->setItemText(0, tr("109 Mbit/s (66 or 100 GB)"));
+        ui->comboRateLimit->setItemText(1, tr("81.7 Mbit/s (50 GB, or the inner zone of a larger disc)"));
+        ui->comboRateLimit->setItemText(2, tr("64 Mbit/s (the inner zone of a 50 GB disc)"));
+        ui->comboRateLimit->setItemText(3, tr("127.9 Mbit/s (high transfer rate zone)"));
+    };
+    rateLimitTexts();
+    m_retranslateHooks.push_back(rateLimitTexts);
     connect(ui->comboRateLimit, comboBoxIndexChanged, this, &TsMuxerWindow::updateMetaLines);
     // ** THE MADE DOLBY VISION LAYER. ** tsMuxeR makes the second layer of a single layer Dolby Vision track on a
     // Blu-ray output by default (docs/DOLBY_VISION.md), and the window had no word for it: the layer could not be left
@@ -1689,15 +1698,6 @@ TsMuxerWindow::TsMuxerWindow()
                 proc.kill();
             });
 
-    // The input file panel explained nothing about itself. Every control on it, the two buttons
-    // and the list, had no tooltip at all, so someone holding a release split across two discs saw
-    // a button called "join" sitting between "add" and "remove" with nothing to say what it joins
-    // or why they would want it. The only description of the feature was one line in a sixty line
-    // list on the About tab. That is what sends people to other tools for something this already
-    // does, so the answer is here rather than in the documentation.
-    ui->addBtn->setToolTip(
-        wrapTip(tr("Add a file as a NEW, separate input. To continue a title with its next "
-                   "part instead, select that part's first file and use join.")));
     // A disc folder or a drive cannot be chosen in the file dialog of "add", which takes files: an image (.iso) can,
     // and any of them can be dropped on the window. This button chooses a folder or a drive; a disc then shows its
     // titles to choose from (onDiscTitlesReceived).
@@ -1729,75 +1729,84 @@ TsMuxerWindow::TsMuxerWindow()
                 addFileList = {QUrl::fromLocalFile(QDir::toNativeSeparators(dir))};
                 addFile();
             });
-    ui->mergeAc3TrackSpinBox->setToolTip(
-        wrapTip(tr("A Blu-ray carries a TrueHD track with its AC-3 core braided into the same stream, and a "
-                   "Matroska file has to keep them apart. Give the ROW NUMBER of the AC-3 track in the list "
-                   "above and the two are put back together, which is what a disc needs. 0 leaves them "
-                   "separate. That row keeps its tick and is still shown, it simply travels inside the "
-                   "TrueHD track instead of being written on its own.")));
-    ui->mergeAc3TrackLabel->setToolTip(ui->mergeAc3TrackSpinBox->toolTip());
-    ui->btnAppend->setToolTip(
-        wrapTip(tr("Append another file to the END of the selected one, so the two are muxed as a single "
-                   "continuous title. This is what you want for a film split across two discs or two parts: "
-                   "select part 1, press join, and choose part 2. The appended file is shown indented with "
-                   "++ beneath the one it continues. Every part must have the same file extension.")));
-    ui->inputFilesLV->setToolTip(
-        wrapTip(tr("The files this mux reads. A line indented with ++ is joined onto the "
-                   "file above it and continues it, rather than being a separate input.")));
-    // The two "remove" buttons were missed when the rest of this panel was explained, and between
-    // them they hold the sharpest traps left here. The one under "join" does NOT remove a joined
-    // part along with the file it continues: onRemoveBtnClick strips the ++ from the next line
-    // instead, which quietly turns part 2 into a title of its own. The one beside the track list
-    // sits a few pixels from the tick box that does the reversible version of the same job.
-    ui->removeFile->setToolTip(
-        wrapTip(tr("Remove the selected file, and its tracks with it. Take care with a joined "
-                   "title: a part joined beneath this one with ++ is NOT removed too. It loses "
-                   "the ++ and stays behind as a separate input in its own right, so removing "
-                   "part 1 leaves part 2 muxing on its own.")));
-    ui->removeTrackBtn->setToolTip(
-        wrapTip(tr("Remove the selected track from the mux altogether. To leave a track out "
-                   "without losing it, untick its box in the list instead: that can be "
-                   "undone, this cannot, and the file has to be added again to get the "
-                   "track back.")));
-    ui->w64CheckBox->setToolTip(
-        wrapTip(tr("Write this track as Sony Wave64 rather than as a WAV. A WAV states its sizes "
-                   "in 32 bits, so it cannot describe a file past 4 GiB and a long track has to "
-                   "come out as two, each one playable and with nothing lost. Wave64 is the same "
-                   "audio with 64 bit sizes and stays a single file. tsMuxeR reads both, and so "
-                   "does most software that handles long recordings.")));
-    ui->langCodesComboBox->setToolTip(
-        wrapTip(tr("Which form a language read from a disc or a container is shown in. Twenty "
-                   "languages have two codes in ISO 639-2: Greek is ell or gre, German deu or "
-                   "ger. Discs mostly carry the first kind and eac3to reports the second, so this "
-                   "chooses which you see. It also decides what a mux writes, because the meta "
-                   "file is built from what is shown. A language you type into a file name is "
-                   "left exactly as you typed it. The setting is remembered.")));
-    const auto demuxChaptersTip = [this]()
+    const auto inputTips = [this]()
     {
+        // The input file panel explained nothing about itself. Every control on it, the two buttons
+        // and the list, had no tooltip at all, so someone holding a release split across two discs saw
+        // a button called "join" sitting between "add" and "remove" with nothing to say what it joins
+        // or why they would want it. The only description of the feature was one line in a sixty line
+        // list on the About tab. That is what sends people to other tools for something this already
+        // does, so the answer is here rather than in the documentation.
+        ui->addBtn->setToolTip(
+            wrapTip(tr("Add a file as a NEW, separate input. To continue a title with its next "
+                       "part instead, select that part's first file and use join.")));
+        ui->mergeAc3TrackSpinBox->setToolTip(
+            wrapTip(tr("A Blu-ray carries a TrueHD track with its AC-3 core braided into the same stream, and a "
+                       "Matroska file has to keep them apart. Give the ROW NUMBER of the AC-3 track in the list "
+                       "above and the two are put back together, which is what a disc needs. 0 leaves them "
+                       "separate. That row keeps its tick and is still shown, it simply travels inside the "
+                       "TrueHD track instead of being written on its own.")));
+        ui->mergeAc3TrackLabel->setToolTip(ui->mergeAc3TrackSpinBox->toolTip());
+        ui->btnAppend->setToolTip(
+            wrapTip(tr("Append another file to the END of the selected one, so the two are muxed as a single "
+                       "continuous title. This is what you want for a film split across two discs or two parts: "
+                       "select part 1, press join, and choose part 2. The appended file is shown indented with "
+                       "++ beneath the one it continues. Every part must have the same file extension.")));
+        ui->inputFilesLV->setToolTip(
+            wrapTip(tr("The files this mux reads. A line indented with ++ is joined onto the "
+                       "file above it and continues it, rather than being a separate input.")));
+        // The two "remove" buttons were missed when the rest of this panel was explained, and between
+        // them they hold the sharpest traps left here. The one under "join" does NOT remove a joined
+        // part along with the file it continues: onRemoveBtnClick strips the ++ from the next line
+        // instead, which quietly turns part 2 into a title of its own. The one beside the track list
+        // sits a few pixels from the tick box that does the reversible version of the same job.
+        ui->removeFile->setToolTip(
+            wrapTip(tr("Remove the selected file, and its tracks with it. Take care with a joined "
+                       "title: a part joined beneath this one with ++ is NOT removed too. It loses "
+                       "the ++ and stays behind as a separate input in its own right, so removing "
+                       "part 1 leaves part 2 muxing on its own.")));
+        ui->removeTrackBtn->setToolTip(
+            wrapTip(tr("Remove the selected track from the mux altogether. To leave a track out "
+                       "without losing it, untick its box in the list instead: that can be "
+                       "undone, this cannot, and the file has to be added again to get the "
+                       "track back.")));
+        ui->w64CheckBox->setToolTip(
+            wrapTip(tr("Write this track as Sony Wave64 rather than as a WAV. A WAV states its sizes "
+                       "in 32 bits, so it cannot describe a file past 4 GiB and a long track has to "
+                       "come out as two, each one playable and with nothing lost. Wave64 is the same "
+                       "audio with 64 bit sizes and stays a single file. tsMuxeR reads both, and so "
+                       "does most software that handles long recordings.")));
+        ui->langCodesComboBox->setToolTip(
+            wrapTip(tr("Which form a language read from a disc or a container is shown in. Twenty "
+                       "languages have two codes in ISO 639-2: Greek is ell or gre, German deu or "
+                       "ger. Discs mostly carry the first kind and eac3to reports the second, so this "
+                       "chooses which you see. It also decides what a mux writes, because the meta "
+                       "file is built from what is shown. A language you type into a file name is "
+                       "left exactly as you typed it. The setting is remembered.")));
         ui->demuxChaptersCheck->setToolTip(
             wrapTip(tr("A demux writes the chapters of the source into two files beside the tracks: "
                        "chapters.txt and chapters.xml. Untick this to leave them out. The setting is "
                        "remembered, and no other output looks at it.")));
+        ui->splitByChapters->setToolTip(
+            wrapTip(tr("Start a new file at every chapter. The marks come from the source: a Blu-ray "
+                       "playlist's own chapters, or a Matroska's chapter list. A list typed on the "
+                       "Blu-ray tab overrides them. A file always begins at a key frame, so a split "
+                       "lands on the first one at or after the mark; on a disc, whose marks already "
+                       "sit on key frames, that is the mark itself.")));
+        ui->buttonOpenMeta->setToolTip(
+            wrapTip(tr("Load a meta file and mux from it as it stands. The text appears in the Meta "
+                       "file box below, and that box is what is handed to the muxer, so anything in "
+                       "the file is used exactly as written. The track list is not filled in from it "
+                       "and will not match: tick Build the meta file from the settings to go back to "
+                       "building the meta from the list.")));
+        ui->removeAllTracksBtn->setToolTip(
+            wrapTip(tr("Empty the list: every input file and every track goes, and the output name "
+                       "and the track settings go back to what they are for a fresh start. Removing "
+                       "them one at a time does the same thing, only slower, because the meta file "
+                       "is rebuilt after each one.")));
     };
-    demuxChaptersTip();
-    m_retranslateHooks.push_back(demuxChaptersTip);
-    ui->splitByChapters->setToolTip(
-        wrapTip(tr("Start a new file at every chapter. The marks come from the source: a Blu-ray "
-                   "playlist's own chapters, or a Matroska's chapter list. A list typed on the "
-                   "Blu-ray tab overrides them. A file always begins at a key frame, so a split "
-                   "lands on the first one at or after the mark; on a disc, whose marks already "
-                   "sit on key frames, that is the mark itself.")));
-    ui->buttonOpenMeta->setToolTip(
-        wrapTip(tr("Load a meta file and mux from it as it stands. The text appears in the Meta "
-                   "file box below, and that box is what is handed to the muxer, so anything in "
-                   "the file is used exactly as written. The track list is not filled in from it "
-                   "and will not match: tick Build the meta file from the settings to go back to "
-                   "building the meta from the list.")));
-    ui->removeAllTracksBtn->setToolTip(
-        wrapTip(tr("Empty the list: every input file and every track goes, and the output name "
-                   "and the track settings go back to what they are for a fresh start. Removing "
-                   "them one at a time does the same thing, only slower, because the meta file "
-                   "is rebuilt after each one.")));
+    inputTips();
+    m_retranslateHooks.push_back(inputTips);
 
     ui->DiskLabel->setVisible(false);
     ui->DiskLabelEdit->setVisible(false);
@@ -1813,10 +1822,16 @@ TsMuxerWindow::TsMuxerWindow()
     connect(ui->mkvKeepEditionsCheck, &QCheckBox::checkStateChanged, this, &TsMuxerWindow::updateMetaLines);
     // The disc's title and pictures (BDMV/META/DL, #30), shown for a Blu-ray folder or image only. Not remembered: like
     // the disc label, the folder belongs to one job. A double quote would end the quoted folder in the meta.
-    ui->comboDiscMeta->addItem(tr("From the source disc"));
-    ui->comboDiscMeta->addItem(tr("From a folder"));
-    ui->comboDiscMeta->addItem(tr("No title and no pictures"));
-    ui->discMetaDirEdit->setPlaceholderText(tr("Folder with bdmt_eng.xml and its pictures"));
+    ui->comboDiscMeta->addItems({QString(), QString(), QString()});
+    const auto discMetaTexts = [this]()
+    {
+        ui->comboDiscMeta->setItemText(0, tr("From the source disc"));
+        ui->comboDiscMeta->setItemText(1, tr("From a folder"));
+        ui->comboDiscMeta->setItemText(2, tr("No title and no pictures"));
+        ui->discMetaDirEdit->setPlaceholderText(tr("Folder with bdmt_eng.xml and its pictures"));
+    };
+    discMetaTexts();
+    m_retranslateHooks.push_back(discMetaTexts);
     ui->discMetaDirEdit->setValidator(
         new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[^\"]*")), ui->discMetaDirEdit));
     connect(ui->comboDiscMeta, &QComboBox::currentIndexChanged, this,
@@ -3337,6 +3352,7 @@ TsMuxerWindow::TsMuxerWindow()
                                "and warns if it does not fit."));
                 fitLabel->setToolTip(fitTip);
                 discSizeCombo->setToolTip(fitTip);
+                dlFreeSectorsLabel->setToolTip(fitTip);
                 guardCheck->setToolTip(wrapTip(
                     tr("On a multi-layer disc the drive switches layers at a fixed point, and those sectors are "
                        "the ones most likely to burn badly. Switch this on to fill them with zeros so no part of "
@@ -3401,7 +3417,19 @@ TsMuxerWindow::TsMuxerWindow()
     // retranslateUi puts back the texts of the .ui file, "Start muxing" and "File name", on every
     // language change, and the saved language itself arrives as one after this constructor: a
     // remembered Demux opened with them, and a language change while Demux was chosen did the same.
-    m_retranslateHooks.push_back([this] { updateOutputModeTexts(); });
+    // The same for the texts that follow from the track that is chosen, and from the output on the Blu-ray tab and in
+    // the track list
+    m_retranslateHooks.push_back(
+        [this]
+        {
+            updateOutputModeTexts();
+            updateBluRayTabEnabled();
+            updateMergeAc3Suffix();
+            if (const QtvCodecInfo* codecInfo = getCurrentCodec())
+                updateCoreTexts(codecInfo);
+            const QSignalBlocker block(ui->trackLV);
+            colorizeAllRows();
+        });
 
     restoreChoices(m_seedSettings ? *m_seedSettings : *settings);
     delete m_seedSettings;  // only read: nothing goes back to the registry
@@ -4218,6 +4246,30 @@ bool TsMuxerWindow::isCodecIncompatibleWithFormat(const QString& programName) co
     return false;
 }
 
+// The box that keeps the core of an HD sound, in the words of the chosen track
+void TsMuxerWindow::updateCoreTexts(const QtvCodecInfo* codecInfo)
+{
+    // ** IT DOES NOT CONVERT ANYTHING. ** These tracks carry a plain core inside the HD
+    // stream, and all this does is keep the core and drop the HD part. Nothing is decoded
+    // and nothing is re-encoded. The old wording promised a conversion, so a track with no
+    // core inside it looked as though it should work, and ticking the box changed nothing.
+    if (codecInfo->displayName == "DTS-HD")
+        ui->dtsDwnConvert->setText(tr("Keep the DTS core, drop the HD part"));
+    else if (codecInfo->displayName == "TRUE-HD")
+        ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the TRUE-HD part"));
+    else if (codecInfo->displayName == "E-AC3 (DD+)")
+        ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the DD+ part"));
+    else
+        ui->dtsDwnConvert->setText(tr("Keep the core, drop the HD part"));
+    // Greyed for a TrueHD track without a core, as from a Matroska file, it did not say why, and the AC-3 that
+    // the file usually has beside it was not pointed to
+    ui->dtsDwnConvert->setToolTip(
+        codecInfo->displayName == "TRUE-HD" && !ui->dtsDwnConvert->isEnabled()
+            ? wrapTip(tr("This TrueHD track carries no AC-3 core. If the file has an AC-3 track, take that one "
+                         "instead."))
+            : QString());
+}
+
 void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowIndex)
 {
     if (rowIndex == -1)
@@ -4235,7 +4287,7 @@ void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowInd
 
         // Update the codec column to show the warning
         QTableWidgetItem* codecItem = ui->trackLV->item(rowIndex, 2);
-        if (codecItem && !codecItem->text().contains(tr("(incompatible)")))
+        if (codecItem)
             codecItem->setText(codecInfo->displayName + " " + tr("(incompatible)"));
 
         // Set a tooltip on the whole row, codec-specific message
@@ -4268,9 +4320,9 @@ void TsMuxerWindow::colorizeCurrentRow(const QtvCodecInfo* codecInfo, int rowInd
         else
             updateCurrentColor(0, 0, 0, rowIndex);
 
-        // Restore the codec column text if it had the warning
+        // The codec column text without the warning
         QTableWidgetItem* codecItem = ui->trackLV->item(rowIndex, 2);
-        if (codecItem && codecItem->text().contains(tr("(incompatible)")))
+        if (codecItem)
             codecItem->setText(codecInfo->displayName);
 
         // Clear tooltip
@@ -4876,19 +4928,6 @@ void TsMuxerWindow::trackLVItemSelectionChanged()
             ui->tabWidgetTracks->addTab(ui->tabSheetAudio, TI_DEFAULT_TAB_NAME());
             showMkvTrackOptions(codecInfo);
 
-            // ** IT DOES NOT CONVERT ANYTHING. ** These tracks carry a plain core inside the HD
-            // stream, and all this does is keep the core and drop the HD part. Nothing is decoded
-            // and nothing is re-encoded. The old wording promised a conversion, so a track with no
-            // core inside it looked as though it should work, and ticking the box changed nothing.
-            if (codecInfo->displayName == "DTS-HD")
-                ui->dtsDwnConvert->setText(tr("Keep the DTS core, drop the HD part"));
-            else if (codecInfo->displayName == "TRUE-HD")
-                ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the TRUE-HD part"));
-            else if (codecInfo->displayName == "E-AC3 (DD+)")
-                ui->dtsDwnConvert->setText(tr("Keep the AC-3 core, drop the DD+ part"));
-            else
-                ui->dtsDwnConvert->setText(tr("Keep the core, drop the HD part"));
-
             // ** AND IT IS ONLY OFFERED WHEN THERE IS A CORE TO KEEP. **
             //
             // The old test excluded only "(core 0Kbps)", which is what an E-AC3 track with no core
@@ -4906,13 +4945,7 @@ void TsMuxerWindow::trackLVItemSelectionChanged()
                  (codecInfo->displayName == "DTS-HD" || codecInfo->displayName == "TRUE-HD" ||
                   codecInfo->displayName == "E-AC3 (DD+)")) ||
                 (codecInfo->displayName == "DTS-HD" && codecInfo->descr.contains("High Resolution")));
-            // Greyed for a TrueHD track without a core, as from a Matroska file, it did not say why, and the AC-3 that
-            // the file usually has beside it was not pointed to
-            ui->dtsDwnConvert->setToolTip(
-                codecInfo->displayName == "TRUE-HD" && !ui->dtsDwnConvert->isEnabled()
-                    ? wrapTip(tr("This TrueHD track carries no AC-3 core. If the file has an AC-3 track, take that one "
-                                 "instead."))
-                    : QString());
+            updateCoreTexts(codecInfo);
             // drop-ac3-core applies to the disc form of a TrueHD track, the one that carries an
             // AC-3 core beside the lossless part. A TrueHD track with no core has nothing to drop,
             // and the same description test the box above uses says which is which.
@@ -6136,6 +6169,7 @@ void TsMuxerWindow::updateCustomChapters()
     // After a file was joined or removed, the meta line was refreshed BEFORE this list changed and kept the old one:
     // the box showed the joined file's chapters, and a mux started then got only the first file's.
     updateMetaLines();
+    checkCustomChapters();
 }
 
 void splitLines(const QString& str, QList<QString>& strList)
@@ -10712,11 +10746,26 @@ void TsMuxerWindow::changeEvent(QEvent* event)
 {
     if (event->type() == QEvent::LanguageChange)
     {
+        // A field with a wrong value shows the reason in place of its own tooltip: that one is put back, to be
+        // translated, and the value is looked at again
+        QList<QWidget*> checkedFields;
+        for (QWidget* field : {static_cast<QWidget*>(ui->memoChapters), static_cast<QWidget*>(ui->cutStartTimeEdit),
+                               static_cast<QWidget*>(ui->cutEndTimeEdit)})
+            if (field->property(PLAIN_TOOLTIP).isValid())
+            {
+                markWrongValue(field, QString());
+                field->setProperty(PLAIN_TOOLTIP, QVariant());
+                checkedFields << field;
+            }
         ui->retranslateUi(this);
         fontSettingsModel->onLanguageChanged();
         langCodesModel->onLanguageChanged();
         for (const auto& hook : m_retranslateHooks)
             hook();  // re-translate the hand-built BDMV->ISO tab and dual-layer groupbox
+        if (checkedFields.contains(ui->memoChapters))
+            checkCustomChapters();
+        if (checkedFields.contains(ui->cutStartTimeEdit))
+            checkCut();
         // the title of an examination that runs, in the new language
         updateWindowTitle();
     }
@@ -10785,11 +10834,17 @@ void TsMuxerWindow::saveChapterFileByDialog()
 // Matroska output that wants to keep the names should be given --chapters-file instead.
 bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
 {
+    // ** A FILE WITHOUT CHAPTER TIMES IS REFUSED. ** A film, a picture or subtitles dropped here filled the list with
+    // their text, and a film was read whole for it. A chapter file is text and small.
+    constexpr qint64 MAX_CHAPTER_FILE = 2 * 1024 * 1024;
     QFile f(fileName);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text) || f.size() > MAX_CHAPTER_FILE)
         return false;
-    const QString text = QString::fromUtf8(f.readAll());
+    QString text = QString::fromUtf8(f.readAll());
     f.close();
+    while (text.endsWith(QChar(u'\0'))) text.chop(1);
+    if (text.contains(QChar(u'\0')))
+        return false;
 
     QStringList times;
     if (text.contains(QLatin1String("<ChapterTimeStart")))
@@ -10846,11 +10901,119 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
     }
     else
     {
+        // Lines that only subtitle files have: SubRip's times, a line of text in ASS, a picture in VobSub
+        const QRegularExpression subtitle(QStringLiteral(
+            "^(?:\\d+:[\\d:]+,\\d+\\s*-+>|Dialogue:\\s*(?:Marked=)?\\d+,\\d+:\\d+:\\d|timestamp:\\s*\\d+:\\d)"));
+        const QRegularExpression fromTo(QStringLiteral("^\\d+:[\\d:.]+\\s*-+>"));
+        const QRegularExpression number(QStringLiteral("^\\d+$"));
+        const bool webVtt = text.trimmed().startsWith(QLatin1String("WEBVTT"));
+        bool numbered = false;  // the line before is a whole number
+        const QRegularExpression timeFirst(
+            QStringLiteral("^(\\d+(?::\\d+)+(?:\\.\\d+|,\\d{3}|,\\d+(?=$))?)"
+                           "(?:[^\\w\\s]*\\s.*|[^\\w\\s]*|[-\\x{2013}]+>?\\d+:\\d.*)$"));
+        const QRegularExpression secondTime(QStringLiteral("\\d:\\d"));
+        const QRegularExpression range(QStringLiteral("^\\s*[-\\x{2013}]+>?\\s*\\d+(?::\\d+)+"));
+        const QRegularExpression secondsComma(QStringLiteral("^\\d+,\\d+$"));
+        const QRegularExpression clockTime(QStringLiteral("\\d:\\d"));
+        const QRegularExpression onlyTime(QStringLiteral("^\\d\\P{L}*$"));
+        const QRegularExpression otherTime(QStringLiteral("^\\d+[.,]\\d"));
+        const QRegularExpression otherSign(QStringLiteral("[^\\d\\s:;.,/\\x{2013}-]"));
+        const QRegularExpression digitName(
+            QStringLiteral("^\\d+\\s*[.\\x{2013}-](?:\\s+\\d+)?$|^(?:\\d+\\s+)?[1-9]\\d*[/\\x{2013}-][1-9]\\d*$|"
+                           "^[1-9](?:[/\\x{2013}-][1-9]){2,}$|"
+                           "^(?=\\d{3}|.*[/\\x{2013}-](?:\\d{4}|\\d{3}[/\\x{2013}-]|[6-9]\\d(?!\\d)))"
+                           "[1-9]\\d*(?:[/\\x{2013}-]\\d+){2,}$|"
+                           "^\\d+(?:,\\s+\\d+)+$|^\\d{1,3}(?:\\s\\d{3})+$"));
+        const QRegularExpression thousands(QStringLiteral("^[1-9]\\d{0,2}(?:,\\d{3})+$"));
+        const QRegularExpression zeroSpace(QStringLiteral("^0+\\s+\\d"));
+        const QRegularExpression zeroFirst(QStringLiteral("^0+(?![\\w]|[.,:;]\\d)"));
+        const QRegularExpression zeroTime(QStringLiteral("^0+(?:$|(?:(?::0+)+(?:[.,]0+)?|[.,]0+)(?![\\w:;]|[.,]\\d))"));
+        const QRegularExpression commaTime(QStringLiteral("^\\d+(?::\\d+)+,\\d"));
+        const QRegularExpression millisComma(QStringLiteral("^\\d+,\\d{3}"));
+        const QRegularExpression fraction(QStringLiteral("^[.,]\\d+$"));
+        const QRegularExpression mistyped(QStringLiteral("^\\d+\\s*[:;]\\s*\\d\\d(?!\\d)"));
+        const QRegularExpression semicolon(QStringLiteral("^\\d+(?:[:;]\\d+)+"));
+        const QRegularExpression milliseconds(QStringLiteral("^\\d+\\.\\d{3}"));
+        const QRegularExpression chapterKey(QStringLiteral("^\\s*CHAPTER\\d+\\s*="),
+                                            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression zero(QStringLiteral("^[0:.]+$"));
+        int textLines = 0;
         QList<QString> lines;
         splitLines(text, lines);
+        // A line without a time is a name or a remark. One of digits and marks alone is a time, a mistyped one too, for
+        // the user to see. One that begins with a fraction ("1.5 Intro") is a time in seconds with its name, but where
+        // the times have colons and the names are on lines of their own it is a name ("9.5 Weeks"), if the fraction is
+        // no milliseconds ("30.500 Intro"). Beside such times "100%", "1. 1984", "50/50", "9-11-2001" and,
+        // where the times have no comma, "1,000" are names too, but not "1-15-30", which can be a time.
+        // "0, Intro" is the chapter at 0 with its name, but a name ("0. Prologue") where a line has the time 0.
+        // Where lines with a time alone, from 0 on and rising, and lines with a name take turns, a time in a name
+        // ("Intro (2:15)") is part of the name. But where the times from the first one alone on, with one in a name
+        // among them, all rise, or that of a name is later than all the times alone, it can be a chapter, and stays.
+        const QRegularExpression letter(QStringLiteral("\\p{L}"));
+        const QRegularExpression letterFirst(QStringLiteral("^(?:\\d+[.)]\\s+)?\\p{L}"));
+        const QRegularExpression anyTime(QStringLiteral("\\d+(?::\\d+)+(?:[.,]\\d+)?"));
+        const QRegularExpression inTurns(QStringLiteral("^n?(?:tn)+t?$"));
+        QString turns;
+        double lastTime = -1, lastOwn = -1, latestInName = -1;
+        bool rising = true, ownRising = true, timeInName = false;
+        bool ownLines = false, beside = false, commas = false, atZero = false;
+        for (QString l : lines)
+        {
+            const bool ofKey = chapterKey.match(l).hasMatch();
+            l = l.replace(QChar(u'\u00a0'), QLatin1Char(' ')).remove(chapterKey).trimmed();
+            const bool hasLetter = letter.match(l).hasMatch();
+            const bool ownTime = timeFirst.match(l).hasMatch() && !hasLetter;
+            if (timeFirst.match(l).hasMatch())
+                (hasLetter ? beside : ownLines) = true;
+            if (!l.isEmpty())
+                turns += QLatin1Char(ofKey || !(ownTime || hasLetter) ? 'x' : ownTime ? 't' : 'n');
+            if (const QRegularExpressionMatch m = anyTime.match(l); m.hasMatch())
+            {
+                double time = 0;
+                for (const QString& part :
+                     m.captured().replace(QLatin1Char(','), QLatin1Char('.')).split(QLatin1Char(':')))
+                    time = time * 60 + part.toDouble();
+                if (ownTime || lastOwn >= 0)
+                {
+                    rising = rising && time > lastTime;
+                    lastTime = time;
+                }
+                if (ownTime)
+                {
+                    ownRising = ownRising && (lastOwn < 0 ? time == 0 : time > lastOwn);
+                    lastOwn = time;
+                }
+                else
+                {
+                    latestInName = (std::max)(latestInName, time);
+                    timeInName = timeInName || lastOwn >= 0;
+                }
+            }
+            atZero = atZero || zeroTime.match(l).hasMatch();
+            commas = commas || commaTime.match(l).hasMatch() ||
+                     (secondsComma.match(l).hasMatch() && !thousands.match(l).hasMatch());
+        }
+        const bool clock = ownLines || beside;
+        ownLines = ownLines && !beside;
+        const bool eachNamed = ownLines && !(rising && timeInName) && ownRising && latestInName <= lastOwn &&
+                               inTurns.match(turns).hasMatch();
+        const auto isText = [&](const QString& l)
+        {
+            if (eachNamed && letterFirst.match(l).hasMatch())
+                return true;
+            if (clockTime.match(l).hasMatch() || number.match(l).hasMatch() || mistyped.match(l).hasMatch() ||
+                milliseconds.match(l).hasMatch() || zeroSpace.match(l).hasMatch() ||
+                (!atZero && zeroFirst.match(l).hasMatch()) || (commas && millisComma.match(l).hasMatch()))
+                return false;
+            if (onlyTime.match(l).hasMatch())
+                return otherSign.match(l).hasMatch() ||
+                       (clock && (digitName.match(l).hasMatch() || (!commas && secondsComma.match(l).hasMatch())));
+            return ownLines || !otherTime.match(l).hasMatch();
+        };
         for (QString line : lines)
         {
-            line = line.trimmed();
+            line = line.replace(QChar(u'\u00a0'), QLatin1Char(' ')).trimmed();
+            const bool ofKey = chapterKey.match(line).hasMatch();  // the value of CHAPTERnn=: no name of digits
             if (line.isEmpty())
                 continue;
             if (line.startsWith(QLatin1String("CHAPTER"), Qt::CaseInsensitive))
@@ -10861,20 +11024,81 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
                 if (QtCompat::strLeft(line, eq).trimmed().endsWith(QLatin1String("NAME"), Qt::CaseInsensitive))
                     continue;
                 line = QtCompat::strMid(line, eq + 1).trimmed();
+                if (line.isEmpty())
+                    continue;
             }
-            if (!line.isEmpty())
-                times << line;
+            if (subtitle.match(line).hasMatch())
+                return false;
+            // The number above the times of a cue: subtitles, but a WebVTT file can hold chapters
+            if (numbered && fromTo.match(line).hasMatch())
+            {
+                if (!webVtt)
+                    return false;
+                times.removeLast();
+            }
+            numbered = number.match(line).hasMatch();
+            // A name or a remark on a line of its own counted as a time of 0, and the chapter at 0 was dropped as its
+            // double
+            if (isText(line) && (!ofKey || letter.match(line).hasMatch()))
+            {
+                ++textLines;
+                continue;
+            }
+            // "0:45 Titles" counted as 0 as well, and was gone beside "0:00 Intro". The time is taken without the name.
+            // A line with more times than the two of a range is left as it is, for the user to see: it may be the whole
+            // list. A semicolon typed for a colon ("0;45", "00:05;00") would part the time into two chapters here. It
+            // is read as the colon, but where it stands between whole times ("0:00;0:45"), before a name ("5:00;24
+            // Hours") or behind a number of the line ("1;5:00 Act"), and not where that would be no time
+            // ("0:00;30;1:00").
+            if (const QRegularExpressionMatch m = semicolon.match(line);
+                clock && m.hasMatch() && m.captured().contains(QLatin1Char(';')) &&
+                m.captured().count(QLatin1Char(';')) + m.captured().count(QLatin1Char(':')) <= 2)
+            {
+                const QStringList parts = m.captured().split(QLatin1Char(';'));
+                const QString rest = QtCompat::strMid(line, m.capturedLength());
+                const auto isClock = [&](const QString& p) { return clockTime.match(p).hasMatch(); };
+                if (rest.isEmpty() || fraction.match(rest).hasMatch()
+                        ? !std::all_of(parts.begin(), parts.end(), isClock)
+                        : std::none_of(parts.begin(), parts.end(), isClock))
+                    line = m.captured().replace(QLatin1Char(';'), QLatin1Char(':')) + rest;
+            }
+            if (secondsComma.match(line).hasMatch())
+                line.replace(QLatin1Char(','), QLatin1Char('.'));
+            else if (const QRegularExpressionMatch m = timeFirst.match(line); m.hasMatch())
+            {
+                const QString time = m.captured(1).replace(QLatin1Char(','), QLatin1Char('.'));
+                const QString rest = QtCompat::strMid(line, m.capturedLength(1)).remove(range);
+                if (isChapterTime(time) && !secondTime.match(rest).hasMatch())
+                    line = time;
+            }
+            times << line;
+        }
+        // a text with a time here and there, but not the chapters of a long description, which begin at 0
+        static constexpr int LINES_FOR_EACH = 10;
+        if (textLines > LINES_FOR_EACH * times.size() && (times.size() < 3 || !zero.match(times.first()).hasMatch()))
+            return false;
+        // the whole list on one line, as --custom-chapters takes it: the cut behind the first fraction left one time
+        if (times.size() == 1)
+        {
+            const QStringList parts = times.first().split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            if (parts.size() > 1 &&
+                std::all_of(parts.begin(), parts.end(), [](const QString& p) { return isChapterTime(p.trimmed()); }))
+            {
+                times.clear();
+                for (const QString& part : parts) times << part.trimmed();
+            }
         }
     }
     if (times.isEmpty())
         return false;
 
     // A nine digit fraction, which Matroska XML uses, is cut to milliseconds: that is what this box
-    // and the meta line both carry.
+    // and the meta line both carry. A semicolon in front of it stays with all that follows, for the user to see: the
+    // cut left two chapters that look right of "1;36:26.500 Act".
     for (QString& t : times)
     {
         const int dot = t.indexOf(QLatin1Char('.'));
-        if (dot > 0 && t.size() > dot + 4)
+        if (dot > 0 && t.size() > dot + 4 && !QtCompat::strLeft(t, dot).contains(QLatin1Char(';')))
             t = QtCompat::strLeft(t, dot + 4);
     }
 
@@ -10893,14 +11117,16 @@ bool TsMuxerWindow::loadChapterFileIntoBox(const QString& fileName)
     };
     std::stable_sort(times.begin(), times.end(),
                      [&](const QString& a, const QString& b) { return seconds(a) < seconds(b); });
-    times.erase(std::unique(times.begin(), times.end(),
-                            [&](const QString& a, const QString& b) { return qAbs(seconds(a) - seconds(b)) < 0.0005; }),
-                times.end());
+    // A line that is no time stays, for the user to see: it counted as 0 and went as the double of the chapter at 0.
+    const auto same = [&](const QString& a, const QString& b)
+    { return isChapterTime(a) && isChapterTime(b) && qAbs(seconds(a) - seconds(b)) < 0.0005; };
+    times.erase(std::unique(times.begin(), times.end(), same), times.end());
 
     ui->radioButtonCustomChapters->setChecked(true);
     ui->memoChapters->setPlainText(times.join(QLatin1Char('\n')) + QLatin1Char('\n'));
     m_customChaptersUserOverride = true;
     onChapterParamsChanged();
+    checkCustomChapters();
     return true;
 }
 
