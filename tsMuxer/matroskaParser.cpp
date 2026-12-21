@@ -683,11 +683,11 @@ ParsedLPCMTrackData::ParsedLPCMTrackData(MatroskaTrack* track)
     : ParsedTrackPrivData(track->codec_priv, track->codec_priv_size)
 {
     m_convertBytes = strEndWith(track->codec_id, "/BIG");
-    const auto audiotrack = reinterpret_cast<MkvAudioTrack*>(track);
+    const auto audiotrack = static_cast<const MkvTrack*>(track);
     m_channels = audiotrack->channels;
-    m_bitdepth = audiotrack->bitdepth;
+    m_bitdepth = audiotrack->bitsPerSample;
 
-    buildWaveHeader(m_waveBuffer, audiotrack->samplerate, m_channels, m_channels >= 6, m_bitdepth,
+    buildWaveHeader(m_waveBuffer, audiotrack->outputRate, m_channels, m_channels >= 6, m_bitdepth,
                     !strcmp(track->codec_id, kCodecA_PCM_FLOAT_IEEE));
 
     if (track->codec_priv_size == sizeof(WAVEFORMATPCMEX))

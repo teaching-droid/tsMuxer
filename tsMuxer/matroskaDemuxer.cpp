@@ -37,68 +37,7 @@
 #include "vodCoreException.h"
 #include "vvc.h"
 
-extern "C"
-{
-#include "zlib.h"
-}
-
-typedef uint64_t offset_t;
-
-static constexpr int PKT_FLAG_KEY = 1;
-static constexpr int AVERROR_INVALIDDATA = -1;
-
-static constexpr int COMPRESSION_STRIP_HEADERS = 3;
-static constexpr int COMPRESSION_ZLIB = 0;
-
-#define AV_RL32(x) ((x)[3] << 24 | (x)[2] << 16 | (x)[1] << 8 | (x)[0])
-
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-
-// An element that cannot be inside a Cluster: a top level element of the Segment, or the start of the next file of a
-// join. It ends the Cluster before it when that Cluster's size is unknown (RFC 8794, 6.2: a live writer leaves it so)
-// or runs past where its data really ends.
-static bool endsCluster(const uint32_t id)
-{
-    switch (id)
-    {
-    case kIdCluster:
-    case kIdCues:
-    case kIdTags:
-    case kIdChapters:
-    case kIdAttachments:
-    case kIdSeekHead:
-    case kIdInfo:
-    case kIdTracks:
-    case kIdSegment:
-    case kIdEBML:
-        return true;
-    default:
-        return false;
-    }
-}
-
-static constexpr int MAX_TRACK_SIZE =
-    (MAX(MAX(sizeof(MkvVideoTrack), sizeof(MkvAudioTrack)), sizeof(MkvSubtitleTrack)));
-
-MatroskaDemuxer::MatroskaDemuxer(const BufferedReaderManager& readManager)
-    : IOContextDemuxer(readManager), levels(), m_title(), created(0), fileDuration(0)
-{
-    m_lastHanded = nullptr;
-    m_levelCount = 0;
-    m_levelsUp = 0;
-    m_peekedId = 0;
-    done = false;
-    m_streamCount = 0;
-    m_segmentStart = 0;
-    m_timestampScale = 0;
-    m_firstTimecode.clear();
-    m_cuesRead = false;
-    m_tagsRead = false;
-    attachments_parsed = false;
-    m_attachments.clear();
-    m_writingApp = nullptr;
-    m_muxingApp = nullptr;
-}
+MatroskaDemuxer::MatroskaDemuxer(const BufferedReaderManager& readManager) : IOContextDemuxer(readManager) {}
 
 std::vector<int64_t> MatroskaDemuxer::takeJoinStarts(const int pid)
 {
@@ -112,7 +51,7 @@ std::vector<int64_t> MatroskaDemuxer::takeJoinStarts(const int pid)
 
 // The bytes of the coded size of the one frame of an EBML-laced block, at data (after the count of frames): where a
 // size can be read there and is exactly the bytes after it; 0 where the frame is the whole rest (see
-// parseBlock).
+// FrameSizes).
 int MatroskaDemuxer::oneFrameLaceSize(const uint8_t* data, const int size)
 {
     uint64_t num = 0;
@@ -121,18 +60,17 @@ int MatroskaDemuxer::oneFrameLaceSize(const uint8_t* data, const int size)
 }
 
 // ** A CLUSTER WHOSE ID IS DAMAGED IS SAID TOO. ** An element of a kind the reader does not know beside the Clusters is
-// stepped over, as skipElement does. Where its first child is a Cluster Timestamp, it is a Cluster whose own ID is
-// damaged: its blocks were lost without a word, and the sound after them came early by them. It is said now, with the
-// Cluster's time, as a damaged block is (noteSkip), and the sound after it goes on at its own time (noteSoundGap).
-int MatroskaDemuxer::ebml_skip_top_unknown()
+// stepped over. Where its first child is a Cluster Timestamp, it is a Cluster whose own ID is damaged: its blocks were
+// lost without a word, and the sound after them came early by them. It is said now, with the Cluster's time, as a
+// damaged block is (noteSkip), and the sound after it goes on at its own time (noteSoundGap). False at the end of the
+// data.
+bool MatroskaDemuxer::skipUnknownTop(Element& element)
 {
-    uint32_t id;
-    int64_t length;
-    int res;
-    if ((res = readElementId(&id, nullptr)) < 0 || (res = readElementSize(&length)) < 0)
-        return res;
+    if (!takeExtent(element))
+        return false;
     // a CRC-32 of the Cluster comes first, if there is one
     uint8_t head[18];
+    const int64_t length = element.dataSize;
     const unsigned want = length >= 3 ? static_cast<unsigned>((std::min)(length, int64_t{18})) : 0;
     const unsigned got = want > 0 ? readInto(head, want) : 0;
     const int at = got >= 6 && head[0] == kIdCRC32 && head[1] == 0x84 ? 6 : 0;
@@ -148,21 +86,20 @@ int MatroskaDemuxer::ebml_skip_top_unknown()
             noteSkip("a Cluster whose ID cannot be read", -1, static_cast<int64_t>(ticks), static_cast<int64_t>(ticks));
     }
     skipAhead(length - got);
-    return 0;
+    return true;
 }
 
-// Skip the next element, one of a kind the reader does not know, as skipElement does, and read what its first bytes
-// say where it is a block whose ID is damaged: the number of a track of the file and the block's time, in the file's
-// ticks (trackNumber and ticks -1 where they name no track)
-int MatroskaDemuxer::ebml_skip_unknown(int64_t& trackNumber, int64_t& ticks, const int64_t clusterTime)
+// Skip an element of a Cluster or a BlockGroup of a kind the reader does not know, and read what its first bytes say
+// where it is a block whose ID is damaged: the number of a track of the file and the block's time, in the file's ticks
+// (trackNumber and ticks -1 where they name no track). False at the end of the data.
+bool MatroskaDemuxer::skipUnknownChild(Element& element, int64_t& trackNumber, int64_t& ticks,
+                                       const int64_t clusterTime)
 {
-    uint32_t id;
-    int64_t length;
-    int res;
     trackNumber = ticks = -1;
-    if ((res = readElementId(&id, nullptr)) < 0 || (res = readElementSize(&length)) < 0)
-        return res;
+    if (!takeExtent(element))
+        return false;
     uint8_t head[8];
+    const int64_t length = element.dataSize;
     const unsigned want = length >= 4 ? static_cast<unsigned>((std::min)(length, int64_t{8})) : 0;
     const unsigned got = want > 0 ? readInto(head, want) : 0;
     uint64_t number = 0;
@@ -173,7 +110,7 @@ int MatroskaDemuxer::ebml_skip_unknown(int64_t& trackNumber, int64_t& ticks, con
         ticks = clusterTime + static_cast<int16_t>(AV_RB16(head + n));
     }
     skipAhead(length - got);
-    return 0;
+    return true;
 }
 
 std::map<std::string, MatroskaDemuxer::CutOff>& MatroskaDemuxer::cutOffFiles()
@@ -191,27 +128,15 @@ void MatroskaDemuxer::openFile(const std::string& streamName)
     m_processedBytes = 0;
     m_isEOF = false;
 
-    m_levelCount = 0;
-    m_levelsUp = 0;
-    m_peekedId = 0;
-    done = false;
-    m_streamCount = 0;
+    m_allRead = false;
 
-    m_segmentStart = 0;
     m_timestampScale = 0;
     m_firstTimecode.clear();
-    m_cuesRead = false;
-    m_tagsRead = false;
     attachments_parsed = false;
     m_attachments.clear();
     m_sourceName = streamName;
 
-    // a demuxer may open a file again (a join of one file with itself): what the file before named is freed
-    delete[] m_writingApp;
-    delete[] m_muxingApp;
-    m_writingApp = nullptr;
-    m_muxingApp = nullptr;
-    num_tracks = 0;
+    m_writingApp.clear();
     m_soundParts.clear();
     m_joinPart = 0;
     m_joinPartStartNs = 0;
@@ -219,7 +144,9 @@ void MatroskaDemuxer::openFile(const std::string& streamName)
     m_partFirstBlockNs = INT64_MIN;
     m_partFirstVideoNs = INT64_MIN;
     m_joinBaseNs = INT64_MIN;
-    readHeader();
+    Element first;  // of an empty file it stays without an ID
+    nextTopElement(first);
+    readHeader(first);
     // Separately, on its own handle, so nothing about the streaming read is disturbed.
     loadAttachments(streamName);
     loadChapters(streamName);
@@ -739,15 +666,16 @@ void MatroskaDemuxer::noteSkip(const std::string& what, const int64_t trackNumbe
     else if (tracks[track]->type == IOContextTrackType::VIDEO)
         ++m_videoSkips;
     m_videoLossPending = m_videoLossPending || track < 0 || tracks[track]->type == IOContextTrackType::VIDEO;
-    const int64_t ns = ticks >= 0                   ? ticks * static_cast<int64_t>(m_timestampScale)
-                       : m_lastBlockNs != INT64_MIN ? m_lastBlockNs
-                                                    : clusterTicks * static_cast<int64_t>(m_timestampScale);
+    const double ns = ticks >= 0 ? static_cast<double>(ticks) * static_cast<double>(m_timestampScale)
+                      : m_lastBlockNs != INT64_MIN
+                          ? static_cast<double>(m_lastBlockNs)
+                          : static_cast<double>(clusterTicks) * static_cast<double>(m_timestampScale);
     static std::set<std::string> warned;  // a job opens a file more than once
     const size_t part = m_joinPart + (m_nextPartHeader ? 1 : 0);
     const std::string& file = part < m_joinFiles.size() ? m_joinFiles[part] : m_sourceName;
     if (!traceWarnings::quiet() && warned.insert(file).second)
         LTRACE(LT_WARN, 2,
-               "Warning: " << file << " has " << what << " at " << floatToTime(static_cast<double>(ns) / 1e9)
+               "Warning: " << file << " has " << what << " at " << floatToTime(ns / 1e9)
                            << ". It is left out, and so is any later one; where it is a damaged block, what it held is "
                               "missing.");
 }
@@ -917,10 +845,10 @@ int MatroskaDemuxer::pcmFrameBytes(const MatroskaTrack* track)
 {
     if (track->type != IOContextTrackType::AUDIO || track->codec_id == nullptr)
         return 0;
-    const auto* audio = static_cast<const MkvAudioTrack*>(track);
+    const auto* audio = static_cast<const MkvTrack*>(track);
     int frame = 0;
     if (strncmp(track->codec_id, "A_PCM/", 6) == 0)
-        frame = audio->channels * ((audio->bitdepth + 7) / 8);
+        frame = audio->channels * ((audio->bitsPerSample + 7) / 8);
     else if (strcmp(track->codec_id, kCodecA_MS_ACM) == 0 && track->codec_priv &&
              track->codec_priv_size >= 16)
     {
@@ -987,7 +915,7 @@ const VorbisStreamReader* MatroskaDemuxer::vorbisModes(const MatroskaTrack* trac
 int64_t MatroskaDemuxer::pcmSoundNs(const MatroskaTrack* track, const int64_t bytes)
 {
     const int frame = track->encodingAlgo < 0 ? pcmFrameBytes(track) : 0;
-    const int64_t rate = frame > 0 ? static_cast<const MkvAudioTrack*>(track)->samplerate : 0;
+    const int64_t rate = frame > 0 ? static_cast<const MkvTrack*>(track)->outputRate : 0;
     return rate > 0 && bytes > 0 ? bytes / frame * INT64_C(1000000000) / rate : 0;
 }
 
@@ -1593,48 +1521,16 @@ std::vector<std::pair<int64_t, int64_t>> MatroskaDemuxer::takeTimeGaps(const int
     return gaps;
 }
 
-// A track is a block of characters that a Track was never constructed in, so ~Track never runs
-// and everything the type owns is left behind. The mp4 demuxer had the same shape and its half
-// was fixed for 2.18.11; this one was not. Measured on one small Matroska file, the codec
-// private data, the codec id and the parsed private data object all survived the demuxer.
-//
-// Calling ~Track() would be undefined here, because nothing was ever constructed in these
-// bytes. So what the type owns is released by hand, in the same order the destructor would
-// have used, and the vector is emptied by swapping a fresh one over it.
-void MatroskaDemuxer::freeTrack(MatroskaTrack* track)
-{
-    if (track == nullptr)
-        return;
-    delete[] track->name;
-    delete[] track->codec_id;
-    delete[] track->codec_name;
-    delete[] track->codec_priv;
-    delete track->parsed_priv_data;
-    std::vector<uint8_t>().swap(track->encodingAlgoPriv);
-    delete[] reinterpret_cast<char*>(track);
-}
+// Every track of this demuxer was made as a MkvTrack (readTrackEntry). What it owns goes with it (~Track).
+void MatroskaDemuxer::freeTrack(MatroskaTrack* track) { delete static_cast<MkvTrack*>(track); }
 
 void MatroskaDemuxer::readClose()
 {
-    delete[] m_writingApp;
-    delete[] m_muxingApp;
-    m_writingApp = nullptr;  // openFile frees them again
-    m_muxingApp = nullptr;
     // The packet handed out last is freed at the next read; a reader that stops before it, as a probe does, left it
-    if (m_lastHanded)
-    {
-        delete[] m_lastHanded->payload;
-        delete m_lastHanded;
-        m_lastHanded = nullptr;
-    }
-    while (!packets.empty())
-    {
-        const MediaPacket* pkt = packets.front();
-        delete[] pkt->payload;
-        delete pkt;
-        packets.pop();
-    }
-    for (int i = 0; i < num_tracks; i++) freeTrack(tracks[i]);
+    freePayload(m_handed);
+    for (MediaPacket& packet : m_outbox) freePayload(packet);
+    m_outbox.clear();
+    dropTracks();
 }
 
 // --------------------------- blocks, clusters, track entries and joins ---------------------------
@@ -1653,6 +1549,13 @@ void MatroskaDemuxer::noteUnreadTrackNumber(const int64_t clusterTicks)
     noteSkip("a block whose track number cannot be read", -1, -1, clusterTicks);
 }
 
+// The time of a block in the file's ticks: its Cluster's plus its own; -1 where the Cluster has none, or a damaged one
+// that is too large for the sum.
+static int64_t blockTicksOf(const int64_t clusterTicks, const int16_t blockTime)
+{
+    return clusterTicks < 0 || clusterTicks > INT64_MAX - INT16_MAX ? -1 : clusterTicks + blockTime;
+}
+
 // A block of a track the file does not have, or one too short for its header, is said as a damaged block; a block
 // without any frame (its header only) is left out without a word. size: the bytes after the track number.
 void MatroskaDemuxer::noteStrayBlock(const int track, const int64_t trackNumber, const int size, const uint8_t* data,
@@ -1662,14 +1565,13 @@ void MatroskaDemuxer::noteStrayBlock(const int track, const int64_t trackNumber,
         noteSkip(stray ? "a block of track " + std::to_string(trackNumber) + ", which the file does not have,"
                        : std::string("a block too short for its header"),
                  stray ? -1 : trackNumber,
-                 size >= 2 && clusterTicks != -1 ? clusterTicks + static_cast<int16_t>(AV_RB16(data)) : -1,
-                 clusterTicks);
+                 size >= 2 ? blockTicksOf(clusterTicks, static_cast<int16_t>(AV_RB16(data))) : -1, clusterTicks);
 }
 
 void MatroskaDemuxer::noteBadLaceSizes(const int track, const int16_t blockTime, const int64_t clusterTicks)
 {
-    noteSkip("a block whose frame sizes do not fit it", tracks[track]->num,
-             clusterTicks != -1 ? clusterTicks + blockTime : -1, clusterTicks);
+    noteSkip("a block whose frame sizes do not fit it", tracks[track]->num, blockTicksOf(clusterTicks, blockTime),
+             clusterTicks);
 }
 
 // A block whose first frame is not of its track's codec (blockFitsTrack), and of a laced block whose second frame is
@@ -1678,8 +1580,7 @@ void MatroskaDemuxer::noteBadLaceSizes(const int track, const int16_t blockTime,
 bool MatroskaDemuxer::blockOfOtherCodec(const int track, const uint8_t* data, const int* laceSize, const int laces,
                                         const int size, const int16_t blockTime, const int64_t clusterTicks)
 {
-    const int64_t blockTicks =
-        clusterTicks != -1 && (blockTime >= 0 || clusterTicks >= -blockTime) ? clusterTicks + blockTime : -1;
+    const int64_t blockTicks = (std::max)(blockTicksOf(clusterTicks, blockTime), static_cast<int64_t>(-1));
     if (laces > 0 && !blockFitsTrack(tracks[track], data, (std::min)(laceSize[0], size), blockTicks) &&
         (laces == 1 || laceSize[0] < 0 || laceSize[0] >= size ||
          !blockFitsTrack(tracks[track], data + laceSize[0], (std::min)(laceSize[1], size - laceSize[0]), blockTicks,
@@ -1950,10 +1851,21 @@ bool MatroskaDemuxer::keepLace(BlockTiming& bt, const int track, const int n, co
     return true;
 }
 
-// A time in the file's ticks (TimestampScale ns each) on the packets' clock, INTERNAL_PTS_FREQ
+// A time in the file's ticks (TimestampScale ns each) on the packets' clock, INTERNAL_PTS_FREQ. The whole microseconds
+// are counted apart, so a time of weeks fits too; one past some eighteen years is held.
 int64_t MatroskaDemuxer::toInternalTime(const int64_t t) const
 {
-    return t * static_cast<int64_t>(m_timestampScale) * (INTERNAL_PTS_FREQ / 1000000) / 1000;
+    constexpr int64_t PER_US = INTERNAL_PTS_FREQ / 1000000;
+    const int64_t most = lastTimeCounted();
+    const int64_t ns = std::clamp(t, -most, most) * static_cast<int64_t>(m_timestampScale);
+    return ns / 1000 * PER_US + ns % 1000 * PER_US / 1000;
+}
+
+// The last time the packets' clock is used for, in the file's ticks
+int64_t MatroskaDemuxer::lastTimeCounted() const
+{
+    const auto scale = static_cast<int64_t>(m_timestampScale);
+    return scale > 0 ? INT64_MAX / 16 / scale : 0;
 }
 
 // The time of a packet of a block at timecode (in the file's ticks), moved by shiftNs; TIME_UNSET stays as it is.
@@ -1964,7 +1876,11 @@ int64_t MatroskaDemuxer::blockPacketPts(const int64_t timecode, const int64_t sh
                             ? TIME_UNSET
                             : toInternalTime(timecode) + shiftNs * (INTERNAL_PTS_FREQ / 1000000) / 1000;
     if (pts != TIME_UNSET)
+    {
+        if (m_demuxedTime < 0)
+            m_beginsPastClock = timecode > lastTimeCounted();
         m_demuxedTime = (std::max)(m_demuxedTime, pts);
+    }
     return pts;
 }
 
@@ -1996,7 +1912,7 @@ bool MatroskaDemuxer::prependStrippedBytes(const MatroskaTrack* track, const int
 }
 
 // What the compressed blocks of one cluster grow by when unpacked is held to 4 x MAX_TMP_BUFFER_SIZE (1 GiB), what one
-// element may hold (readBinaryElement); past it the frame just unpacked from packedSize bytes is left empty, as one that
+// element may hold (readBody); past it the frame just unpacked from packedSize bytes is left empty, as one that
 // does not unpack, said once.
 void MatroskaDemuxer::limitClusterUnpack(const int packedSize)
 {
@@ -2040,7 +1956,10 @@ void MatroskaDemuxer::noteBlockSideData(const int track, const int n, const int 
     {
         const int64_t next = nextBlockAt(tracks[track]->num, timecode);
         const auto toMs = [](const int64_t internal)
-        { return (internal * 1000 + INTERNAL_PTS_FREQ / 2) / INTERNAL_PTS_FREQ; };
+        {
+            return internal / INTERNAL_PTS_FREQ * 1000 +
+                   (internal % INTERNAL_PTS_FREQ * 1000 + INTERNAL_PTS_FREQ / 2) / INTERNAL_PTS_FREQ;
+        };
         if (next == timecode + duration)
             m_touchingCues[track + 1].push_back(toMs(pts));
         else if (next > timecode + duration)
@@ -2078,7 +1997,7 @@ void MatroskaDemuxer::keepPendingAdditions(uint8_t* body, const int bodySize)
     delete[] body;
 }
 
-// What the first element of an unknown kind in a BlockGroup says, were it the Block (ebml_skip_unknown)
+// What the first element of an unknown kind in a BlockGroup says, were it the Block (skipUnknownChild)
 void MatroskaDemuxer::noteUnknownInGroup(const int64_t number, const int64_t ticks, int64_t& lostTrack,
                                          int64_t& lostTicks)
 {
@@ -2257,11 +2176,9 @@ void MatroskaDemuxer::makeTrackConverter(MatroskaTrack* track)
     else if (!strcmp(track->codec_id, kCodecA_AAC))
     {
         // the track's own fields, for a track without CodecPrivate; SamplingFrequency is the rate of the core
-        const auto* audio = static_cast<const MkvAudioTrack*>(track);
+        const auto* audio = static_cast<const MkvTrack*>(track);
         const bool isAudio = track->type == IOContextTrackType::AUDIO;
-        const int rate = !isAudio                         ? 48000
-                         : audio->internal_samplerate > 0 ? audio->internal_samplerate
-                                                          : audio->samplerate;
+        const int rate = !isAudio ? 48000 : audio->coreRate > 0 ? audio->coreRate : audio->outputRate;
         track->parsed_priv_data =
             new ParsedAACTrackData(track->codec_priv, track->codec_priv_size, rate, isAudio ? audio->channels : 2);
     }
@@ -2291,14 +2208,14 @@ void MatroskaDemuxer::makeTrackConverter(MatroskaTrack* track)
     else if (!strcmp(track->codec_id, kCodecA_WAVPACK4) && track->type == IOContextTrackType::AUDIO)
     {
         // the 2 byte version, then what the frames do not all say: sample rate, channels, bits per sample
-        const auto* audio = static_cast<const MkvAudioTrack*>(track);
+        const auto* audio = static_cast<const MkvTrack*>(track);
         uint8_t priv[8] = {};
         if (track->codec_priv && track->codec_priv_size >= 2)
             memcpy(priv, track->codec_priv, 2);
-        const auto rate = static_cast<uint32_t>(audio->samplerate);
+        const auto rate = static_cast<uint32_t>(audio->outputRate);
         for (int b = 0; b < 4; ++b) priv[2 + b] = static_cast<uint8_t>(rate >> (8 * b));
         priv[6] = static_cast<uint8_t>(audio->channels);
-        priv[7] = static_cast<uint8_t>(audio->bitdepth);
+        priv[7] = static_cast<uint8_t>(audio->bitsPerSample);
         track->parsed_priv_data = new ParsedMarkedTrackData("WVPKCPRV", priv, sizeof(priv));
     }
     else if (!strcmp(track->codec_id, kCodecV_VP8) || !strcmp(track->codec_id, kCodecV_VP9))
@@ -2397,1420 +2314,6 @@ void MatroskaDemuxer::applyLanguageBcp47(MatroskaTrack* track)
     }
 }
 
-// --------------------------- the EBML stream: IDs, sizes, levels, values ---------------------------
-
-// An EBML variable-size number at data (size bytes): its width, or -1 when the bytes do not hold one (none there, a
-// first byte 0, a width past the bytes). A number whose value bits are all set is given as UINT64_MAX.
-int MatroskaDemuxer::readVarUint(const uint8_t* data, const int32_t size, uint64_t* num)
-{
-    if (size <= 0 || data[0] == 0)
-        return -1;
-    int width = 1;
-    while (!(data[0] & (0x80 >> (width - 1)))) ++width;
-    if (width > size)
-        return -1;
-    uint64_t value = data[0] & (0xFF >> width);
-    bool allOnes = value == static_cast<uint64_t>(0xFF >> width);
-    for (int i = 1; i < width; ++i)
-    {
-        value = value << 8 | data[i];
-        allOnes = allOnes && data[i] == 0xFF;
-    }
-    *num = allOnes ? UINT64_MAX : value;
-    return width;
-}
-
-// The next element ID, read and kept until readElementId takes it. From the innermost open master outward, each whose
-// data ends at or before the end of the ID is closed, up to the first that does not; an unknown size counts
-// as the value its bits make (m_levelsUp counts them). 1 at the end of the data, where every master is closed.
-int MatroskaDemuxer::peekElementId(uint32_t* id)
-{
-    if (m_peekedId)
-    {
-        *id = static_cast<uint32_t>(m_peekedId);
-        return 0;
-    }
-    int first = m_isEOF ? 0 : readByte();
-    if (m_isEOF)
-    {
-        m_levelsUp = m_levelCount;
-        m_levelCount = 0;
-        return 1;
-    }
-    const int64_t at = m_processedBytes - 1;
-    if (first == 0)
-        THROW(ERR_MATROSKA_PARSE, "Matroska parse error: Invalid EBML number size 0 at pos " << at)
-    int width = 1;
-    while (!(first & (0x80 >> (width - 1)))) ++width;
-    if (width > 4)
-        THROW(ERR_MATROSKA_PARSE, "Matroska parse error: Invalid EBML number size " << first << " at pos " << at)
-    auto value = static_cast<uint32_t>(first);
-    for (int i = 1; i < width; ++i) value = value << 8 | static_cast<uint32_t>(readByte());
-    const int64_t after = m_processedBytes;
-    int keep = m_levelCount;
-    while (keep > 0 && levels[keep - 1].start + levels[keep - 1].length <= after) --keep;
-    m_levelsUp = m_levelCount - keep;
-    m_levelCount = keep;
-    m_peekedId = static_cast<int>(value);
-    *id = value;
-    return 0;
-}
-
-int MatroskaDemuxer::readElementId(uint32_t* id, int* levelUp)
-{
-    if (peekElementId(id))
-        return AVERROR_INVALIDDATA;
-    m_peekedId = 0;
-    if (levelUp)
-        *levelUp = m_levelsUp;
-    return 0;
-}
-
-// The size of the element whose ID was taken; m_sizeUnknown when all its value bits are set (the value is then the
-// count those bits make). At the end of the data the size is 0, and the element is not read: callers check m_isEOF.
-int MatroskaDemuxer::readElementSize(int64_t* length)
-{
-    m_sizeCut = false;
-    m_sizeUnknown = false;
-    *length = 0;
-    const int first = m_isEOF ? 0 : readByte();
-    if (m_isEOF)
-    {
-        m_sizeCut = true;
-        return 0;
-    }
-    if (first == 0)
-        THROW(ERR_MATROSKA_PARSE, "Matroska parse error: Invalid EBML number size 0 at pos " << m_processedBytes - 1)
-    int width = 1;
-    while (!(first & (0x80 >> (width - 1)))) ++width;
-    uint64_t value = static_cast<uint64_t>(first) & (0xFF >> width);
-    bool allOnes = value == static_cast<uint64_t>(0xFF >> width);
-    for (int i = 1; i < width; ++i)
-    {
-        const int b = readByte();
-        value = value << 8 | static_cast<uint64_t>(b);
-        allOnes = allOnes && b == 0xFF;
-    }
-    m_sizeUnknown = allOnes;
-    *length = static_cast<int64_t>(value);
-    return 0;
-}
-
-// Opens a master whose ID and size were just taken
-void MatroskaDemuxer::enterLevel(const int64_t length)
-{
-    if (m_levelCount >= kMaxElementDepth)
-        THROW(ERR_MATROSKA_PARSE, "File moves beyond max. allowed depth (" << kMaxElementDepth << ")")
-    ElementLevel& level = levels[m_levelCount++];
-    level.start = m_processedBytes;
-    level.length = length;
-    level.unknownSize = m_sizeUnknown;
-}
-
-bool MatroskaDemuxer::nextChild(const int level, uint32_t* id) { return !peekElementId(id) && m_levelCount >= level; }
-
-void MatroskaDemuxer::skipElement()
-{
-    uint32_t id;
-    int64_t length;
-    readElementId(&id, nullptr);
-    readElementSize(&length);
-    skipAhead(static_cast<uint64_t>(length));
-}
-
-uint64_t MatroskaDemuxer::readUintValue(const int64_t length)
-{
-    if (length <= 0 || length > 8)
-        THROW(ERR_MATROSKA_PARSE,
-              "Invalid uint element size " << static_cast<uint64_t>(length) << " at position " << m_processedBytes)
-    uint64_t value = 0;
-    for (int64_t i = 0; i < length; ++i) value = value << 8 | static_cast<uint64_t>(readByte());
-    return value;
-}
-
-int64_t MatroskaDemuxer::readSintValue(const int64_t length)
-{
-    if (length <= 0 || length > 8)
-        THROW(ERR_MATROSKA_PARSE,
-              "Invalid sint element size " << static_cast<uint64_t>(length) << " at position " << m_processedBytes)
-    uint64_t value = 0;
-    for (int64_t i = 0; i < length; ++i) value = value << 8 | static_cast<uint64_t>(readByte());
-    if (length < 8 && (value >> (8 * length - 1)) & 1)
-        value |= ~uint64_t{0} << (8 * length);
-    return static_cast<int64_t>(value);
-}
-
-double MatroskaDemuxer::readFloatValue(const int64_t length)
-{
-    if (length == 4)
-        return static_cast<double>(floatFromBits(readBE32()));
-    if (length == 8)
-        return doubleFromBits(static_cast<uint64_t>(readBE64()));
-    THROW(ERR_MATROSKA_PARSE,
-          "Invalid float element size " << static_cast<uint64_t>(length) << " at position " << m_processedBytes)
-}
-
-// A text element (new[], with a 0 after its bytes)
-char* MatroskaDemuxer::readTextValue(const int64_t length)
-{
-    if (length > 16777216)
-        THROW(ERR_MATROSKA_PARSE,
-              "Matroska parse error: a text element of " << length << " bytes at pos " << m_processedBytes)
-    auto text = std::make_unique<char[]>(static_cast<size_t>(length) + 1);
-    if (readInto(reinterpret_cast<uint8_t*>(text.get()), static_cast<unsigned>(length)) < static_cast<unsigned>(length))
-        THROW(ERR_MATROSKA_PARSE, "Read error at pos. " << m_processedBytes)
-    text[static_cast<size_t>(length)] = 0;
-    return text.release();
-}
-
-// A binary element read as a value (new[]; of 0 bytes as well)
-uint8_t* MatroskaDemuxer::readBinaryValue(const int64_t length)
-{
-    if (length > 4 * MAX_TMP_BUFFER_SIZE)
-        THROW(ERR_MATROSKA_PARSE,
-              "Matroska parse error: an element of " << length << " bytes at pos " << m_processedBytes)
-    auto body = std::make_unique<uint8_t[]>(static_cast<size_t>(length));
-    if (readInto(body.get(), static_cast<unsigned>(length)) < static_cast<unsigned>(length))
-        THROW(ERR_MATROSKA_PARSE, "Matroska parser: read error at pos " << m_processedBytes)
-    return body.release();
-}
-
-// --------------------------- the header ---------------------------
-
-// The EBML header: true when it was read whole and names a Matroska or WebM file
-bool MatroskaDemuxer::readEbmlHeader()
-{
-    uint32_t id = 0;
-    if (peekElementId(&id) || id != kIdEBML)
-        THROW(ERR_MATROSKA_PARSE, "This is not an EBML file (id=" << id << "/" << kIdEBML)
-    int64_t length;
-    readElementId(&id, nullptr);
-    readElementSize(&length);
-    if (m_isEOF)
-        return false;
-    enterLevel(length);
-    const int level = m_levelCount;
-    std::string docType;
-    bool hasDocType = false;
-    uint64_t readVersion = 1;
-    for (;;)
-    {
-        if (peekElementId(&id))
-            return false;
-        if (m_levelCount < level)
-            break;
-        if (id == kIdEBMLReadVersion || id == kIdEBMLMaxSizeLength || id == kIdEBMLMaxIDLength ||
-            id == kIdDocTypeReadVersion)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            const uint64_t value = readUintValue(length);
-            if (id == kIdEBMLReadVersion && static_cast<int64_t>(value) > static_cast<int64_t>(kEbmlVersionMax))
-                THROW(ERR_MATROSKA_PARSE, "EBML version " << value << " > 1 is not supported")
-            if (id == kIdEBMLMaxSizeLength && static_cast<int64_t>(value) > 8)
-                THROW(ERR_MATROSKA_PARSE, "Integers of size " << value << " (> 8) not supported")
-            if (id == kIdEBMLMaxIDLength && static_cast<int64_t>(value) > 8)
-                THROW(ERR_MATROSKA_PARSE, "IDs of size " << value << " (> 8) not supported")
-            if (id == kIdDocTypeReadVersion)
-                readVersion = value;
-        }
-        else if (id == kIdDocType)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            const std::unique_ptr<char[]> text(readTextValue(length));
-            docType = text.get();
-            hasDocType = true;
-        }
-        else if (id == kIdEBMLVersion || id == kIdDocTypeVersion || id == kIdVoid || id == kIdCRC32)
-            skipElement();
-        else
-        {
-            skipElement();
-            LTRACE(LT_INFO, 0, "Unknown data type " << id << " in EBML header");
-        }
-    }
-    if (!hasDocType)
-        THROW(ERR_MATROSKA_PARSE, "Wrong EBML doctype ('(none)' != 'matroska').")
-    if (docType != "matroska" && docType != "webm")
-        THROW(ERR_MATROSKA_PARSE, "Wrong EBML doctype ('" << docType << "' != 'matroska').")
-    const auto version = static_cast<int32_t>(static_cast<uint32_t>(readVersion));
-    if (version > 2)
-        THROW(ERR_MATROSKA_PARSE, "Matroska demuxer version 2 too old for file version " << version)
-    return true;
-}
-
-// The file's header, from the EBML header to the first Cluster; a Cluster there prepares the tracks for it
-int MatroskaDemuxer::readHeader()
-{
-    clearTrackFacts();
-    for (int i = 0; i < num_tracks; i++)
-    {
-        freeTrack(tracks[i]);
-        tracks[i] = nullptr;
-    }
-    num_tracks = 0;
-    m_rawTrackType.clear();
-    m_maxAddIdsByTrack.clear();
-    m_addMappingsByTrack.clear();
-    m_streamCount = 0;
-    if (!readEbmlHeader())
-        return 0;
-
-    uint32_t id;
-    int64_t length;
-    for (;;)
-    {
-        if (peekElementId(&id))
-            return 0;
-        if (id == kIdSegment)
-            break;
-        skipElement();
-    }
-    readElementId(&id, nullptr);
-    readElementSize(&length);
-    if (m_isEOF)
-        return 0;
-    enterLevel(length);
-    const int segment = m_levelCount;
-    m_segmentStart = static_cast<uint64_t>(m_processedBytes);
-    m_timestampScale = 1000000;
-    m_infoRead = false;
-    for (;;)
-    {
-        if (peekElementId(&id))
-            return 0;
-        if (m_levelCount < segment)
-        {
-            if (id != kIdCluster)
-                return 0;
-            break;
-        }
-        if (id == kIdCluster)
-            break;
-        switch (id)
-        {
-        case kIdInfo:
-        case kIdTracks:
-        case kIdCues:
-        case kIdTags:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            enterLevel(length);
-            if (id == kIdInfo)
-            {
-                readInfo();
-                m_infoRead = true;
-            }
-            else if (id == kIdTracks)
-                readTracks();
-            else if (id == kIdCues)
-            {
-                readCues();
-                m_cuesRead = true;
-            }
-            else
-            {
-                readTags();
-                m_tagsRead = true;
-            }
-            break;
-        case kIdChapters:
-        case kIdAttachments:
-        case kIdSeekHead:
-        case kIdVoid:
-        case kIdCRC32:
-            skipElement();
-            break;
-        default:
-            ebml_skip_top_unknown();
-            LTRACE(LT_INFO, 0, "Unknown matroska file header ID " << id);
-        }
-    }
-    prepareTracks();
-    return 0;
-}
-
-// The header ends at the first Cluster: Info and Tracks after the clusters, then each track with a CodecID gets its
-// stream and converter
-void MatroskaDemuxer::prepareTracks()
-{
-    if (!m_infoRead)
-        readAfterClusters(kIdInfo);
-    if (num_tracks == 0)
-        readAfterClusters(kIdTracks);
-    for (int i = 0; i < num_tracks; i++)
-        if (tracks[i]->codec_id)
-        {
-            tracks[i]->stream_index = m_streamCount++;
-            makeTrackConverter(tracks[i]);
-        }
-    finishTrackSetup();
-}
-
-// The children of the Info element just opened
-int MatroskaDemuxer::readInfo()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (id == kIdVoid || id == kIdCRC32)
-        {
-            skipElement();
-            continue;
-        }
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            continue;
-        switch (id)
-        {
-        case kIdTimestampScale:
-            m_timestampScale = readUintValue(length);
-            break;
-        case kIdDuration:
-        {
-            double ns = readFloatValue(length) * static_cast<double>(m_timestampScale);
-            // Below 0 or not a number: none given. Nor where a subtitle without an end, a duration of 2^32-1 ms (as in
-            // parseBlock), was counted in.
-            if (!(ns > 0) || ns >= 4294967295e6)
-                ns = 0;
-            fileDuration =
-                ns >= -9223372036854775808.0 && ns < 9223372036854775808.0 ? static_cast<int64_t>(ns) : INT64_MIN;
-            break;
-        }
-        case kIdTitle:
-        {
-            const std::unique_ptr<char[]> text(readTextValue(length));
-            m_title = text.get();
-            if (!m_title.empty())
-                diagReport::addName(m_title, "title");
-            break;
-        }
-        case kIdMuxingApp:
-            delete[] m_muxingApp;
-            m_muxingApp = nullptr;
-            m_muxingApp = readTextValue(length);
-            break;
-        case kIdWritingApp:
-            delete[] m_writingApp;
-            m_writingApp = nullptr;
-            m_writingApp = readTextValue(length);
-            break;
-        case kIdDateUTC:
-            created = static_cast<uint64_t>(readSintValue(length));
-            break;
-        default:
-            skipAhead(static_cast<uint64_t>(length));
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in info header");
-        }
-    }
-    return 0;
-}
-
-void MatroskaDemuxer::readCues()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (id == kIdCuePoint)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            enterLevel(length);
-            readCuePoint();
-        }
-        else if (id == kIdVoid || id == kIdCRC32)
-            skipElement();
-        else
-        {
-            skipElement();
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in cues header");
-        }
-    }
-}
-
-void MatroskaDemuxer::readCuePoint()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (id == kIdCueTime)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            readUintValue(length);
-        }
-        else if (id == kIdCueTrackPositions)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            enterLevel(length);
-            readCuePositions();
-        }
-        else if (id == kIdVoid || id == kIdCRC32)
-            skipElement();
-        else
-        {
-            skipElement();
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in cuespoint index");
-        }
-    }
-}
-
-void MatroskaDemuxer::readCuePositions()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (id == kIdCueTrack || id == kIdCueClusterPosition)
-        {
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            readUintValue(length);
-        }
-        else if (id == kIdVoid || id == kIdCRC32)
-            skipElement();
-        else
-        {
-            skipElement();
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in CuesTrackPositions");
-        }
-    }
-}
-
-void MatroskaDemuxer::readTags()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    while (nextChild(level, &id))
-    {
-        skipElement();
-        if (id != kIdVoid && id != kIdCRC32)
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in metadata header");
-    }
-}
-
-// --------------------------- Tracks ---------------------------
-
-// The children of the Tracks element just opened
-int MatroskaDemuxer::readTracks()
-{
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (id == kIdTrackEntry)
-        {
-            if (num_tracks >= MAX_STREAMS)
-                THROW(ERR_SOURCE, "Too many tracks. Max supported tracks count: " << MAX_STREAMS)
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            enterLevel(length);
-            readTrackEntry();
-        }
-        else if (id == kIdVoid || id == kIdCRC32)
-            skipElement();
-        else
-        {
-            skipElement();
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in track header");
-        }
-    }
-    return 0;
-}
-
-// A TrackEntry just opened. The entry is listed (gets its place) at its first TrackType; one never listed is dropped.
-void MatroskaDemuxer::readTrackEntry()
-{
-    // zeroed room for the largest track record; freeTrack gives it back
-    auto* track = new (new char[MAX_TRACK_SIZE]()) MatroskaTrack();
-    memcpy(track->language, "eng", 4);
-    track->flags = kTrackFlagDefault;
-    track->stream_index = -1;
-    track->encodingAlgo = -1;
-    bool listed = false;
-    int place = -1;  // its place among the listed entries
-    // an entry never listed is dropped, also where reading it stops with an error
-    struct DropUnlisted
-    {
-        MatroskaDemuxer* demuxer;
-        MatroskaTrack* track;
-        const bool& listed;
-        ~DropUnlisted()
-        {
-            if (listed)
-                return;
-            demuxer->m_maxAddIdsByTrack.erase(track);
-            demuxer->m_addMappingsByTrack.erase(track);
-            freeTrack(track);
-        }
-    } dropUnlisted{this, track, listed};
-    const auto setFlag = [track](const int bit, const uint64_t value)
-    { track->flags = value ? track->flags | bit : track->flags & ~bit; };
-
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            continue;
-        switch (id)
-        {
-        case kIdTrackNumber:
-            track->num = static_cast<int64_t>(readUintValue(length));
-            break;
-        case kIdTrackUID:
-            track->uid = readUintValue(length);
-            break;
-        case kIdTrackType:
-        {
-            // the value as a 32-bit signed number; the last one read in a listed entry is its raw type
-            const auto raw = static_cast<int32_t>(static_cast<uint32_t>(readUintValue(length)));
-            if (place >= 0)
-                m_rawTrackType[place] = raw;
-            const MatroskaTrackType type = raw == 1      ? MatroskaTrackType::VIDEO
-                                           : raw == 2    ? MatroskaTrackType::AUDIO
-                                           : raw == 0x11 ? MatroskaTrackType::SUBTITLE
-                                                         : MatroskaTrackType::UNDEFINED;
-            if (track->type != MatroskaTrackType::UNDEFINED && type != track->type)
-            {
-                LTRACE(LT_INFO, 0, "More than one tracktype in an entry - skip");
-                break;
-            }
-            if (type == MatroskaTrackType::UNDEFINED)
-                LTRACE(LT_INFO, 0, "Unknown or unsupported track type " << raw);
-            track->type = type;
-            if (!listed)
-            {
-                place = num_tracks;
-                m_rawTrackType[place] = raw;
-                tracks[num_tracks++] = track;
-                listed = true;
-            }
-            break;
-        }
-        case kIdVideo:
-        case kIdAudio:
-        {
-            const bool video = id == kIdVideo;
-            const MatroskaTrackType type = video ? MatroskaTrackType::VIDEO : MatroskaTrackType::AUDIO;
-            if (track->type != MatroskaTrackType::UNDEFINED && track->type != type)
-            {
-                LTRACE(
-                    LT_INFO, 0,
-                    (video ? "video data in non-video track - ignoring" : "audio data in non-audio track - ignoring"));
-                skipAhead(static_cast<uint64_t>(length));
-                break;
-            }
-            track->type = type;
-            enterLevel(length);
-            if (video)
-                readVideo(track);
-            else
-                readAudio(track);
-            break;
-        }
-        case kIdCodecID:
-            delete[] track->codec_id;
-            track->codec_id = nullptr;
-            track->codec_id = readTextValue(length);
-            break;
-        case kIdCodecPrivate:
-            delete[] track->codec_priv;
-            track->codec_priv = nullptr;
-            track->codec_priv_size = 0;
-            track->codec_priv = readBinaryValue(length);
-            track->codec_priv_size = track->codec_priv ? static_cast<int>(length) : 0;
-            break;
-        case kIdCodecName:
-            delete[] track->codec_name;
-            track->codec_name = nullptr;
-            track->codec_name = readTextValue(length);
-            break;
-        case kIdName:
-            delete[] track->name;
-            track->name = nullptr;
-            track->name = readTextValue(length);
-            if (track->name[0])
-                diagReport::addName(track->name, "track name");
-            break;
-        case kIdLanguage:
-        {
-            const std::unique_ptr<char[]> text(readTextValue(length));
-            if (strcspn(text.get(), "-") == 3)
-            {
-                memcpy(track->language, text.get(), 3);
-                track->language[3] = 0;
-                track->hasLanguageElement = true;
-            }
-            break;
-        }
-        case kIdLanguageBCP47:
-            takeLanguageBcp47(track, readTextValue(length));
-            break;
-        case kIdFlagEnabled:
-            setFlag(kTrackFlagEnabled, readUintValue(length));
-            break;
-        case kIdFlagDefault:
-            setFlag(kTrackFlagDefault, readUintValue(length));
-            break;
-        case kIdFlagLacing:
-            setFlag(kTrackFlagLacing, readUintValue(length));
-            break;
-        case kIdDefaultDuration:
-            track->default_duration = readUintValue(length);
-            break;
-        case kIdTrackTimestampScale:
-        {
-            const double scale = readFloatValue(length);
-            if (scale > 0 && std::isfinite(scale))
-                track->timestampScale = scale;
-            break;
-        }
-        case kIdCodecDelay:
-            track->codecDelayNs = static_cast<int64_t>(readUintValue(length));
-            break;
-        case kIdContentEncodings:
-            enterLevel(length);
-            readContentEncodings(track);
-            break;
-        case kIdMaxBlockAdditionID:
-            m_maxAddIdsByTrack[track] = readUintValue(length);
-            break;
-        case kIdBlockAdditionMapping:
-            keepAdditionMapping(track, readBinaryValue(length), static_cast<int>(length));
-            break;
-        case kIdVoid:
-        case kIdCRC32:
-        case kIdCodecInfoURL:
-        case kIdCodecDownloadURL:
-        case kIdMinCache:
-        case kIdMaxCache:
-            skipAhead(static_cast<uint64_t>(length));
-            break;
-        default:
-            skipAhead(static_cast<uint64_t>(length));
-            LTRACE(LT_INFO, 0, "Unknown track header entry " << id << " - ignoring");
-        }
-    }
-    applyLanguageBcp47(track);
-}
-
-void MatroskaDemuxer::readVideo(MatroskaTrack* track)
-{
-    auto* video = static_cast<MkvVideoTrack*>(track);
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            continue;
-        switch (id)
-        {
-        case kIdPixelWidth:
-            video->pixel_width = static_cast<int>(readUintValue(length));
-            break;
-        case kIdPixelHeight:
-            video->pixel_height = static_cast<int>(readUintValue(length));
-            break;
-        case kIdDisplayWidth:
-            video->display_width = static_cast<int>(readUintValue(length));
-            break;
-        case kIdDisplayHeight:
-            video->display_height = static_cast<int>(readUintValue(length));
-            break;
-        case kIdFlagInterlaced:
-            readUintValue(length);
-            break;
-        case kIdStereoMode:
-        {
-            const uint64_t mode = readUintValue(length);
-            if (mode <= 3)
-                video->eye_mode = static_cast<MkvEyeMode>(mode);
-            else
-                LTRACE(LT_INFO, 0, "Ignoring unknown eye mode " << mode);
-            break;
-        }
-        case kIdAspectRatioType:
-        {
-            const uint64_t mode = readUintValue(length);
-            if (mode <= 2)
-                video->ar_mode = static_cast<MkvAspectRatioMode>(mode);
-            else
-                LTRACE(LT_INFO, 0, "Ignoring unknown aspect ratio " << mode);
-            break;
-        }
-        case kIdUncompressedFourCC:
-        {
-            video->fourcc = static_cast<uint32_t>(readUintValue(length));
-            break;
-        }
-        case kIdDefaultDuration:
-            track->default_duration = readUintValue(length);
-            break;
-        case kIdFrameRate:
-        {
-            // the time of a frame, where no DefaultDuration gives it yet; 0 (none) where it does not fit 64 bits
-            const double ns = 1e9 / readFloatValue(length);
-            const uint64_t frameNs = ns >= 0 && ns < 18446744073709551616.0 ? static_cast<uint64_t>(ns) : 0;
-            if (track->default_duration == 0)
-                track->default_duration = frameNs;
-            break;
-        }
-        case kIdVoid:
-        case kIdCRC32:
-            skipAhead(static_cast<uint64_t>(length));
-            break;
-        default:
-            skipAhead(static_cast<uint64_t>(length));
-            LTRACE(LT_INFO, 0, "Unknown video track header entry " << id << " - ignoring\n");
-        }
-    }
-}
-
-// A rate as the 32-bit signed number its track keeps, its sign left out; one too large for it (or infinite) is the
-// lowest, not a number is 0
-static int rateOf(const double value)
-{
-    const double hz = std::fabs(value);
-    if (!(hz > 0))
-        return 0;
-    return hz < 2147483648.0 ? static_cast<int>(hz) : INT_MIN;
-}
-
-void MatroskaDemuxer::readAudio(MatroskaTrack* track)
-{
-    auto* audio = static_cast<MkvAudioTrack*>(track);
-    audio->channels = 1;
-    audio->samplerate = 8000;
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            continue;
-        switch (id)
-        {
-        case kIdSamplingFrequency:
-            audio->internal_samplerate = audio->samplerate = rateOf(readFloatValue(length));
-            break;
-        case kIdOutputSamplingFrequency:
-            audio->samplerate = rateOf(readFloatValue(length));
-            break;
-        case kIdChannels:
-            audio->channels = static_cast<uint16_t>(readUintValue(length));
-            break;
-        case kIdBitDepth:
-            audio->bitdepth = static_cast<uint16_t>(readUintValue(length));
-            break;
-        case kIdVoid:
-        case kIdCRC32:
-            skipAhead(static_cast<uint64_t>(length));
-            break;
-        default:
-            skipAhead(static_cast<uint64_t>(length));
-            LTRACE(LT_INFO, 0, "Unknown audio track header entry " << id << " - ignoring\n");
-        }
-    }
-}
-
-// ContentEncodings just opened: the algorithm of the last ContentCompression and the last settings that have bytes
-void MatroskaDemuxer::readContentEncodings(MatroskaTrack* track)
-{
-    const int encodings = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(encodings, &id))
-    {
-        if (id != kIdContentEncoding)
-        {
-            skipElement();
-            continue;
-        }
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            continue;
-        enterLevel(length);
-        const int encoding = m_levelCount;
-        while (nextChild(encoding, &id))
-        {
-            if (id != kIdContentCompression)
-            {
-                skipElement();
-                continue;
-            }
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                continue;
-            enterLevel(length);
-            track->encodingAlgo = COMPRESSION_ZLIB;
-            const int compression = m_levelCount;
-            while (nextChild(compression, &id))
-            {
-                readElementId(&id, nullptr);
-                readElementSize(&length);
-                if (m_isEOF)
-                    continue;
-                if (id == kIdContentCompAlgo)
-                    track->encodingAlgo = static_cast<int32_t>(readUintValue(length));
-                else if (id == kIdContentCompSettings)
-                {
-                    const std::unique_ptr<uint8_t[]> body(readBinaryValue(length));
-                    if (body && length > 0)
-                        track->encodingAlgoPriv.assign(body.get(), body.get() + length);
-                }
-                else
-                    skipAhead(static_cast<uint64_t>(length));
-            }
-        }
-    }
-}
-
-// --------------------------- Clusters and blocks ---------------------------
-
-int MatroskaDemuxer::trackIndexByNumber(const int64_t num) const
-{
-    for (int i = 0; i < num_tracks; i++)
-        if (tracks[i]->num == num)
-            return i;
-    return -1;
-}
-
-void MatroskaDemuxer::queuePacket(MediaPacket* pkt)
-{
-    packets.push(pkt);
-    ++m_queuedPackets;
-}
-
-// One element at the top level, between the Clusters: a Cluster is read whole. 1 at the end of the data.
-int MatroskaDemuxer::readTopLevel()
-{
-    uint32_t id;
-    if (peekElementId(&id))
-    {
-        done = true;
-        finishTracksOnce();
-        return 1;
-    }
-    switch (id)
-    {
-    case kIdCluster:
-    {
-        m_clusterPos = m_processedBytes - 4;
-        int64_t length;
-        readElementId(&id, nullptr);
-        readElementSize(&length);
-        if (m_isEOF)
-            break;
-        enterLevel(length);
-        readCluster();
-        break;
-    }
-    case kIdEBML:
-        // the next file of a join: every master of this one ends here
-        m_levelCount = 0;
-        beginNextJoinFile();
-        readHeader();
-        endNextJoinFile();
-        break;
-    case kIdSeekHead:
-    case kIdInfo:
-    case kIdTracks:
-    case kIdCues:
-    case kIdChapters:
-    case kIdAttachments:
-    case kIdTags:
-    case kIdVoid:
-    case kIdCRC32:
-        skipElement();
-        break;
-    default:
-        ebml_skip_top_unknown();
-    }
-    return 0;
-}
-
-// The children of the Cluster just opened
-void MatroskaDemuxer::readCluster()
-{
-    const int level = m_levelCount;
-    const bool knownSize = !levels[level - 1].unknownSize;
-    int64_t clusterTime = 0;
-    m_clusterUnpacked = 0;
-    uint32_t id;
-    int64_t length;
-    while (nextChild(level, &id))
-    {
-        if (endsCluster(id))
-        {
-            m_levelCount = level - 1;
-            if (knownSize)
-                noteClusterPastData();
-            return;
-        }
-        switch (id)
-        {
-        case kIdTimestamp:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            clusterTime = static_cast<int64_t>(readUintValue(length));
-            break;
-        case kIdSimpleBlock:
-        {
-            int64_t pos;
-            uint8_t* body;
-            int bodySize;
-            if (readBlockBody(pos, body, bodySize, clusterTime))
-                parseBlock(body, bodySize, pos, clusterTime, TIME_UNSET, true, false);
-            break;
-        }
-        case kIdBlockGroup:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            enterLevel(length);
-            readBlockGroup(clusterTime);
-            break;
-        case kIdPosition:
-        case kIdPrevSize:
-        case kIdSilentTracks:
-        case kIdVoid:
-        case kIdCRC32:
-            skipElement();
-            break;
-        default:
-        {
-            LTRACE(LT_WARN, 0, "Unknown entry " << id << " in cluster data");
-            int64_t number, ticks;
-            ebml_skip_unknown(number, ticks, clusterTime);
-            if (!m_sizeCut)
-                noteUnknownInCluster(number, ticks, clusterTime);
-        }
-        }
-    }
-}
-
-// The body of a SimpleBlock or Block whose ID is next (new[]); pos: where its size begins. False where the end of the
-// data cuts it (the cut is noted, and the data ends).
-bool MatroskaDemuxer::readBlockBody(int64_t& pos, uint8_t*& body, int& bodySize, const int64_t clusterTime)
-{
-    uint32_t id;
-    int64_t length;
-    readElementId(&id, nullptr);
-    pos = m_processedBytes;
-    readElementSize(&length);
-    if (m_isEOF)
-        return false;
-    if (length > 4 * MAX_TMP_BUFFER_SIZE)
-        THROW(ERR_MATROSKA_PARSE,
-              "Matroska parse error: an element of " << length << " bytes at pos " << m_processedBytes)
-    body = new uint8_t[static_cast<size_t>(length)];
-    const unsigned got = m_isEOF ? 0 : readInto(body, static_cast<unsigned>(length));
-    if (m_isEOF || got < static_cast<unsigned>(length))
-    {
-        noteCutOffBlock(&body, static_cast<int>(got), clusterTime);
-        return false;
-    }
-    bodySize = static_cast<int>(length);
-    return true;
-}
-
-// The children of the BlockGroup just opened; its Block is handled once the group is read
-void MatroskaDemuxer::readBlockGroup(const int64_t clusterTime)
-{
-    struct AdditionsGone
-    {
-        std::vector<uint8_t>& additions;
-        ~AdditionsGone() { additions.clear(); }
-    } additionsGone{m_pendingAdditions};
-    m_blockDiscardNs = 0;
-    std::unique_ptr<uint8_t[]> block;
-    int blockSize = 0;
-    int64_t pos = 0;
-    int64_t duration = TIME_UNSET;
-    bool referenced = false;
-    int64_t lostTrack = -1;
-    int64_t lostTicks = -1;
-    bool ended = false;
-    const int level = m_levelCount;
-    uint32_t id;
-    int64_t length;
-    for (;;)
-    {
-        if (peekElementId(&id))
-            break;
-        if (m_levelCount < level)
-        {
-            ended = true;
-            break;
-        }
-        switch (id)
-        {
-        case kIdBlock:
-        {
-            block.reset();
-            uint8_t* body = nullptr;
-            if (readBlockBody(pos, body, blockSize, clusterTime))
-                block.reset(body);
-            break;
-        }
-        case kIdBlockDuration:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            // (a writer gives a subtitle whose end it does not know 2^32 - 1: no duration)
-            if (const uint64_t ticks = readUintValue(length); ticks != UINT32_MAX)
-                duration = static_cast<int64_t>(ticks);
-            break;
-        case kIdDiscardPadding:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            m_blockDiscardNs = readSintValue(length);
-            break;
-        case kIdReferenceBlock:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            readSintValue(length);
-            referenced = true;
-            break;
-        case kIdBlockAdditions:
-            readElementId(&id, nullptr);
-            readElementSize(&length);
-            if (m_isEOF)
-                break;
-            keepPendingAdditions(readBinaryValue(length), static_cast<int>(length));
-            break;
-        case kIdVoid:
-        case kIdCRC32:
-            skipElement();
-            break;
-        default:
-        {
-            LTRACE(LT_INFO, 0, "Unknown entry " << id << " in blockgroup data");
-            int64_t number, ticks;
-            ebml_skip_unknown(number, ticks, clusterTime);
-            if (!m_sizeCut)
-                noteUnknownInGroup(number, ticks, lostTrack, lostTicks);
-        }
-        }
-    }
-    if (block)
-        parseBlock(block.release(), blockSize, pos, clusterTime, duration, false, referenced);
-    else if (ended)
-        noteGroupWithoutBlock(lostTrack, lostTicks, clusterTime);
-}
-
-// A frame of a zlib-compressed track unpacked into m_tmpBuffer; left empty where it does not unpack whole, or grows
-// past its size times the smallest power of 3 (at least 3) that reaches 10,000,000 bytes
-bool MatroskaDemuxer::unpackFrame(const uint8_t* data, const int size)
-{
-    if (size <= 0)
-        return false;
-    int64_t limit = int64_t{size} * 3;
-    while (limit < 10000000) limit *= 3;
-    z_stream zs{};
-    if (inflateInit(&zs) != Z_OK)
-        return false;
-    std::vector<uint8_t> out;
-    uint8_t chunk[65536];
-    zs.next_in = const_cast<Bytef*>(data);
-    zs.avail_in = static_cast<uInt>(size);
-    int rez = Z_OK;
-    while (rez == Z_OK)
-    {
-        zs.next_out = chunk;
-        zs.avail_out = sizeof(chunk);
-        rez = inflate(&zs, Z_NO_FLUSH);
-        const size_t made = sizeof(chunk) - zs.avail_out;
-        if (static_cast<int64_t>(out.size() + made) > limit)
-        {
-            rez = Z_DATA_ERROR;
-            break;
-        }
-        out.insert(out.end(), chunk, chunk + made);
-        if (rez == Z_OK && made == 0 && zs.avail_in == 0)
-            break;
-    }
-    inflateEnd(&zs);
-    if (rez != Z_STREAM_END)
-        return false;
-    m_tmpBuffer.append(out.data(), out.size());
-    return true;
-}
-
-// A SimpleBlock or Block (body: new[], freed here): its header, its frames, and a packet for each frame kept
-void MatroskaDemuxer::parseBlock(uint8_t* body, const int bodySize, const int64_t pos, const int64_t clusterTime,
-                                 const int64_t duration, const bool simple, const bool referenced)
-{
-    const std::unique_ptr<uint8_t[]> owned(body);
-    const int64_t discardNs = takeBlockDiscard();
-    uint64_t number = 0;
-    const int n = readVarUint(body, bodySize, &number);
-    if (n < 0)
-    {
-        LTRACE(LT_ERROR, 0, "EBML block data error");
-        noteUnreadTrackNumber(clusterTime);
-        return;
-    }
-    const auto trackNumber = static_cast<int64_t>(number);
-    const int track = trackIndexByNumber(trackNumber);
-    const int rest = bodySize - n;
-    if (track < 0 || rest <= 3)
-    {
-        LTRACE(LT_INFO, 0, "Invalid stream " << track << " or size " << rest);
-        noteStrayBlock(track, trackNumber, rest, body + n, clusterTime);
-        return;
-    }
-    MatroskaTrack* const t = tracks[track];
-    if (t->codec_id == nullptr)
-        return;
-    const auto blockTime = static_cast<int16_t>(AV_RB16(body + n));
-    const uint8_t flags = body[n + 2];
-    const uint8_t* data = body + n + 3;
-    int left = rest - 3;
-
-    // the frames: their count and sizes
-    int laceSize[256];
-    int laces = 1;
-    bool fits = true;
-    const int lacing = (flags >> 1) & 3;
-    if (lacing == 0)
-        laceSize[0] = left;
-    else if (left < 1)
-        fits = false;
-    else
-    {
-        laces = data[0] + 1;
-        ++data;
-        --left;
-        if (laces == 1)
-        {
-            if (lacing == 3)
-            {
-                const int k = oneFrameLaceSize(data, left);
-                data += k;
-                left -= k;
-            }
-            laceSize[0] = left;
-        }
-        else if (lacing == 1)
-        {
-            int64_t total = 0;
-            for (int i = 0; fits && i < laces - 1; ++i)
-            {
-                int64_t frame = 0;
-                int b = 0xFF;
-                while (fits && b == 0xFF)
-                {
-                    if (left <= 0)
-                        fits = false;
-                    else
-                    {
-                        b = *data++;
-                        --left;
-                        frame += b;
-                    }
-                }
-                total += frame;
-                if (total > left)
-                    fits = false;
-                laceSize[i] = static_cast<int>(frame);
-            }
-            if (fits)
-                laceSize[laces - 1] = static_cast<int>(left - total);
-        }
-        else if (lacing == 2)
-        {
-            if (left < laces || left % laces != 0)
-                fits = false;
-            else
-                for (int i = 0; i < laces; ++i) laceSize[i] = left / laces;
-        }
-        else
-        {
-            uint64_t value = 0;
-            int w = readVarUint(data, left, &value);
-            if (w < 0 || value == UINT64_MAX || value > static_cast<uint64_t>(left - w))
-                fits = false;
-            int64_t frame = 0;
-            int64_t total = 0;
-            if (fits)
-            {
-                data += w;
-                left -= w;
-                frame = total = static_cast<int64_t>(value);
-                laceSize[0] = static_cast<int>(frame);
-            }
-            for (int i = 1; fits && i < laces - 1; ++i)
-            {
-                w = readVarUint(data, left, &value);
-                if (w < 0 || value == UINT64_MAX)
-                {
-                    fits = false;
-                    break;
-                }
-                data += w;
-                left -= w;
-                const int64_t delta = static_cast<int64_t>(value) - ((int64_t{1} << (7 * w - 1)) - 1);
-                frame += delta;
-                total += frame;
-                if (delta > left || delta < -left || frame < 0 || total > left)
-                    fits = false;
-                else
-                    laceSize[i] = static_cast<int>(frame);
-            }
-            if (fits && total > left)
-                fits = false;
-            if (fits)
-                laceSize[laces - 1] = static_cast<int>(left - total);
-        }
-    }
-    if (!fits)
-    {
-        LTRACE(LT_INFO, 0, "EBML block data error");
-        noteBadLaceSizes(track, blockTime, clusterTime);
-        return;
-    }
-    if (blockOfOtherCodec(track, data, laceSize, laces, left, blockTime, clusterTime))
-        return;
-
-    // the block's time in ticks: none without a Cluster time or where the sum is below 0
-    int64_t timecode = TIME_UNSET;
-    if (clusterTime != -1)
-    {
-        const auto sum = static_cast<int64_t>(static_cast<uint64_t>(clusterTime) + static_cast<uint64_t>(blockTime));
-        if (sum >= 0)
-            timecode = sum;
-    }
-    timecode = trackScaledTime(t, timecode);
-    const int key = simple ? (flags & 0x80 ? 1 : 0) : (referenced ? 0 : 1);
-    BlockTiming bt = planBlock(track, timecode, data, laceSize, laces, left, duration, key, discardNs);
-
-    int offset = 0;
-    for (int f = 0; f < laces; ++f)
-    {
-        const uint8_t* frame = data + offset;
-        const int frameSize = laceSize[f];
-        const int atHand = left - offset;
-        offset += frameSize;
-        if (!keepLace(bt, track, f, laces, frame, frameSize, timecode, duration))
-            continue;
-        auto pkt = std::make_unique<MediaPacket>();
-        pkt->presentTime = blockPacketPts(timecode, bt.timelineShiftNs);
-        pkt->decodeTime = 0;
-        pkt->shownDuration = blockPacketDuration(t, duration);
-        pkt->sourcePos = pos;
-        pkt->trackNo = track + 1;
-
-        m_tmpBuffer.clear();
-        auto* cur = const_cast<uint8_t*>(frame);
-        int curSize = atHand;
-        int sliceSize = frameSize;
-        int strip = 0;
-        if (t->encodingAlgo == COMPRESSION_STRIP_HEADERS && !t->encodingAlgoPriv.empty())
-        {
-            strip = static_cast<int>(t->encodingAlgoPriv.size());
-            if (!prependStrippedBytes(t, strip, sliceSize, cur, curSize))
-                break;
-        }
-        else if (t->encodingAlgo == COMPRESSION_ZLIB)
-        {
-            unpackFrame(frame, frameSize);
-            limitClusterUnpack(frameSize);
-            if (!m_tmpBuffer.isEmpty())  // else an empty frame, at a place that can be read
-                cur = m_tmpBuffer.data();
-            curSize = sliceSize = static_cast<int>(m_tmpBuffer.size());
-        }
-        if (!sliceFits(curSize, sliceSize, strip))
-            break;
-        const int frameLen = sliceSize + strip;
-
-        noteBlockSideData(track, f, laces, pkt->presentTime, timecode, duration, bt.timeline);
-        if (t->parsed_priv_data)
-        {
-            passBlockExtras(track, f, laces, discardNs);
-            t->parsed_priv_data->extractData(pkt.get(), cur, frameLen);
-        }
-        else if (frameLen > 0)
-        {
-            pkt->payload = new uint8_t[frameLen];
-            memcpy(pkt->payload, cur, frameLen);
-            pkt->payloadSize = frameLen;
-        }
-        pkt->packetFlags = f == 0 && key ? PKT_FLAG_KEY : 0;
-        queuePacket(pkt.release());
-        timecode = nextFrameTime(timecode, duration);
-    }
-}
-
-// The next packet, in file order: a Cluster is read whole before its first packet is handed out. The packet handed
-// out before is freed now.
-int MatroskaDemuxer::readPacket(MediaPacket& packet)
-{
-    if (m_lastHanded)
-    {
-        delete[] m_lastHanded->payload;
-        delete m_lastHanded;
-        m_lastHanded = nullptr;
-    }
-    while (packets.empty())
-    {
-        if (done)
-            return BufferedReader::DATA_EOF;
-        readTopLevel();
-    }
-    m_lastHanded = packets.front();
-    packets.pop();
-    packet = *m_lastHanded;
-    ++m_deliveredPackets;
-    return 0;
-}
-
 // One more packet for each track whose converter still holds something at the end of its file: the end of the last
 // DVD subtitle picture, which is held until the next picture says whether it comes first.
 bool MatroskaDemuxer::queueFinalPackets()
@@ -3820,24 +2323,18 @@ bool MatroskaDemuxer::queueFinalPackets()
     {
         if (tracks[i]->parsed_priv_data == nullptr || tracks[i]->stream_index < 0)
             continue;
-        auto* pkt = new MediaPacket();
-        pkt->payload = nullptr;
-        pkt->payloadSize = 0;
-        pkt->presentTime = TIME_UNSET;
-        pkt->decodeTime = TIME_UNSET;
-        pkt->shownDuration = TIME_UNSET;
-        pkt->trackNo = i + 1;
-        pkt->packetFlags = 0;
-        if (tracks[i]->parsed_priv_data->finish(pkt) && pkt->payloadSize > 0)
+        MediaPacket pkt;
+        pkt.presentTime = TIME_UNSET;
+        pkt.decodeTime = TIME_UNSET;
+        pkt.shownDuration = TIME_UNSET;
+        pkt.trackNo = i + 1;
+        if (tracks[i]->parsed_priv_data->finish(&pkt) && pkt.payloadSize > 0)
         {
             queuePacket(pkt);
             queued = true;
         }
         else
-        {
-            delete[] pkt->payload;
-            delete pkt;
-        }
+            freePayload(pkt);
     }
     return queued;
 }
@@ -4916,41 +3413,39 @@ void MatroskaDemuxer::readAfterClusters(const uint32_t wanted)
     if (f.read(data.data(), static_cast<uint32_t>(size)) != static_cast<int>(size))
         return;
 
-    uint8_t* const savedCur = m_curPos;
-    uint8_t* const savedEnd = m_bufEnd;
-    const int64_t savedProcessed = m_processedBytes;
-    const bool savedEof = m_isEOF;
-    const int savedLevels = m_levelCount;
-    const int savedLevelUp = m_levelsUp;
-    const int savedPeek = m_peekedId;
-    m_curPos = data.data();
-    m_bufEnd = data.data() + size;
-    m_processedBytes = body;  // file offsets, so the levels around it still hold
-    m_memoryOnly = true;
-    m_peekedId = 0;
-    m_levelsUp = 0;
-    if (m_levelCount < kMaxElementDepth)
     {
-        ElementLevel* level = &levels[m_levelCount++];
-        level->start = body;
-        level->length = size;
-        level->unknownSize = false;
-        if (wanted == kIdInfo)
+        // the reader goes on where it stood, also where a damaged element stops it here
+        struct Place
         {
-            readInfo();
-            m_infoRead = true;
-        }
+            MatroskaDemuxer& reader;
+            uint8_t* const cur = reader.m_curPos;
+            uint8_t* const end = reader.m_bufEnd;
+            const int64_t processed = reader.m_processedBytes;
+            const bool atEnd = reader.m_isEOF;
+            ~Place()
+            {
+                reader.m_memoryOnly = false;
+                reader.m_curPos = cur;
+                reader.m_bufEnd = end;
+                reader.m_processedBytes = processed;
+                reader.m_isEOF = atEnd;
+            }
+        } const place{*this};
+        m_curPos = data.data();
+        m_bufEnd = data.data() + size;
+        m_processedBytes = body;  // file offsets
+        m_memoryOnly = true;
+
+        Element element;
+        element.id = wanted;
+        element.idEnd = element.dataStart = body;
+        element.dataSize = size;
+        element.depth = 2;  // in the Segment
+        if (wanted == kIdInfo)
+            readInfo(element);
         else
-            readTracks();
+            readTracks(element);
     }
-    m_memoryOnly = false;
-    m_curPos = savedCur;
-    m_bufEnd = savedEnd;
-    m_processedBytes = savedProcessed;
-    m_isEOF = savedEof;
-    m_levelCount = savedLevels;
-    m_levelsUp = savedLevelUp;
-    m_peekedId = savedPeek;
     // Said once per file (sayOnce): with a Matroska output the file is opened once for each track, and the line came
     // once for each.
     if (wanted == kIdInfo ? m_infoRead : num_tracks > 0)

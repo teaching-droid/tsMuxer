@@ -2998,11 +2998,18 @@ void setUint(EbmlNode& n, const uint64_t v)
     for (int i = bytes - 1; i >= 0; --i) n.body.push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
 
+// A chapter time in ns. In a damaged file it can be too large to be reckoned with: it is cut to one that is not.
+int64_t chapterNs(const std::vector<uint8_t>& body)
+{
+    static constexpr int64_t LARGEST = INT64_MAX / 4;
+    return std::clamp(static_cast<int64_t>(uintOf(body)), -LARGEST, LARGEST);
+}
+
 int64_t atomStart(const EbmlNode& atom)
 {
     for (const EbmlNode& c : atom.children)
         if (c.id == kIdChapterTimeStart)
-            return static_cast<int64_t>(uintOf(c.body));
+            return chapterNs(c.body);
     return 0;
 }
 
@@ -3084,7 +3091,7 @@ void moveAtoms(std::vector<EbmlNode>& nodes, const AtomWindow& w, const bool ord
                 setUint(c, static_cast<uint64_t>((std::max)(int64_t{0}, newStart)));
             else if (c.id == kIdChapterTimeEnd)
             {
-                const int64_t end = (std::min)(static_cast<int64_t>(uintOf(c.body)), w.end) - w.origin;
+                const int64_t end = (std::min)(chapterNs(c.body), w.end) - w.origin;
                 if (end <= newStart)
                 {
                     drop = ordered;

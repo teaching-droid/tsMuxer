@@ -60,8 +60,7 @@ enum class IOContextTrackType
 
 struct Track
 {
-    // Everything zero, empty or null. The Matroska reader uses zero-filled memory as this record without running the
-    // constructor.
+    // Everything zero, empty or null
     Track()
         : type(IOContextTrackType::UNDEFINED),
           num(0),
@@ -85,7 +84,7 @@ struct Track
     {
     }
 
-    // Frees the owned texts, the private bytes and the converter. Not run for a Matroska track.
+    // Frees the owned texts, the private bytes and the converter
     ~Track()
     {
         delete[] name;
@@ -103,8 +102,7 @@ struct Track
 
     char* name;
     char language[4];
-    // The Matroska LanguageBCP47 element as it stands (pt-BR, es-419, zh-Hant), empty without one. Plain arrays and no
-    // std::string, because a Matroska track is zeroed memory that no constructor ever runs on.
+    // The Matroska LanguageBCP47 element as it stands (pt-BR, es-419, zh-Hant), empty without one.
     // 40 characters held a tag such as de-CH, but a tag with its extensions and private parts can be longer, and one
     // of 40 or more was dropped without a word.
     char languageBCP47[256];

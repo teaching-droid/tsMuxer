@@ -66,6 +66,7 @@ add_executable (tsmuxer
   matroskaDemuxer.cpp
   matroskaMuxer.cpp
   matroskaParser.cpp
+  matroskaReader.cpp
   metaDemuxer.cpp
   mlpCodec.cpp
   mlpStreamReader.cpp
