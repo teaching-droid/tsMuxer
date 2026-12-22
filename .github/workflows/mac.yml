@@ -50,6 +50,7 @@ jobs:
     - name: Rename zip with architecture
       run: |
         ver="${GITHUB_REF_NAME#v}"
+        ver="${ver//\//-}"  # a pull request is named as "12/merge"
         asset="tsMuxeR-${ver}-macos-${{ matrix.arch }}.zip"
         mv build/bin/mac.zip "build/bin/${asset}"
         echo "ASSET=${asset}" >> "$GITHUB_ENV"
@@ -72,6 +73,8 @@ jobs:
       if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v3
       with:
+        # a version with a hyphen, such as 1.2.0-rc1, is a pre-release
+        prerelease: ${{ contains(github.ref_name, '-') }}
         files: |
           build/bin/${{ env.ASSET }}
           build/bin/${{ env.ASSET }}.sha256

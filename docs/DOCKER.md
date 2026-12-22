@@ -2,7 +2,7 @@
 
 The image holds the command line program, tsMuxeR, for x86-64 Linux, such as a NAS. The window is
 not part of it. It is published with each release as `ghcr.io/teaching-droid/tsmuxer`, tagged with the version and
-`latest`.
+`latest`; a pre-release is tagged with its version only.
 
 ## Running a job
 
