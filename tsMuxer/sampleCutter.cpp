@@ -97,7 +97,8 @@ bool seekFile(std::FILE* f, const int64_t pos, const int whence)
 class Source
 {
    public:
-    explicit Source(const std::string& name) : m_file(discImage::isInside(name) ? nullptr : openFile(name, false))
+    explicit Source(const std::string& name)
+        : m_name(name), m_file(discImage::isInside(name) ? nullptr : openFile(name, false))
     {
         if (discImage::isInside(name))
         {
@@ -139,10 +140,13 @@ class Source
         if (!seekFile(m_file, pos, SEEK_SET))
             return b;
         b.resize(static_cast<size_t>(std::min(n, m_size - pos)));
-        b.resize(std::fread(b.data(), 1, b.size(), m_file));
+        const size_t got = std::fread(b.data(), 1, b.size(), m_file);
+        const int why = errno;
+        b.resize(got);
         if (std::ferror(m_file) != 0)
         {
-            failedReads::note(std::generic_category().message(errno));
+            failedReads::note(std::generic_category().message(why) + " (" + m_name + ", at byte " +
+                              std::to_string(pos + static_cast<int64_t>(got)) + ")");
             std::clearerr(m_file);
         }
         return b;
@@ -188,6 +192,7 @@ class Source
     }
 
    private:
+    std::string m_name;
     std::FILE* m_file;
     File m_image;
     int64_t m_size = 0;

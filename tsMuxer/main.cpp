@@ -6754,26 +6754,29 @@ static bool g_readErrorDone = false;  // it was, or it left nothing out
 static bool g_listing = false;        // the run lists a source
 
 // For a run that is no job with an output (a listing, an image of a folder, a sample), and the reason beside the error
-// of a job that ended with another one before it. ** A LISTING IS SHOWN AS FAR AS IT GOES, WITH A WARNING. ** It writes
-// nothing that could be cut short, and the window adds only a file whose listing ends well: a recording with a bad spot
-// near its end could not have been added any more, to save what can be read of it.
+// of a job that ended with another one before it. ** A LISTING WITH A READ ERROR ENDS WITH AN ERROR TOO. ** It is shown
+// as far as it goes, but a script must not take it for a whole one; only a read that a look aside met and the listing
+// did not need (takeSkipped) is a warning. The window adds only a file whose listing ends well.
 static int withReadErrors(const int exitCode)
 {
     if (g_readErrorDone || exitCode == ExitCode::Stopped)
         return exitCode;
     const std::string skipped = failedReads::takeSkipped();
     const bool alone = exitCode == ExitCode::Done || exitCode == ExitCode::ScanWarnings;
-    if (g_listing && alone)
+    if (g_listing && alone && !failedReads::any())
     {
-        if (const std::string reason = failedReads::any() ? failedReads::reason() : skipped; !reason.empty())
+        if (!skipped.empty())
             LTRACE(LT_WARN, 2,
-                   "Warning: a file could not be read to its end: " << reason << ". The listing may be incomplete.");
+                   "Warning: a file could not be read to its end: " << skipped << ". The listing may be incomplete.");
         return exitCode;
     }
     if (!failedReads::any())
         return exitCode;
+    const char* const end = !alone      ? "."
+                            : g_listing ? ". The listing is incomplete."
+                                        : ". The result may be incomplete.";
     const std::string text = (alone ? "Error: A file could not be read to its end: " : "There was a read error: ") +
-                             failedReads::reason() + (alone ? ". The result may be incomplete." : ".");
+                             failedReads::reason() + end;
     if (jsonListing::active)
         jsonListing::failAlso(text);
     else
@@ -8394,14 +8397,14 @@ static int runTsMuxer(int argc, char** argv)
                 try
                 {
                     if (const string root = blurayDiscRoot(argv[a]); !root.empty())
-                        titleSource = discTitlePlaylist(argv[a], oneTitle, minSeconds, all);
+                        titleSource = discTitlePlaylist(argv[a], oneTitle, minSeconds, all, true);
                     else if (const string videoTs = dvdVideoTs(argv[a]); !videoTs.empty())
                     {
                         std::vector<std::pair<int, std::string>> languages;
                         std::vector<double> chapters;
                         int discTitle = 0;
                         const string source = dvdTitleSource(videoTs, oneTitle, &languages, &chapters, false,
-                                                             minSeconds, all, &discTitle);
+                                                             minSeconds, all, &discTitle, 1, true);
                         const std::vector<std::string> parts = splitQuotedStr(source.c_str(), '+');
                         titleSource = parts.empty() ? std::string() : unquoteStr(parts[0]);
                         // with --json the three lines below are members of the document, and are not written

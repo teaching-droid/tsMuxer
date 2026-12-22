@@ -11,7 +11,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -180,24 +179,15 @@ bool prepareWavpackFile(const std::string& fileName)
     const std::filesystem::path path = sourcePath(name);
     std::error_code ec;
     const auto fileSize = static_cast<int64_t>(std::filesystem::file_size(path, ec));
-    std::ifstream file(path, std::ios::binary);
-    if (ec || !file)
+    if (ec || !std::ifstream(path, std::ios::binary))
         return false;  // said by whatever opens it, as for any file that cannot be opened
     if (fileSize > MAX_WAVPACK_BYTES)
         THROW(ERR_SOURCE, "The WavPack file " << name << " is " << fileSize / (1024 * 1024)
                                               << " MiB. tsMuxeR reads a WavPack file into memory, up to "
                                               << MAX_WAVPACK_BYTES / (1024 * 1024) << " MiB.")
-    readFiles::note(name);
-    std::vector<uint8_t> data(static_cast<size_t>(fileSize));
-    file.read(reinterpret_cast<char*>(data.data()), fileSize);
-    data.resize(static_cast<size_t>(file.gcount()));
-    // a file stream takes a read the system refused for the end of the file
-    const auto readShort = [](const size_t got, const int64_t size)
-    {
-        if (static_cast<int64_t>(got) < size)
-            failedReads::note("the system gave " + std::to_string(got) + " bytes of " + std::to_string(size));
-    };
-    readShort(data.size(), fileSize);
+    std::vector<uint8_t> data;
+    if (!readSource(name, data))
+        return false;
 
     // the blocks, a frame each run from an initial to a final block
     std::vector<Frame> frames;
@@ -301,13 +291,8 @@ bool prepareWavpackFile(const std::string& fileName)
     if (firstFlags & HYBRID_FLAG)
     {
         std::string correction = name + (name.compare(name.size() - 2, 2, "WV") == 0 ? "C" : "c");
-        std::ifstream cfile(sourcePath(correction), std::ios::binary);
-        if (cfile)
+        if (std::vector<uint8_t> cdata; readSource(correction, cdata))
         {
-            readFiles::note(correction);
-            std::vector<uint8_t> cdata((std::istreambuf_iterator<char>(cfile)), std::istreambuf_iterator<char>());
-            const auto csize = static_cast<int64_t>(std::filesystem::file_size(sourcePath(correction), ec));
-            readShort(cdata.size(), ec ? 0 : csize);
             const auto cframes = readCorrection(cdata);
             size_t c = 0;
             int64_t matched = 0;

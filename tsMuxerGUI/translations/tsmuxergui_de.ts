@@ -3207,12 +3207,12 @@ ISO trotzdem erstellen?</translation>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1623"/>
         <source>Insert chapter every</source>
-        <translation>Kapitel immer einfügen</translation>
+        <translation>Kapitel alle</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1646"/>
         <source>minutes</source>
-        <translation>Minuten</translation>
+        <translation>Minuten einfügen</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="1655"/>

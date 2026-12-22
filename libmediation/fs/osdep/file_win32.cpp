@@ -423,7 +423,8 @@ int File::read(void* buffer, const uint32_t count) const
         if (const DWORD dw = GetLastError(); dw != ERROR_BROKEN_PIPE && dw != ERROR_HANDLE_EOF)
         {
             m_readFailed = true;
-            failedReads::note(windowsErrorText(dw) + " (Windows error " + std::to_string(dw) + ")");
+            failedReads::note(windowsErrorText(dw) + " (Windows error " + std::to_string(dw) + "; " + m_name +
+                              ", at byte " + std::to_string(static_cast<uint64_t>(m_pos)) + ")");
         }
         return -1;
     }

@@ -3,6 +3,7 @@
 #include "oggFile.h"
 
 #include <fs/discImage.h>
+#include <fs/file.h>
 #include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -62,7 +62,7 @@ uint32_t le32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_
 class PageReader
 {
    public:
-    explicit PageReader(std::ifstream& file) : m_file(file) {}
+    explicit PageReader(const File& file) : m_file(file) {}
     // n bytes from the current position on, or false at the end of the file
     bool need(const size_t n)
     {
@@ -74,12 +74,13 @@ class PageReader
         m_pos = 0;
         const size_t want = (std::max)(n, static_cast<size_t>(1 << 20));
         m_buf.resize(want);
-        while (m_len < n && m_file)
+        // (in small blocks: Windows refuses one with a bad spot whole)
+        constexpr size_t BLOCK = 4 * 1024;
+        while (m_len < want && !m_ended)
         {
-            m_file.read(reinterpret_cast<char*>(m_buf.data() + m_len), static_cast<std::streamsize>(want - m_len));
-            m_len += static_cast<size_t>(m_file.gcount());
-            if (m_file.gcount() == 0)
-                break;
+            const int got = m_file.read(m_buf.data() + m_len, static_cast<uint32_t>((std::min)(want - m_len, BLOCK)));
+            m_len += static_cast<size_t>((std::max)(got, 0));
+            m_ended = got <= 0 || m_file.readFailed();
         }
         return m_len - m_pos >= n;
     }
@@ -98,7 +99,8 @@ class PageReader
     }
 
    private:
-    std::ifstream& m_file;
+    const File& m_file;
+    bool m_ended = false;
     std::vector<uint8_t> m_buf;
     size_t m_pos = 0;
     size_t m_len = 0;
@@ -395,15 +397,15 @@ bool prepareOggFile(const std::string& fileName)
     const std::filesystem::path path = sourcePath(name);
     std::error_code ec;
     const auto fileSize = static_cast<int64_t>(std::filesystem::file_size(path, ec));
-    std::ifstream file(path, std::ios::binary);
-    if (ec || !file)
+    File file;
+    if (ec || !file.open(name.c_str(), File::ofRead))
         return false;  // said by whatever opens it, as for any file that cannot be opened
-    readFiles::note(name);
-    // a file stream takes a read the system refused for the end of the file
-    const auto readShort = [&fileSize](const int64_t got)
+    // (a read the system refuses is noted by File, with the byte)
+    const auto readShort = [&](const int64_t got)
     {
-        if (got < fileSize)
-            failedReads::note("the system gave " + std::to_string(got) + " bytes of " + std::to_string(fileSize));
+        if (got < fileSize && !file.readFailed())
+            failedReads::note(name + ": the system gave " + std::to_string(got) + " bytes of " +
+                              std::to_string(fileSize));
     };
     if (fileSize > MAX_OGG_BYTES)
         THROW(ERR_SOURCE, "The Ogg file " << name << " is " << fileSize / (1024 * 1024)

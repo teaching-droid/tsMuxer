@@ -401,10 +401,11 @@ int File::read(void* buffer, uint32_t count) const
             continue;
         if (got < 0)
         {
-            if (errno != EISDIR)  // a folder opened as a file is no failed read
+            if (const int why = errno; why != EISDIR)  // a folder opened as a file is no failed read
             {
                 m_readFailed = true;
-                failedReads::note(std::generic_category().message(errno));
+                failedReads::note(std::generic_category().message(why) + " (" + m_name + ", at byte " +
+                                  std::to_string(static_cast<uint64_t>(m_pos) + done) + ")");
             }
             if (done == 0)
                 return -1;
@@ -500,8 +501,11 @@ int64_t File::seek(const int64_t offset, const SeekMethod whence) const
         sWhence = SEEK_END;
         break;
     }
-    m_pos = offset;
-    return lseek(to_fd(m_impl), offset, sWhence);
+    // the place the system names, as on Windows: an offset from the current place or the end is not the place itself
+    const int64_t place = lseek(to_fd(m_impl), offset, sWhence);
+    if (place >= 0)
+        m_pos = place;
+    return place;
 }
 
 bool File::truncate(const uint64_t newFileSize) const

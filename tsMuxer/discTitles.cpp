@@ -8,6 +8,7 @@
 #include <fs/directory.h>
 #include <fs/discImage.h>
 #include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@ struct Playlist
     size_t unbrokenJoins = 0;  // play items joined to the one before without a pause (connection 5 or 6)
     std::string streams;       // the streams it offers: type, PID and language of each
     std::string marks;         // its chapter marks: play item and time of each
+    std::string unread;        // why the system refused to read it
 };
 
 bool isFolder(const std::string& path)
@@ -134,9 +136,13 @@ Playlist readPlaylist(const std::string& path, const std::string& name)
     p.title.name = name;
     MPLSParser parser;
     parser.m_quietSkips = true;
+    const failedReads::Caught refused;
     if (!parser.parse(path.c_str()))
     {
         p.title.note = "it cannot be read";
+        p.unread = refused.reason();
+        if (File file; p.unread.empty() && !file.open(path.c_str(), File::ofRead | File::ofOpenExisting))
+            p.unread = "cannot open " + path;  // it is in the folder's list
         return p;
     }
     for (size_t i = 0; i < parser.m_playItems.size(); ++i)
@@ -268,6 +274,7 @@ struct ClipPicture
 ClipPicture readClipPicture(const std::string& fileName, const int pid)
 {
     ClipPicture picture;
+    const failedReads::Aside look;  // for a label only
     File file;
     if (fileName.empty() || !file.open(fileName.c_str(), File::ofRead))
         return picture;
@@ -462,8 +469,16 @@ DiscTitles listDiscTitles(const std::string& root, const double minSeconds, cons
     std::sort(names.begin(), names.end(),
               [](const std::string& a, const std::string& b) { return strToUpperCase(a) < strToUpperCase(b); });
 
+    // ** ONE PLAYLIST THE SYSTEM CANNOT READ DOES NOT FAIL THE DISC. ** It is left out with its reason, the others are
+    // listed, and a listing ends well with a warning that names it
     std::vector<Playlist> lists;
-    for (const auto& name : names) lists.push_back(readPlaylist(dir + name, name));
+    for (const auto& name : names)
+    {
+        lists.push_back(readPlaylist(dir + name, name));
+        if (result.unread.empty())
+            result.unread = lists.back().unread;
+    }
+    failedReads::skip(result.unread);
 
     // 1. Playlists that are no title, each with the reason: unreadable, one clip repeated, many short pieces
     std::vector<Playlist*> left;
@@ -941,7 +956,7 @@ void addPictureLabels(DiscTitles& t, const std::string& root)
 }
 
 std::string discTitlePlaylist(const std::string& discPath, const std::string& title, const double minSeconds,
-                              const bool all)
+                              const bool all, const bool forListing)
 {
     const std::string root = blurayDiscRoot(discPath);
     if (root.empty())
@@ -954,6 +969,13 @@ std::string discTitlePlaylist(const std::string& discPath, const std::string& ti
     if (it == known.end())
         it = known.emplace(key, listDiscTitles(root, minSeconds, all)).first;
     const DiscTitles& t = it->second;
+    const auto noteUnread = [&t]
+    {
+        if (!t.unread.empty())
+            failedReads::note(t.unread);
+    };
+    if (!forListing || t.titles.empty())
+        noteUnread();
     if (t.titles.empty())
         throw std::runtime_error(discPath +
                                  " has no title: every playlist is left out. List the disc to see why, and "
@@ -971,8 +993,11 @@ std::string discTitlePlaylist(const std::string& discPath, const std::string& ti
     const std::string digits = title.find_first_not_of("0123456789") == std::string::npos ? title : "";
     const int n = digits.empty() || digits.size() > 4 ? 0 : std::stoi(digits);
     if (n < 1 || n > static_cast<int>(t.titles.size()))
+    {
+        noteUnread();
         throw UsageError("title=" + title + " is not a title of " + discPath + ", which has " +
                          std::to_string(t.titles.size()) + (t.titles.size() == 1 ? " title" : " titles") +
                          ": give a number from 1 to " + std::to_string(t.titles.size()) + ", or main");
+    }
     return t.titles[n - 1].playlist;
 }

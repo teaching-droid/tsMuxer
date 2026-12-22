@@ -1182,7 +1182,7 @@ bool CLPIParser::parse(const char* fileName)
     if (fileSize < 0 || fileSize > 64 * 1024 * 1024)
         return false;
     const auto buffer = new uint8_t[static_cast<size_t>(fileSize)];
-    if (!file.read(buffer, static_cast<uint32_t>(fileSize)))
+    if (file.read(buffer, static_cast<uint32_t>(fileSize)) != fileSize)
     {
         delete[] buffer;
         return false;
@@ -1496,7 +1496,7 @@ bool MPLSParser::parse(const char* fileName)
     if (fileSize < 0 || fileSize > 64 * 1024 * 1024)
         return false;
     const auto buffer = new uint8_t[static_cast<size_t>(fileSize)];
-    if (!file.read(buffer, static_cast<uint32_t>(fileSize)))
+    if (file.read(buffer, static_cast<uint32_t>(fileSize)) != fileSize)
     {
         delete[] buffer;
         return false;

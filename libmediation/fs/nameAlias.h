@@ -62,7 +62,24 @@ class Aside
    private:
     const bool m_keep;
 };
+// While one is there, the reads of this thread that fail are told to it alone: for a part that can be left out by
+// itself
+class Caught
+{
+   public:
+    Caught();
+    ~Caught();
+    Caught(const Caught&) = delete;
+    Caught& operator=(const Caught&) = delete;
+    [[nodiscard]] const std::string& reason() const { return m_reason; }  // of the first one; empty when none failed
+
+   private:
+    friend void note(const std::string& reason);
+    mutable std::string m_reason;  // (note tells it to one that is const for its owner)
+    Caught* const m_before;
+};
 std::string takeSkipped();  // the reason of the first one not noted, or nothing; it is forgotten
+void skip(const std::string& reason);  // notes it as one that an Aside met; an empty one is none
 void note(const std::string& reason);
 bool any();
 std::string reason();  // of the first one

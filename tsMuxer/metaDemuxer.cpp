@@ -4251,9 +4251,10 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         const std::string ext = strToUpperCase(extractFileExt(first));
         if ((ext == "VOB" || ext == "MPG" || ext == "MPEG" || ext == "EVO") && dvdSubtitleIdx(first).empty())
             LTRACE(LT_WARN, 2,
-                   "Warning: track " << pid << " of " << first
-                                     << " is DVD subtitles, which take their colours from the IFO file of the "
-                                        "title set. None is next to the file, so they are drawn in grey.");
+                   "Warning: track "
+                       << pid << " of " << first
+                       << " is DVD subtitles, which take their colours from the IFO file of the "
+                          "title set. None that can be read is next to the file, so they are drawn in grey.");
     }
     // ** A MATROSKA OUTPUT KEEPS A SUBTITLE IN THE FORM ITS MATROSKA SOURCE HAS IT. ** The listing gives ASS, SSA and
     // WebVTT as SRT and VobSub and DVB as PGS, because every other output needs them that way, and the meta line says

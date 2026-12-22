@@ -66,6 +66,7 @@ struct DiscTitles
     std::vector<std::string> shortOnes;  // the playlists under the minimum length, by name
     double minSeconds = 120;
     bool minApplied = true;  // false when no playlist is that long: the shorter ones are the titles then
+    std::string unread;      // why the first playlist that could not be read was refused by the system; else empty
     // The title title=main takes: 1, or where title 1 misses clips, the first version of it that has them all; 0 when
     // there is none (title=main stops then)
     int mainChoice = 1;
@@ -101,7 +102,9 @@ void discTitlesToJson(const DiscTitles& t, jsonListing::Value& doc);
 
 // The playlist of title=<number> or title=main of a disc folder or image. Throws with the reason when there is none.
 // minSeconds and all: the listing the number counts in (--show-title after --min-title-length or --all-playlists).
+// forListing: only the title's tracks are listed. Any other job ends with an error where the system refused to read a
+// playlist (failedReads): with that one the number, or main, could name another title.
 std::string discTitlePlaylist(const std::string& discPath, const std::string& title, double minSeconds = 120,
-                              bool all = false);
+                              bool all = false, bool forListing = false);
 
 #endif  // DISC_TITLES_H_

@@ -9,6 +9,7 @@
 #include <fs/directory.h>
 #include <fs/discImage.h>
 #include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <fs/systemlog.h>
 
 #include <algorithm>
@@ -42,7 +43,8 @@ Bytes readFile(const std::string& path, const size_t limit)
     size_t done = 0;
     while (done < data.size())
     {
-        const int r = file.read(data.data() + done, static_cast<uint32_t>(data.size() - done));
+        // sector by sector: a read across a bad spot can be refused whole, with the good bytes before it
+        const int r = file.read(data.data() + done, static_cast<uint32_t>((std::min)(data.size() - done, SECTOR)));
         if (r <= 0)
             break;
         done += static_cast<size_t>(r);
@@ -192,6 +194,7 @@ struct TitleSet
     std::vector<Pgc> pgcs;
     std::vector<std::vector<std::pair<int, int>>> chapters;  // per title of the set: (program chain, program)
     uint64_t vobSectors = 0;                                 // of VTS_nn_1.VOB to VTS_nn_9.VOB together
+    std::string unread;  // why the system refused to read its IFO file and the copy, wholly or in part; else empty
     bool encrypted = false;
 };
 
@@ -311,18 +314,140 @@ std::string withoutEndSeparators(std::string s)
     return s;
 }
 
-// The IFO file, or its backup copy when the file is not there or not readable as one
+// Whether the file is there, also where it cannot be opened, and its size
+bool isThere(const std::string& path, uint64_t& size)
+{
+    if (discImage::split(path, nullptr, nullptr))
+    {
+        size = getFileSize(path);
+        return fileExists(path);
+    }
+    std::error_code ec;
+    const auto name = filesystemName(path);
+    if (std::filesystem::is_directory(name, ec))
+        return false;
+    const auto found = std::filesystem::file_size(name, ec);
+    size = ec ? 0 : found;
+    return !ec || fileExists(path);
+}
+
+// Whether the sectors of a file from one on that the system still reads are the same in its copy
+bool restAgrees(const std::string& path, const Bytes& copy, const size_t from)
+{
+    const failedReads::Caught look;
+    File file;
+    if (!file.open(path.c_str(), File::ofRead | File::ofOpenExisting))
+        return true;
+    // (each refused one can take a drive seconds, and a disc is refused in blocks of 16: two in a row, and it goes on
+    // behind such a block, with the last sector in any case, and back from there to the first one refused, so only
+    // between two bad places less than a block apart some are not asked; where 8 were refused nothing more is known)
+    constexpr size_t BLOCK = 16;
+    const size_t last = copy.empty() ? 0 : (copy.size() - 1) / SECTOR;
+    Bytes sector(SECTOR);
+    int refused = 0;
+    enum class Found
+    {
+        Same,
+        Other,
+        Refused
+    };
+    const auto ask = [&](const size_t number)
+    {
+        const size_t begin = number * SECTOR;
+        const auto wanted = static_cast<uint32_t>((std::min)(SECTOR, copy.size() - begin));
+        const int r = file.seek(static_cast<int64_t>(begin)) < 0 ? -1 : file.read(sector.data(), wanted);
+        if (r <= 0)
+        {
+            ++refused;
+            return Found::Refused;
+        }
+        return std::equal(sector.begin(), sector.begin() + r, copy.begin() + static_cast<std::ptrdiff_t>(begin))
+                   ? Found::Same
+                   : Found::Other;
+    };
+    int inRow = 1;       // the one before this place
+    size_t skipped = 0;  // so many before this place were not asked
+    for (size_t at = from; at <= last && !copy.empty();)
+    {
+        const Found found = ask(at);
+        if (found == Found::Other)
+            return false;
+        for (size_t back = 1; found == Found::Same && back <= skipped; ++back)
+        {
+            const Found before = ask(at - back);
+            if (before == Found::Other)
+                return false;
+            if (before == Found::Refused)
+                break;
+        }
+        if (refused >= 8)
+            return false;
+        inRow = found == Found::Same ? 0 : inRow + 1;
+        skipped = 0;
+        if (inRow == 2 && at < last)
+        {
+            const size_t next = (std::min)(at + BLOCK - 1, last);
+            skipped = next - at - 1;
+            inRow = 0;
+            at = next;
+        }
+        else
+            ++at;
+    }
+    return true;
+}
+
+// The IFO file, or its backup copy when the file is not there or not readable as one. Of a file the system refuses,
+// wholly or in part, the copy is taken as good where it is as long and the same wherever both were read (restAgrees).
+// In any other case the refused read is noted (failedReads), and the part that was read is taken, or the copy where it
+// goes on from it.
 Bytes ifo(const std::string& videoTs, const std::string& stem, const char* magic)
 {
+    Bytes part;           // the longest one read so far, with the right first bytes
+    Bytes before;         // what was read of a file the system refused,
+    uint64_t length = 0;  // how long that file is,
+    std::string refused;  // and why
+    std::string refusedPath;
+    const auto goesOn = [](const Bytes& d, const Bytes& from)
+    { return d.size() >= from.size() && std::equal(from.begin(), from.end(), d.begin()); };
     for (const char* ext : {".IFO", ".BUP"})
     {
         const std::string path = videoTs + "/" + stem + ext;
-        if (!fileExists(path))
+        uint64_t size = 0;
+        if (!isThere(path, size))
             continue;
-        Bytes d = readFile(path, 16u << 20);
-        if (d.size() >= 12 && std::string(d.begin(), d.begin() + 12) == magic)
+        const failedReads::Caught here;
+        Bytes d;
+        std::string why;
+        try
+        {
+            d = readFile(path, 16u << 20);
+            why = here.reason();
+        }
+        catch (const std::exception& e)
+        {
+            why = here.reason().empty() ? e.what() : here.reason();  // it is there and cannot be opened
+        }
+        const bool first = refused.empty();
+        if (first && !why.empty())
+        {
+            refused = why;
+            refusedPath = path;
+            before = d;
+            length = size;
+        }
+        if (d.size() < 12 || std::string(d.begin(), d.begin() + 12) != magic)
+            continue;
+        if (why.empty() && (first || (d.size() == length && goesOn(d, before) &&
+                                      restAgrees(refusedPath, d, before.size() / SECTOR + 1))))
             return d;
+        if (part.empty() || goesOn(d, part))
+            part = std::move(d);
     }
+    if (!refused.empty())
+        failedReads::note(refused);
+    if (!part.empty())
+        return part;
     throw std::runtime_error(stem + ".IFO cannot be read, nor its copy " + stem + ".BUP");
 }
 
@@ -385,27 +510,43 @@ DvdTitles listDvdTitles(const std::string& videoTs, const double minSeconds, con
         char stem[16];
         snprintf(stem, sizeof stem, "VTS_%02d_0", n);
         TitleSet s;
-        try
         {
-            s = readSet(ifo(videoTs, stem, "DVDVIDEO-VTS"), n);
+            const failedReads::Caught refused;
+            try
+            {
+                s = readSet(ifo(videoTs, stem, "DVDVIDEO-VTS"), n);
+            }
+            catch (const std::exception&)
+            {
+                // a title set that cannot be read gives no titles; the others are listed
+            }
+            s.unread = refused.reason();
+            if (result.unread.empty())
+                result.unread = s.unread;
         }
-        catch (const std::exception&)
-        {
-            // a title set that cannot be read gives no titles; the others are listed
-        }
+        const failedReads::Aside look;  // the VOB files only for what the listing says of them
         for (int k = 1; k <= 9; ++k)
         {
             char vob[16];
             snprintf(vob, sizeof vob, "VTS_%02d_%d.VOB", n, k);
             const std::string path = videoTs + "/" + vob;
-            if (!fileExists(path))
+            uint64_t size = 0;
+            if (!isThere(path, size))
                 break;
-            s.vobSectors += getFileSize(path) / SECTOR;
+            s.vobSectors += size / SECTOR;
             if (k == 1)
-                s.encrypted = encryptedVob(readFile(path, 2u << 20));
+                try
+                {
+                    s.encrypted = encryptedVob(readFile(path, 2u << 20));
+                }
+                catch (const std::exception& e)
+                {
+                    failedReads::skip(e.what());  // it cannot be opened: the listing goes on, with a warning
+                }
         }
         sets.push_back(std::move(s));
     }
+    failedReads::skip(result.unread);
 
     // TT_SRPT: each title names its title set and its title in that set; its chapters name the program chains
     std::vector<DvdTitle> titles;
@@ -422,6 +563,7 @@ DvdTitles listDvdTitles(const std::string& videoTs, const double minSeconds, con
         if (t.titleSet < 1 || t.titleSet > setCount)
             continue;
         const TitleSet& s = sets[static_cast<size_t>(t.titleSet - 1)];
+        t.unread = s.unread;
         if (setTitle < 1 || static_cast<size_t>(setTitle) > s.chapters.size())
         {
             t.note = "its title set has no chapter list for it";
@@ -861,9 +1003,10 @@ std::vector<Vob> titleSetVobs(const std::string& videoTs, const int set)
         char name[16];
         snprintf(name, sizeof name, "VTS_%02d_%d.VOB", set, k);
         const std::string path = videoTs + "/" + name;
-        if (!fileExists(path))
+        uint64_t size = 0;
+        if (!isThere(path, size))
             break;
-        const uint64_t sectors = getFileSize(path) / SECTOR;
+        const uint64_t sectors = size / SECTOR;
         vobs.push_back({path, first, sectors});
         first += sectors;
     }
@@ -943,10 +1086,17 @@ bool anglePieces(const std::vector<Vob>& vobs, const DvdCell& cell, std::vector<
 std::string dvdTitleSource(const std::string& videoTs, const std::string& title,
                            std::vector<std::pair<int, std::string>>* languages, std::vector<double>* chapters,
                            const bool discNumber, const double minSeconds, const bool all, int* discTitle,
-                           const int angle)
+                           const int angle, const bool forListing)
 {
     // By the disc's own number every title of the disc can be named, the short and the left out ones too
     const DvdTitles list = listDvdTitles(videoTs, minSeconds, all || discNumber);
+    const auto noteUnread = [&list]
+    {
+        if (!list.unread.empty())
+            failedReads::note(list.unread);
+    };
+    if (list.titles.empty() || (!forListing && !discNumber))
+        noteUnread();
     if (list.titles.empty())
         throw std::runtime_error(videoTs + " has no title to mux: every title is left out. List the disc to see why");
     const DvdTitle* t = nullptr;
@@ -959,8 +1109,11 @@ std::string dvdTitleSource(const std::string& videoTs, const std::string& title,
             if (candidate.discTitle == n)
                 t = &candidate;
         if (!t)
+        {
+            noteUnread();
             throw UsageError("dvd-title=" + title + " is not a title of " + videoTs +
                              ": give the number of the DVD title as the listing shows it");
+        }
     }
     else if (strToLowerCase(title) == "main")
     {
@@ -974,11 +1127,16 @@ std::string dvdTitleSource(const std::string& videoTs, const std::string& title,
             !title.empty() && title.size() <= 4 && title.find_first_not_of("0123456789") == std::string::npos;
         const int n = digits ? std::stoi(title) : 0;
         if (n < 1 || n > static_cast<int>(list.titles.size()))
+        {
+            noteUnread();
             throw UsageError("title=" + title + " is not a title of " + videoTs + ", which has " +
                              std::to_string(list.titles.size()) + (list.titles.size() == 1 ? " title" : " titles") +
                              ": give a number from 1 to " + std::to_string(list.titles.size()) + ", or main");
+        }
         t = &list.titles[static_cast<size_t>(n - 1)];
     }
+    if (!t->unread.empty())
+        failedReads::note(t->unread);  // the title can be longer than what is read of it
     if (t->encrypted)
         throw std::runtime_error("DVD title " + std::to_string(t->discTitle) + " of " + videoTs +
                                  " is still encrypted, and tsMuxeR cannot read it");
@@ -1022,6 +1180,9 @@ std::string dvdTitleSource(const std::string& videoTs, const std::string& title,
         discImage::addVirtualFile(name, runs[k]);
         source += (source.empty() ? "\"" : "+\"") + name + "\"";
     }
+    if (source.empty())
+        throw std::runtime_error("DVD title " + std::to_string(t->discTitle) + " of " + videoTs +
+                                 " cannot be read: " + (t->note.empty() ? "none of its cells is there" : t->note));
     if (languages)
     {
         for (const auto& a : t->audio)
@@ -1098,7 +1259,11 @@ const SubtitleInfo& subtitleInfo(const std::string& vobPath)
                     {
                         info.idx = idxText(t.pictureWidth, t.pictureHeight, t.palette);
                         info.tracks = t.subpictureTracks;
+                        if (!t.unread.empty())
+                            failedReads::note(t.unread);
                     }
+            if (info.idx.empty() && !titles.unread.empty())
+                failedReads::note(titles.unread);
         }
         else if (sscanf(strToUpperCase(name).c_str(), "VTS_%d_%d.%3s", &set, &k, ext) == 3 && set >= 1 && set <= 99)
         {

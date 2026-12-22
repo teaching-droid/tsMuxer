@@ -3,8 +3,11 @@
 #ifndef MEMORY_MATROSKA_H_
 #define MEMORY_MATROSKA_H_
 
+#include <fs/file.h>
+#include <fs/nameAlias.h>
 #include <types/types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -90,6 +93,37 @@ inline std::filesystem::path sourcePath(const std::string& utf8)
     const std::string& p = utf8;
 #endif
     return {std::u8string(p.begin(), p.end())};
+}
+
+// Appends the bytes of a source to data, to its end or to a read the system refuses, which is noted with the file and
+// the byte (failedReads). cutShort: it ended before the end of the file. False when the file cannot be opened.
+template <typename Data>
+bool readSource(const std::string& name, Data& data, bool* cutShort = nullptr)
+{
+    if (std::error_code none; std::filesystem::is_directory(sourcePath(name), none))
+        return false;
+    File file;
+    if (!file.open(name.c_str(), File::ofRead))
+        return false;
+    // (small ones: Windows refuses a block with a bad spot whole, and what lies before the spot is lost with it)
+    constexpr uint32_t BLOCK = 4 * 1024;
+    const int64_t size = file.size();
+    size_t done = data.size();
+    const size_t start = done;
+    if (size > 0)
+        data.reserve(start + static_cast<size_t>(size) + BLOCK);
+    for (int got = 1; got > 0 && !file.readFailed(); done += static_cast<size_t>((std::max)(got, 0)))
+    {
+        data.resize(done + BLOCK);
+        got = file.read(data.data() + done, BLOCK);
+    }
+    data.resize(done);
+    if (cutShort != nullptr)
+        *cutShort = file.readFailed() || static_cast<int64_t>(done - start) < size;
+    if (static_cast<int64_t>(done - start) < size && !file.readFailed())
+        failedReads::note(name + ": the system gave " + std::to_string(done - start) + " bytes of " +
+                          std::to_string(size));
+    return true;
 }
 }  // namespace memoryMatroska
 

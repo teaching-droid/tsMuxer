@@ -80,6 +80,7 @@ ReadNames& readNames()
 thread_local int paused = 0;
 thread_local int aside = 0;  // failedReads::Aside
 thread_local int unkept = 0;
+thread_local failedReads::Caught* caught = nullptr;
 }  // namespace
 
 namespace readFiles
@@ -129,6 +130,16 @@ Aside::~Aside()
         --unkept;
 }
 
+Caught::Caught() : m_before(std::exchange(caught, this)) {}
+Caught::~Caught() { caught = m_before; }
+
+void skip(const std::string& reason)
+{
+    const Aside look;
+    if (!reason.empty())
+        note(reason);
+}
+
 std::string takeSkipped()
 {
     ReadNames& read = readNames();
@@ -138,6 +149,12 @@ std::string takeSkipped()
 
 void note(const std::string& reason)
 {
+    if (caught)
+    {
+        if (caught->m_reason.empty())
+            caught->m_reason = reason;
+        return;
+    }
     ReadNames& read = readNames();
     const std::lock_guard<std::mutex> guard(read.lock);
     if (paused > 0 || aside > 0)
