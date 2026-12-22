@@ -1896,7 +1896,7 @@ void SimplePacketizerReader::applyTimeJumps()
             m_markBaseSet = false;  // the clock was placed anew: the next mark measures the difference again
             mark = hole = video = pictureLoss = false;
             kind = 0;
-            m_movePending = m_pictureLossPending = false;
+            m_movePending = m_pictureLossPending = m_earlierWaits = false;
             m_signCount = 0;
         }
         m_timeJumps.pop_front();
@@ -1954,7 +1954,8 @@ void SimplePacketizerReader::applyTimeJumps()
 // the count after its last one; the sound keeps the recent outcomes, and takes, once one reaches the top of its range,
 // every one that meets its range, their moves and times lost summed.
 void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t move, const int64_t lostTime,
-                                                const int pid, const int64_t fromCount, const int64_t lostCount)
+                                                const int pid, const int64_t fromCount, const int64_t lostCount,
+                                                const std::vector<ClosedAt>& closed, const std::vector<int64_t>& times)
 {
     // an outcome below every range still to come is of no use any more (the counts only grow)
     int64_t floor = m_markPictureCount;
@@ -1962,8 +1963,16 @@ void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t
         floor = (std::min)(floor, m_signFrom);
     if (m_movePending && m_pendingPicture)
         floor = (std::min)(floor, m_pendingPictureFrom);
-    while (!m_pictureOutcomes.empty() && m_pictureOutcomes.front().toCount <= floor) m_pictureOutcomes.pop_front();
-    PictureOutcome outcome{onTime, static_cast<double>(move), static_cast<double>(lostTime), pid, fromCount, lostCount};
+    if (m_earlierWaits)
+        floor = (std::min)(floor, m_earlierStep.from);
+    while (!m_pictureOutcomes.empty() && m_pictureOutcomes.front().toCount <= floor)
+    {
+        keepClosed(m_pictureOutcomes.front());
+        m_pictureOutcomes.pop_front();
+    }
+    PictureOutcome outcome{
+        onTime,  static_cast<double>(move), static_cast<double>(lostTime), pid, fromCount, lostCount, closed, times,
+        m_curPts};
     // ** AND A WAITING SOUND KEEPS ITS OWN OUTCOME. ** The list held 16 and dropped the oldest beyond: a sound that
     // waited without its PES agreeing while 16 more losses of the picture ended lost the outcome of its own loss, and
     // came early by it to the end. At PICTURE_OUTCOMES the two newest are merged into one instead (of the same
@@ -1973,6 +1982,8 @@ void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t
     if (m_pictureOutcomes.size() >= PICTURE_OUTCOMES && m_pictureOutcomes.back().pid == pid)
     {
         const PictureOutcome last = m_pictureOutcomes.back();
+        std::vector<ClosedAt> allClosed = last.closed;
+        allClosed.insert(allClosed.end(), closed.begin(), closed.end());
         m_pictureOutcomes.pop_back();
         const auto part = [](const PictureOutcome& o, double& sumMove, double& sumLost, bool& told)
         {
@@ -1992,11 +2003,15 @@ void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t
                                  told ? sumLost : -1.0,
                                  pid,
                                  (std::min)(last.fromCount, outcome.fromCount),
-                                 (std::max)(last.toCount, outcome.toCount)};
+                                 (std::max)(last.toCount, outcome.toCount),
+                                 allClosed,
+                                 {},
+                                 m_curPts};
     }
     else if (m_pictureOutcomes.size() >= PICTURE_OUTCOMES)
         m_pictureOutcomes.pop_front();  // (an outcome of another picture: none of this sound's)
     m_pictureOutcomes.push_back(outcome);
+    settleEarlierStep();
     // the sound waits for these outcomes, and the PES after the loss agreed already: the move comes now (the last PES
     // of the sound may lie before the picture's key picture)
     if (pictureOutcomeIn())
@@ -2005,6 +2020,38 @@ void SimplePacketizerReader::notePictureLossEnd(const bool onTime, const int64_t
         if (step > 0.0)
             moveClock(step);
     }
+}
+
+// ** A PAUSE CLOSED AT AN EARLIER LOSS IS NONE THE SOUND GOES ON AFTER AT A LATER ONE. ** The pauses the picture closed
+// with the sound (LossPauses) were known to the sound with the outcome of their loss only. Where the picture lost
+// packets again right after such a pause, and the sound, later in the file than the picture, reached the pause only
+// behind that second loss, the first outcome was gone, and the step of its PES times over the pause was taken for sound
+// lost with the pictures: it went on at its own time, and came late by the pause to the end. They are kept now until
+// the PES times of the sound have passed them, for three seconds of the sound at most. (Those of a loss that ended long
+// ago lie behind the sound: a later pause as long as one of them, that picture and sound both kept, was closed in the
+// sound alone, and the picture came late by it, to the end.)
+void SimplePacketizerReader::keepClosed(const PictureOutcome& outcome)
+{
+    if (m_curPts - outcome.at > 10.0 * INTERNAL_PTS_FREQ)
+        return;
+    for (const ClosedAt& pause : outcome.closed)
+    {
+        // (passed already: one of the recent measures stands higher by it than one before)
+        bool passed = false;
+        for (size_t after = 1; after < m_markRecent.size() && !passed; ++after)
+            for (size_t before = 0; before < after && !passed; ++before)
+                passed = asLongAs((m_markRecent[after] - m_markRecent[before]) * m_stretch, pause.length);
+        if (!passed)
+            m_closedEarlier.push_back({outcome.pid, pause, m_curPts});
+    }
+    while (m_closedEarlier.size() > PICTURE_OUTCOMES) m_closedEarlier.pop_front();
+}
+
+// A step of the PES times of the sound (at the speed of the output) and a pause: they are known to a frame
+bool SimplePacketizerReader::asLongAs(const double step, const int64_t pause) const
+{
+    const double off = (std::max)(2.0 * m_halfFrameLen * m_stretch, INTERNAL_PTS_FREQ / 20.0);
+    return std::abs(step - static_cast<double>(pause)) <= off;
 }
 
 bool SimplePacketizerReader::movableStep(const double step) const
@@ -2028,6 +2075,7 @@ double SimplePacketizerReader::pictureStep()
     m_movePending = false;
     // the outcomes of the losses in the sound's range, taken out with those before them
     std::vector<PictureOutcome> in;
+    std::vector<PictureOutcome> before;
     for (auto it = m_pictureOutcomes.begin(); it != m_pictureOutcomes.end();)
     {
         if (it->pid != m_pendingPicturePid || it->fromCount >= m_pendingPictureCount)
@@ -2035,9 +2083,12 @@ double SimplePacketizerReader::pictureStep()
             ++it;
             continue;
         }
-        if (it->toCount > m_pendingPictureFrom)
-            in.push_back(*it);
-        it = m_pictureOutcomes.erase(it);
+        (it->toCount > m_pendingPictureFrom ? in : before).push_back(*it);
+        // (the outcome of several losses up to one key picture is that of a later step of the sound as well)
+        if (it->toCount > m_pendingPictureCount)
+            ++it;
+        else
+            it = m_pictureOutcomes.erase(it);
     }
     // the step at the PES after the loss (the PES times may wander against the frames while it waits),
     // against the highest recent stand, and the one of that and the two last measures that lies between the
@@ -2050,6 +2101,162 @@ double SimplePacketizerReader::pictureStep()
     // lost with any run of them in a row (a loss of the picture's packets alone takes nothing of the sound): the
     // moves and times lost of a run are summed. A picture that keeps its count after its losses keeps the sound with
     // it: an outcome so adds nothing, and a run of such outcomes alone moves nothing.
+    // (and a step as long as a pause that the picture closed there with the sound, or as several in a row, is that
+    // pause: LossPauses; those of a loss of the picture that ended since count too, as a PES can hold the sound up to
+    // there)
+    for (const PictureOutcome& outcome : before) keepClosed(outcome);
+    while (!m_closedEarlier.empty() && m_curPts - m_closedEarlier.front().at > 3.0 * INTERNAL_PTS_FREQ)
+        m_closedEarlier.pop_front();
+    std::vector<ClosedAt> closed;
+    for (const ClosedEarlier& earlier : m_closedEarlier)
+        if (earlier.pid == m_pendingPicturePid)
+            closed.push_back(earlier.pause);
+    // (each once: an outcome that is taken for a second step has left its pauses among those already)
+    for (const PictureOutcome& outcome : in)
+        for (const ClosedAt& pause : outcome.closed)
+            if (pause.end == INT64_MIN ||
+                std::none_of(closed.begin(), closed.end(), [&](const ClosedAt& other)
+                             { return other.end == pause.end && other.length == pause.length; }))
+                closed.push_back(pause);
+    for (const PictureOutcome& outcome : m_pictureOutcomes)
+        if (outcome.pid == m_pendingPicturePid && outcome.fromCount >= m_pendingPictureCount)
+            closed.insert(closed.end(), outcome.closed.begin(), outcome.closed.end());
+    // (of two pauses as long as each other close to each other, the sound can have passed the first: one that ended
+    // longer ago than it lasted, and than two PES of the sound last (the step shows at the PES after the pause, or at
+    // the one after that), is none of this step, nor is one that is still to come. A time further off is one on another
+    // clock.)
+    const double pesLen = 2.0 * (std::max)(m_pesLen[0], m_pesLen[1]);
+    double stepTo = m_pendingTo;
+    const auto longAgo = [&](const int64_t end, const int64_t length, const double more = 0.0)
+    {
+        if (end == INT64_MIN)
+            return false;
+        const double since = std::abs(stepTo - PTS_CONST_OFFSET - static_cast<double>(end) * INTERNAL_PTS_FREQ / 1e9);
+        return since > (std::max)((std::max)(static_cast<double>(length), pesLen), 0.5 * INTERNAL_PTS_FREQ) + more &&
+               since < 30.0 * INTERNAL_PTS_FREQ;
+    };
+    bool passed = false;
+    const auto asClosed = [&](const double scaled)
+    {
+        for (size_t first = 0; first < closed.size(); ++first)
+        {
+            int64_t run = 0;
+            for (size_t last = first; last < closed.size(); ++last)
+                if (run += closed[last].length; asLongAs(scaled, run) && !longAgo(closed[last].end, run))
+                    return true;
+        }
+        return false;
+    };
+    const auto isClosed = [&](const double scaled)
+    {
+        if (!asClosed(scaled))
+            return false;
+        // (this step passes them: a later one is another one's)
+        m_closedEarlier.clear();
+        passed = true;
+        return true;
+    };
+    const auto take = [&](const double step)
+    {
+        if (!passed)
+            for (const PictureOutcome& outcome : in) keepClosed(outcome);
+        else if (step < 0.0)
+            m_markBase = m_pendingTo - m_pendingCur;  // (a loss of the sound right after it is measured from there)
+        return step;
+    };
+    // (whether a step is about as long as what the picture lost at some of those losses in a row)
+    const auto fits = [&](const double scaled)
+    {
+        for (const PictureOutcome& outcome : in)
+        {
+            if (!outcome.onTime)
+                continue;
+            if (std::abs(scaled - (std::max)(outcome.lostTime, outcome.move)) <= PICTURE_MOVE_OFF)
+                return true;
+            for (size_t first = 0; first < outcome.times.size(); ++first)
+            {
+                double run = 0.0;
+                for (size_t last = first; last < outcome.times.size(); ++last)
+                    if (run += static_cast<double>(outcome.times[last]); std::abs(scaled - run) <= PICTURE_MOVE_OFF)
+                        return true;
+            }
+        }
+        return false;
+    };
+    // (a step that is longer than the picture moved by just what it closed there: the sound goes on as the picture)
+    const double off = (std::max)(2.0 * m_halfFrameLen * m_stretch, INTERNAL_PTS_FREQ / 20.0);
+    double moved = 0.0;
+    for (const PictureOutcome& outcome : in) moved += outcome.move;
+    // (the pause can lie before any of the losses the step holds, and as long before the first one as no PES time was
+    // measured)
+    const auto inStep = [&](const ClosedAt& last, const int64_t run)
+    {
+        const double end = static_cast<double>(last.end) * INTERNAL_PTS_FREQ / 1e9 + PTS_CONST_OFFSET;
+        const double from =
+            m_pendingStands.empty() ? m_pendingSince : (std::min)(m_pendingSince, m_pendingStands.front().to);
+        return !longAgo(last.end, run, 0.5 * INTERNAL_PTS_FREQ) ||
+               (end >= from - 0.5 * INTERNAL_PTS_FREQ && end <= m_pendingTo);
+    };
+    // (what the picture moved by holds a few pictures lost too; the pauses that come nearest)
+    double nearest = 1e300;
+    double keptStep = -1.0;
+    if (!in.empty() && std::all_of(in.begin(), in.end(), [](const PictureOutcome& outcome) { return outcome.onTime; }))
+        for (const double base : {m_markBase, m_pendingAlt[0], m_pendingAlt[1]})
+        {
+            const double scaled = (m_pendingTo - base - m_pendingCur) * m_stretch;
+            for (size_t first = 0; scaled - moved > off && first < closed.size(); ++first)
+            {
+                int64_t run = 0;
+                for (size_t last = first; last < closed.size(); ++last)
+                {
+                    run += closed[last].length;
+                    const double more = scaled - static_cast<double>(run) - moved;
+                    if (more <= off && more >= -PICTURE_MOVE_OFF / 2.0 && std::abs(more) < nearest &&
+                        inStep(closed[last], run))
+                    {
+                        nearest = std::abs(more);
+                        keptStep = (scaled - static_cast<double>(run)) / m_stretch;
+                    }
+                }
+            }
+        }
+    if (nearest <= PICTURE_MOVE_OFF)
+    {
+        m_closedEarlier.clear();
+        passed = true;
+        return take(movableStep(keptStep) ? keptStep : -1.0);
+    }
+    // (a step over several losses whose parts, from loss to loss, are each a pause closed or one kept: those kept)
+    if (!m_pendingStands.empty())
+    {
+        std::vector<Stand> stands = m_pendingStands;
+        stands.push_back({m_pendingTo, m_pendingCur});
+        double base = m_markBase;
+        double kept = 0.0;
+        bool anyClosed = false;
+        bool all = true;
+        for (const Stand& stand : stands)
+        {
+            const double step = stand.to - base - stand.cur;
+            base = stand.to - stand.cur;
+            stepTo = stand.to;
+            if (std::abs(step) <= m_halfFrameLen)
+                continue;
+            if (movableStep(step) && asClosed(step * m_stretch))
+                anyClosed = true;
+            else if (movableStep(step) && fits(step * m_stretch))
+                kept += step;
+            else
+                all = false;
+        }
+        stepTo = m_pendingTo;
+        if (all && anyClosed && kept > 0.0)
+        {
+            m_closedEarlier.clear();
+            passed = true;
+            return take(kept);
+        }
+    }
     double best = -1.0;
     double bestNear = 0.0;
     for (size_t first = 0; first < in.size(); ++first)
@@ -2076,7 +2283,7 @@ double SimplePacketizerReader::pictureStep()
                 const double scaled = step * m_stretch;
                 const double off = scaled < lowRef ? lowRef - scaled : scaled > highRef ? scaled - highRef : 0.0;
                 const double near = std::abs(scaled - highRef);
-                if (movableStep(step) &&
+                if (movableStep(step) && !isClosed(scaled) &&
                     (byRef ? off <= PICTURE_MOVE_OFF && (best < 0.0 || near <= bestNear) : best < 0.0))
                 {
                     best = step;
@@ -2085,7 +2292,153 @@ double SimplePacketizerReader::pictureStep()
             }
         }
     }
-    return best;
+    if (best >= 0.0)
+        return take(best);
+    // ** SEVERAL LOSSES OF THE PICTURE UP TO ONE KEY PICTURE END AS ONE. ** The sound can have paused, or lost packets,
+    // at one of them alone, or at a few in a row: where the pictures of the others took more than PICTURE_MOVE_OFF, its
+    // step did not fit the time of them all, and it was closed though the picture went on at its own time (a pause of
+    // both with pictures lost at it, and more of them lost before the next key picture).
+    for (const PictureOutcome& outcome : in)
+        for (size_t first = 0; outcome.onTime && first < outcome.times.size(); ++first)
+        {
+            double run = 0.0;
+            for (size_t last = first; last < outcome.times.size(); ++last)
+            {
+                run += static_cast<double>(outcome.times[last]);
+                for (const double base : {m_markBase, m_pendingAlt[0], m_pendingAlt[1]})
+                {
+                    const double step = m_pendingTo - base - m_pendingCur;
+                    const double near = std::abs(step * m_stretch - run);
+                    if (movableStep(step) && !isClosed(step * m_stretch) && near <= PICTURE_MOVE_OFF &&
+                        (best < 0.0 || near <= bestNear))
+                    {
+                        best = step;
+                        bestNear = near;
+                    }
+                }
+            }
+        }
+    if (best >= 0.0 || passed)
+        return take(best);
+    // ** A STEP OVER TWO PAUSES CAN HOLD ONE THAT THE PICTURE CLOSED AND ONE THAT IT KEPT. ** With pictures lost at
+    // both before one key picture, the step holds both pauses (applyPesMark, signHere). It is as long as neither, so
+    // the sound closed both, and the picture came late by the one it kept, to the end. Each part, from loss to loss, is
+    // set against the pauses closed and the times of the pictures lost on its own now, and one that holds both, where
+    // the sound comes later in the file than the picture, by what is left of it without the pause closed.
+    const auto keptOf = [&](const double scaled)
+    {
+        if (isClosed(scaled))
+            return 0.0;
+        if (fits(scaled))
+            return scaled;
+        double kept = 0.0;
+        for (size_t first = 0; first < closed.size(); ++first)
+        {
+            int64_t run = 0;
+            for (size_t last = first; last < closed.size(); ++last)
+            {
+                run += closed[last].length;
+                if (const double rest = scaled - static_cast<double>(run);
+                    rest > kept && movableStep(rest / m_stretch) && fits(rest) && !longAgo(closed[last].end, run))
+                    kept = rest;
+            }
+        }
+        return kept;
+    };
+    std::vector<Stand> stands = m_pendingStands;
+    stands.push_back({m_pendingTo, m_pendingCur});
+    double sum = 0.0;
+    std::vector<double> bases{m_markBase, m_pendingAlt[0], m_pendingAlt[1]};
+    for (const Stand& stand : stands)
+    {
+        stepTo = stand.to;
+        for (const double base : bases)
+            if (const double step = stand.to - base - stand.cur; movableStep(step))
+                if (const double kept = keptOf(step * m_stretch); kept > 0.0)
+                {
+                    sum += kept / m_stretch;
+                    break;
+                }
+        bases.assign(1, stand.to - stand.cur);
+    }
+    return take(sum > 0.0 ? sum : best);
+}
+
+// ** A LOSS OF THE SOUND ITSELF WHILE A STEP WAITS FOR THE PICTURE. ** Where the PES times of the sound stepped at a
+// loss of the picture, the step waits for how that loss ended: it can be a pause that the picture closed. Where the
+// sound then lost data of its own before that was told, both steps were moved as one: the sound kept a pause that the
+// picture had closed, and the picture came early by it, to the end. The first step is judged on its own now, whenever
+// the end of the picture's loss is told (or 11 s later without it), and the loss of the sound is measured from after
+// it. So it is where the times begin anew while it waits, as at a second pause close behind the first: the step was
+// dropped there, the sound closed the first pause that the picture kept, and the picture came late by it, to the end.
+void SimplePacketizerReader::keepWaitingStep()
+{
+    m_earlierStep = {m_pendingTo,
+                     m_pendingCur,
+                     m_pendingLossCur,
+                     m_markBase,
+                     {m_pendingAlt[0], m_pendingAlt[1]},
+                     m_pendingPicturePid,
+                     m_pendingPictureFrom,
+                     m_pendingPictureCount,
+                     m_pendingStands,
+                     m_pendingSince};
+    m_earlierWaits = true;
+}
+
+void SimplePacketizerReader::settleEarlierStep()
+{
+    if (!m_earlierWaits)
+        return;
+    const WaitingStep& earlier = m_earlierStep;
+    if (m_curPts - earlier.lossCur <= 11.0 * INTERNAL_PTS_FREQ &&
+        std::none_of(m_pictureOutcomes.begin(), m_pictureOutcomes.end(), [&](const PictureOutcome& outcome)
+                     { return outcome.pid == earlier.pid && outcome.toCount >= earlier.count; }))
+        return;
+    m_earlierWaits = false;
+    const WaitingStep now{m_pendingTo,
+                          m_pendingCur,
+                          m_pendingLossCur,
+                          m_markBase,
+                          {m_pendingAlt[0], m_pendingAlt[1]},
+                          m_pendingPicturePid,
+                          m_pendingPictureFrom,
+                          m_pendingPictureCount,
+                          m_pendingStands,
+                          m_pendingSince};
+    const bool movePending = m_movePending;
+    const bool pendingPicture = m_pendingPicture;
+    const auto put = [this](const WaitingStep& step)
+    {
+        m_pendingTo = step.to;
+        m_pendingCur = step.cur;
+        m_pendingLossCur = step.lossCur;
+        m_markBase = step.base;
+        m_pendingAlt[0] = step.alt[0];
+        m_pendingAlt[1] = step.alt[1];
+        m_pendingPicturePid = step.pid;
+        m_pendingPictureFrom = step.from;
+        m_pendingPictureCount = step.count;
+        m_pendingStands = step.stands;
+        m_pendingSince = step.since;
+    };
+    put(earlier);
+    m_pendingPicture = true;
+    const double step = pictureStep();
+    if (step > 0.0)
+        moveClock(step);
+    put(now);
+    m_movePending = movePending;
+    m_pendingPicture = pendingPicture;
+    if (step <= 0.0)
+        return;
+    // (what was measured with the step is less by it now)
+    m_pendingCur += step;
+    m_pendingLossCur += step;
+    m_markBase -= step;
+    m_pendingAlt[0] -= step;
+    m_pendingAlt[1] -= step;
+    m_markRecent.assign(1, m_markBase);
 }
 
 void SimplePacketizerReader::moveClock(const double ahead)
@@ -2109,6 +2462,7 @@ void SimplePacketizerReader::moveClock(const double ahead)
                                    << " the sound goes on at its own time, "
                                    << std::llround(ahead * 1000.0 / INTERNAL_PTS_FREQ) << " ms later.");
     m_curPts += ahead;
+    m_lastMarkCur += ahead;
     m_markGap += ahead;
 }
 
@@ -2144,7 +2498,12 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
             m_rebasePending = true;
             return;
         }
+        if (!m_earlierWaits && m_markBaseSet && m_movePending && m_pendingPicture && m_pictureFollowed)
+            keepWaitingStep();
         m_markBase = to - m_curPts;
+        m_measuredTo[0] = m_measuredTo[1] = to;
+        m_lastMarkCur = m_curPts;
+        m_closedEarlier.clear();
         m_markRecent.assign(1, m_markBase);
         m_markBaseSet = true;
         m_rebasePending = m_holePending = m_movePending = m_pictureLossPending = m_pendingPicture = false;
@@ -2154,8 +2513,22 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
     }
     if (!firstOfPes)
         return;
+    m_pesLen[1] = m_pesLen[0];
+    m_pesLen[0] = (std::max)(m_curPts - m_lastMarkCur, 0.0);
+    m_lastMarkCur = m_curPts;
     const auto movable = [this](const double step) { return movableStep(step); };
+    settleEarlierStep();
     const bool ownLoss = lost > m_lostAtMark || m_holePending;
+    if (ownLoss && m_movePending && m_pendingPicture && m_pictureFollowed && !m_earlierWaits &&
+        (to - m_curPts) - (m_pendingTo - m_pendingCur) >= -m_halfFrameLen)
+    {
+        // (the times after the loss hold the step that waits: settleEarlierStep)
+        keepWaitingStep();
+        m_movePending = false;
+        m_markBase = m_pendingTo - m_pendingCur;
+        m_measuredTo[0] = m_measuredTo[1] = m_pendingTo;
+        m_markRecent.assign(1, m_markBase);
+    }
     // the picture's loss counts only where no loss of the track itself is known or waiting, and the PES times stand
     // higher than at the recent measures of the clock but the last (the step may be at the mark before, which
     // measured it)
@@ -2168,6 +2541,7 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
         m_pendingAlt[0] = m_markRecent.empty() ? m_markBase : m_markRecent.back();
         m_pendingAlt[1] = m_markRecent.size() > 1 ? m_markRecent[m_markRecent.size() - 2] : m_pendingAlt[0];
         m_markBase = topBefore;
+        m_pendingSince = m_measuredTo[1];
         if (m_markRecent.size() > 1)
             m_markRecent.pop_back();
     }
@@ -2188,6 +2562,8 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
             // PES after it confirms it
             if (signHere && (to - m_curPts) - (m_pendingTo - m_pendingCur) > m_halfFrameLen)
             {
+                if (m_pendingAgreed && m_pendingStands.size() < STANDS)
+                    m_pendingStands.push_back({m_pendingTo, m_pendingCur});
                 m_pendingTo = to;
                 m_pendingCur = m_curPts;
                 if (signPid != m_pendingPicturePid)
@@ -2270,7 +2646,16 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
     }
     if (!lossNow)
     {
+        // (a step over pauses closed earlier: they are passed)
+        while (!m_closedEarlier.empty() &&
+               ahead * m_stretch > static_cast<double>(m_closedEarlier.front().pause.length) / 2.0)
+        {
+            ahead -= static_cast<double>(m_closedEarlier.front().pause.length) / m_stretch;
+            m_closedEarlier.pop_front();
+        }
         m_markBase = to - m_curPts;
+        m_measuredTo[1] = m_measuredTo[0];
+        m_measuredTo[0] = to;
         noteMeasure();
         return;
     }
@@ -2286,6 +2671,7 @@ void SimplePacketizerReader::applyPesMark(const double to, const bool newClock, 
     if (inRange)
     {
         m_movePending = true;
+        m_pendingStands.clear();
         m_pendingVideo = false;
         m_pendingTo = to;
         m_pendingCur = m_pendingLossCur = m_curPts;
@@ -2717,6 +3103,12 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
         {
             m_joinSeen = true;
             m_joinBytes.erase(m_joinBytes.begin());
+            // (and a pause closed in the file before is none of this one: a pause as long in this file, that picture
+            // and sound both kept, was taken for it, and the picture came late by it, to the end)
+            for (PictureOutcome& outcome : m_pictureOutcomes)
+                if (outcome.toCount <= m_markPictureCount)
+                    outcome.closed.clear();
+            m_closedEarlier.clear();
         }
         if (const int freq = getFreq(); freq > 0)
         {

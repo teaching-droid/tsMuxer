@@ -3294,6 +3294,16 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
                 (picture.pid > 0 ? picture.pid * PES_MARK_PICTURE_PID +
                                        (std::min)(pictureLost, (INT64_C(1) << 27) - 1) * PES_MARK_PICTURE_COUNT
                                  : 0);
+            if (pictureSign)
+            {
+                const int64_t read =
+                    pictureBefore != m_videoLoss.end() ? pictureBefore->second.last.dts + (pictureInLoss ? 1 : 0) : 0;
+                if (!newClock)  // (else its reader measures anew, and closes the step)
+                    m_soundTimes.pictureLost(pid, pts, now.markPictureRead, read);
+                now.markPictureRead = read;
+            }
+            if (hole && !newClock && now.markPts != INT64_MIN && now.markPts < pts)
+                m_soundTimes.soundLost(pid, now.markPts, pts);
             m_soundJumps[pid].push_back(TimeJump{m_handedBytes[pid], (markPts - before.origin) * 100000 / 9,
                                                  (newClock ? PES_MARK_NEW_CLOCK
                                                   : hole   ? PES_MARK_HOLE
@@ -3454,9 +3464,16 @@ bool TSDemuxer::noteVideoLoss(const int pid, const int64_t pts, const int64_t dt
     if (video.last.byte >= 0 && (disc != video.disc || std::llabs(pts - video.last.pts) > 10 * 90000))
         m_soundJumps[pid].push_back(TimeJump{at, 0, MPEGStreamReader::LOSS_MARK_CLOCK, PES_MARK});
     bool marked = false;
+    video.pauses.add(now, dts,
+                     !damagedPes && (video.last.byte < 0 || (video.trusted && disc == video.disc &&
+                                                             std::llabs(pts - video.last.pts) <= 10 * 90000)),
+                     lost > video.lost);
     if (video.last.byte >= 0 && lost > video.lost && disc == video.disc &&
         std::llabs(pts - video.last.pts) <= 10 * 90000)
     {
+        const PesAt* first = std::find_if(std::begin(video.earlier), std::end(video.earlier),
+                                          [](const PesAt& pes) { return pes.byte >= 0; });
+        video.pauses.ask(first != std::end(video.earlier) ? first->byte : video.last.byte);
         markStep(pid, video.holes.runStep());
         // the PES before the loss, and the three before it: the reader measures how it stands against each
         for (const PesAt& pes : video.earlier)
@@ -3468,7 +3485,10 @@ bool TSDemuxer::noteVideoLoss(const int pid, const int64_t pts, const int64_t dt
         marked = true;
     }
     else if (video.follow != -1 && disc == video.disc && pts <= video.follow && pts > video.follow - 11 * 90000)
+    {
+        video.pauses.ask(video.last.byte);
         mark(now, MPEGStreamReader::LOSS_MARK_TIME, !damagedPes, 0);
+    }
     else
         video.follow = -1;
     // ** A HOLE IN THE SOURCE'S PICTURE TIMES. ** Where a recorder left out pictures and no packet is lost, the PES
@@ -3498,9 +3518,13 @@ bool TSDemuxer::noteVideoLoss(const int pid, const int64_t pts, const int64_t dt
     }
     handOnHoles(pid, false,
                 disc != video.disc || (video.last.byte >= 0 && std::llabs(pts - video.last.pts) > 10 * 90000));
-    video.earlier[0] = video.earlier[1];
-    video.earlier[1] = video.earlier[2];
-    video.earlier[2] = video.last.byte >= 0 && video.trusted && video.disc == disc ? video.last : PesAt{};
+    // (not one shown after a pause it is decoded before: its time of showing holds the pause, which its count does not)
+    if (video.last.byte < 0 || !video.trusted || video.disc != disc || !video.pauses.early(video.last.byte))
+    {
+        video.earlier[0] = video.earlier[1];
+        video.earlier[1] = video.earlier[2];
+        video.earlier[2] = video.last.byte >= 0 && video.trusted && video.disc == disc ? video.last : PesAt{};
+    }
     if (video.disc != disc)
         video.earlier[0] = video.earlier[1] = PesAt{};
     video.last = now;
@@ -3516,12 +3540,33 @@ bool TSDemuxer::noteVideoLoss(const int pid, const int64_t pts, const int64_t dt
 void TSDemuxer::markPicture(const int pid, const PesAt& pes, const int64_t kind, const bool trusted,
                             const int64_t count)
 {
-    const int64_t lead = (std::min)((std::max)(pes.pts - pes.dts, int64_t{0}), int64_t{10 * 90000});
-    m_soundJumps[pid].push_back(
-        TimeJump{pes.byte, pes.pts * 100000 / 9,
-                 kind + (trusted ? 0 : MPEGStreamReader::LOSS_MARK_UNTIMED) + lead * MPEGStreamReader::LOSS_MARK_DTS +
-                     (std::min)(count, (INT64_C(1) << 27) - 1) * MPEGStreamReader::LOSS_MARK_LOST,
-                 PES_MARK});
+    const PictureMark mark{pes, kind, trusted, count};
+    if (!m_videoLoss[pid].pauses.waits(mark))
+        handOnMark(pid, mark);
+}
+
+void TSDemuxer::handOnMark(const int pid, const PictureMark& mark)
+{
+    const PesAt& pes = mark.picture;
+    auto& pauses = m_videoLoss[pid].pauses;
+    std::vector<LossPauses<PesAt, PictureMark>::Kept> steps;
+    const int64_t kept = pauses.keptBefore(pes.byte, mark.kind == MPEGStreamReader::LOSS_MARK_BEFORE, steps);
+    for (const auto& step : steps)
+        m_soundJumps[pid].push_back(
+            TimeJump{step.byte, step.length * 100000 / 9, MPEGStreamReader::LOSS_MARK_KEPT_STEP, PES_MARK});
+    // (a picture decoded before such a pause that the sound keeps and shown after it: by how much its time is ahead of
+    // the count is not known, and it measures only where no other one does. After an earlier loss, only one or two
+    // pictures before this one can measure, and the picture came early by the pause, to the end.)
+    const bool ahead = mark.kind == MPEGStreamReader::LOSS_MARK_BEFORE && pauses.keptAhead(pes.byte, pes.dts, pes.pts);
+    const int64_t closed = pauses.closedBefore(pes.byte) + kept;
+    const int64_t shown = pes.pts - pauses.closedShown(pes.byte, pes.pts);
+    const int64_t lead = (std::min)((std::max)(shown - pes.dts, int64_t{0}), int64_t{10 * 90000});
+    m_soundJumps[pid].push_back(TimeJump{
+        pes.byte, (shown - closed) * 100000 / 9,
+        mark.kind + (mark.trusted ? 0 : MPEGStreamReader::LOSS_MARK_UNTIMED) +
+            (kept != 0 || ahead ? MPEGStreamReader::LOSS_MARK_KEPT : 0) + lead * MPEGStreamReader::LOSS_MARK_DTS +
+            (std::min)(mark.count, (INT64_C(1) << 27) - 1) * MPEGStreamReader::LOSS_MARK_LOST,
+        PES_MARK});
 }
 
 // the step of the times around a hole or a loss, for the reader to tell the rate they step at
@@ -3539,88 +3584,29 @@ void TSDemuxer::markStep(const int pid, const int64_t step)
 void TSDemuxer::handOnHoles(const int pid, const bool ended, const bool anew)
 {
     VideoLoss& video = m_videoLoss[pid];
-    if (video.waiting.empty())
-        return;
-    const auto ofProgram = [&, program = programOf(pid)](const int sound) { return programOf(sound) == program; };
-    if (ended)
-        m_soundTimes.noMoreSteps(video.steps.count, ofProgram);
-    const bool toCome = std::any_of(m_pmt.pidList.begin(), m_pmt.pidList.end(),
-                                    [&](const auto& stream)
-                                    {
-                                        return stream.first >= 0 && stream.first < 8192 &&
-                                               m_acceptedPidCache[stream.first] && ofProgram(stream.first) &&
-                                               isSoundTrack(stream.second) && !m_soundTimes.seen(stream.first);
-                                    });
+    if (ended || anew)
+        video.pauses.noMore();
+    video.pauses.settle(
+        [&](const auto& step, const int64_t length, const SoundTimes::BesideLoss& loss, SoundTimes::Answer& answer)
+        {
+            const PictureHoles<PesAt>::Found found{true,   step.from,     step.to,     step.step,
+                                                   length, {step.before}, {step.after}};
+            return soundAtHole(pid, found, ended, anew, answer, &loss);
+        },
+        [&](const int64_t byte, const int64_t from, const int64_t to, const int64_t length)
+        {
+            noteClosed(pid, from * 100000 / 9, to * 100000 / 9, length * 100000 / 9);
+            m_soundJumps[pid].push_back(TimeJump{
+                byte, length * 100000 / 9, MPEGStreamReader::LOSS_MARK_CLOSED + (std::max)(to, int64_t{0}), PES_MARK});
+        },
+        [&](const PictureMark& mark) { handOnMark(pid, mark); });
     for (; !video.waiting.empty(); video.waiting.pop_front())
     {
         const PictureHoles<PesAt>::Found& found = video.waiting.front();
         auto answer = SoundTimes::Answer::None;
         // (a pause is hardly ever a whole number of pictures: an uneven stretch can be one too)
-        const bool asked = found.clean || found.longerBy > found.step / 2;
-        const int steps = found.before.empty() ? 0 : found.before.back().steps;
-        // while more of the file comes, a track read to more than 10 s before the hole is behind it, and not ended
-        if (asked)
-            answer = m_soundTimes.over(found.from, found.to, found.longerBy, ofProgram, false,
-                                       ended ? -1 : SoundTimes::EVERY_TRACK, steps);
-        const auto noneHere = [&answer]
-        { return answer == SoundTimes::Answer::None || answer == SoundTimes::Answer::Silent; };
-        const auto askOther = [&]
-        {
-            if (!asked || !m_otherSound || !noneHere())
-                return;
-            // (of a recording split into files, a hole can wait until the next one is read)
-            const size_t part = !found.before.empty()  ? found.before.back().file
-                                : !found.after.empty() ? found.after.front().file
-                                                       : m_curFileNum;
-            int64_t base = -1;
-            int64_t start = m_prevFileLen;
-            if (part == m_curFileNum)
-                base = soundBase(pid);
-            else if (const auto file = m_soundParts.find(part); file != m_soundParts.end())
-            {
-                start = file->second.start;
-                if (const auto own = file->second.base.find(pid); own != file->second.base.end())
-                    base = own->second;
-            }
-            if (base == -1)
-                return;
-            // How far into the file: the times can have gone on in another period of the clock than that of the first
-            // one, where the file begins at the end of one or a time was damaged (fullPts)
-            constexpr int64_t WRAP = int64_t{1} << 33;
-            constexpr int64_t AHEAD = 60 * 90000;  // a picture before the one the file begins with
-            const int64_t from = ((found.from - base + AHEAD) % WRAP + WRAP) % WRAP - AHEAD;
-            const int64_t to = from + found.to - found.from;
-            const auto other =
-                m_otherSound({from * 100000 / 9, to * 100000 / 9, found.longerBy * 100000 / 9, part, soundFiles(),
-                              start * 100000 / 9, answer == SoundTimes::Answer::Silent, false, steps});
-            if (other != SoundTimes::Answer::None)
-                answer = other;
-        };
-        if (!toCome)
-            askOther();
-        if (answer == SoundTimes::Answer::Unknown || (asked && noneHere() && toCome))
-        {
-            if (!ended && !anew &&
-                (found.after.empty() || m_sourceRead - found.after.front().read <= SoundTimes::aheadBytes()))
-                return;
-            answer = m_soundTimes.over(found.from, found.to, found.longerBy, ofProgram, true, -1, steps);
-            if (!ended && (answer == SoundTimes::Answer::Unknown || noneHere()))
-            {
-                PIDSet sound;
-                for (const auto& [track, info] : m_pmt.pidList)
-                    if (track >= 0 && track < 8192 && m_acceptedPidCache[track] && ofProgram(track) &&
-                        isSoundTrack(info))
-                        sound.insert(track);
-                if (const auto ahead = soundAhead(pid, found, sound);
-                    ahead != SoundTimes::Answer::Unknown &&
-                    (ahead != SoundTimes::Answer::None || answer != SoundTimes::Answer::Silent))
-                    answer = ahead;
-            }
-            // where the file ends no sound comes after the hole
-            if (answer == SoundTimes::Answer::Unknown)
-                answer = SoundTimes::Answer::None;
-            askOther();  // no sound of this file plays there: that of another file may
-        }
+        if ((found.clean || found.longerBy > found.step / 2) && !soundAtHole(pid, found, ended, anew, answer))
+            return;
         if (answer == SoundTimes::Answer::Paused)
             noteClosed(pid, found.from * 100000 / 9, found.to * 100000 / 9, found.longerBy * 100000 / 9);
         if (answer == SoundTimes::Answer::Paused ||
@@ -3636,9 +3622,88 @@ void TSDemuxer::handOnHoles(const int pid, const bool ended, const bool anew)
     }
 }
 
+bool TSDemuxer::soundAtHole(const int pid, const PictureHoles<PesAt>::Found& found, const bool ended, const bool anew,
+                            SoundTimes::Answer& answer, const SoundTimes::BesideLoss* loss)
+{
+    const auto ofProgram = [&, program = programOf(pid)](const int sound) { return programOf(sound) == program; };
+    if (ended)
+        m_soundTimes.noMoreSteps(m_videoLoss[pid].steps.count, ofProgram);
+    const bool toCome = std::any_of(m_pmt.pidList.begin(), m_pmt.pidList.end(),
+                                    [&](const auto& stream)
+                                    {
+                                        return stream.first >= 0 && stream.first < 8192 &&
+                                               m_acceptedPidCache[stream.first] && ofProgram(stream.first) &&
+                                               isSoundTrack(stream.second) && !m_soundTimes.seen(stream.first);
+                                    });
+    const int steps = found.before.empty() ? 0 : found.before.back().steps;
+    // while more of the file comes, a track read to more than 10 s before the hole is behind it, and not ended
+    answer = m_soundTimes.over(found.from, found.to, found.longerBy, ofProgram, false,
+                               ended ? -1 : SoundTimes::EVERY_TRACK, steps, false, loss);
+    const auto noneHere = [&answer]
+    { return answer == SoundTimes::Answer::None || answer == SoundTimes::Answer::Silent; };
+    const auto askOther = [&]
+    {
+        if (!m_otherSound || !noneHere())
+            return;
+        // (of a recording split into files, a hole can wait until the next one is read)
+        const size_t part = !found.before.empty()  ? found.before.back().file
+                            : !found.after.empty() ? found.after.front().file
+                                                   : m_curFileNum;
+        int64_t base = -1;
+        int64_t start = m_prevFileLen;
+        if (part == m_curFileNum)
+            base = soundBase(pid);
+        else if (const auto file = m_soundParts.find(part); file != m_soundParts.end())
+        {
+            start = file->second.start;
+            if (const auto own = file->second.base.find(pid); own != file->second.base.end())
+                base = own->second;
+        }
+        if (base == -1)
+            return;
+        // How far into the file: the times can have gone on in another period of the clock than that of the first
+        // one, where the file begins at the end of one or a time was damaged (fullPts)
+        constexpr int64_t WRAP = int64_t{1} << 33;
+        constexpr int64_t AHEAD = 60 * 90000;  // a picture before the one the file begins with
+        const int64_t from = ((found.from - base + AHEAD) % WRAP + WRAP) % WRAP - AHEAD;
+        const int64_t to = from + found.to - found.from;
+        const auto other =
+            m_otherSound({from * 100000 / 9, to * 100000 / 9, found.longerBy * 100000 / 9, part, soundFiles(),
+                          start * 100000 / 9, answer == SoundTimes::Answer::Silent, false, steps, loss != nullptr});
+        if (other != SoundTimes::Answer::None)
+            answer = other;
+    };
+    if (!toCome)
+        askOther();
+    if (answer == SoundTimes::Answer::Unknown || (noneHere() && toCome))
+    {
+        if (!ended && !anew &&
+            (found.after.empty() || m_sourceRead - found.after.front().read <= SoundTimes::aheadBytes(loss != nullptr)))
+            return false;
+        answer = m_soundTimes.over(found.from, found.to, found.longerBy, ofProgram, true, -1, steps, false, loss);
+        if (!ended && (answer == SoundTimes::Answer::Unknown || noneHere()))
+        {
+            PIDSet sound;
+            for (const auto& [track, info] : m_pmt.pidList)
+                if (track >= 0 && track < 8192 && m_acceptedPidCache[track] && ofProgram(track) && isSoundTrack(info))
+                    sound.insert(track);
+            if (const auto ahead = soundAhead(pid, found, sound, loss);
+                ahead != SoundTimes::Answer::Unknown &&
+                (ahead != SoundTimes::Answer::None || answer != SoundTimes::Answer::Silent))
+                answer = ahead;
+        }
+        // where the file ends no sound comes after the hole
+        if (answer == SoundTimes::Answer::Unknown)
+            answer = SoundTimes::Answer::None;
+        askOther();  // no sound of this file plays there: that of another file may
+    }
+    return true;
+}
+
 // It reads muted (traceWarnings::Mute), on this thread, while this reader waits. Unknown: the look could not be made,
 // and the caller goes on with the sound read so far; a failure is said once.
-SoundTimes::Answer TSDemuxer::soundAhead(const int pid, const PictureHoles<PesAt>::Found& found, const PIDSet& sound)
+SoundTimes::Answer TSDemuxer::soundAhead(const int pid, const PictureHoles<PesAt>::Found& found, const PIDSet& sound,
+                                         const SoundTimes::BesideLoss* loss)
 {
     constexpr int64_t WRAP = int64_t{1} << 33;
     if (!m_secondLook || m_aheadLook || m_aheadFailed || sound.empty())
@@ -3691,9 +3756,18 @@ SoundTimes::Answer TSDemuxer::soundAhead(const int pid, const PictureHoles<PesAt
         for (const int track : sound)
             if (const int64_t time = times.readTo(track); time != INT64_MIN)
                 by = shift(time);
+        SoundTimes::BesideLoss shifted;  // (the steps on the clock of that reader)
+        if (loss != nullptr)
+            shifted = *loss;
+        for (SoundTimes::LostStep& step : shifted.lost)
+        {
+            step.from += by;
+            step.to += by;
+            step.decoded += by;
+        }
         const auto answer = times.over(
             found.from + by, found.to + by, found.longerBy, [&](const int track) { return sound.count(track) != 0; },
-            true, -1, steps);
+            true, -1, steps, false, loss != nullptr ? &shifted : nullptr);
         return answer == SoundTimes::Answer::Unknown ? SoundTimes::Answer::None : answer;
     }
     catch (...)
@@ -3821,7 +3895,9 @@ SoundTimes::Answer TSDemuxer::soundAround(const HoleAsked& hole, const PIDSet& t
     const auto isTaken = [&](const int pid) { return taken.count(pid) != 0; };
     if (!noMore && !ended && !times.passed(to, isTaken, hole.steps))
         return SoundTimes::Answer::Unknown;
-    return times.over(from, to, ticks(hole.length), isTaken, noMore || ended, -1, hole.steps, true);
+    const SoundTimes::BesideLoss loss{{}, false, true};
+    return times.over(from, to, ticks(hole.length), isTaken, noMore || ended, -1, hole.steps, true,
+                      hole.besideLoss ? &loss : nullptr);
 }
 
 // What the reader does after a loss, by the marks it gets (SimplePacketizerReader::applyPesMark): it goes on at the
@@ -3948,7 +4024,7 @@ void TSDemuxer::noteSoundTime(const int pid, const int64_t pts)
     if (m_curFileNum <= m_joinFirstFile)
         m_soundStart.try_emplace(pid, pts);
     for (const auto& [videoPid, video] : m_videoLoss)
-        if (!video.waiting.empty())
+        if (!video.waiting.empty() || video.pauses.waiting())
             handOnHoles(videoPid, false);
 }
 
@@ -4114,13 +4190,14 @@ int64_t TSDemuxer::heldTail(const int pid) const
     for (const auto& found : video->second.waiting)
         if (!found.after.empty())
             from = (std::min)(from, found.after.front().byte);
+    from = (std::min)(from, video->second.pauses.firstWaiting());
     return handed->second - from;
 }
 
 bool TSDemuxer::holeWaits(const int pid) const
 {
     const auto video = m_videoLoss.find(pid);
-    return video != m_videoLoss.end() && !video->second.waiting.empty();
+    return video != m_videoLoss.end() && (!video->second.waiting.empty() || video->second.pauses.waiting());
 }
 
 std::vector<std::pair<int64_t, int64_t>> TSDemuxer::takeTimeGaps(const int pid)

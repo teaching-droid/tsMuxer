@@ -345,6 +345,15 @@ class MatroskaDemuxer final : public IOContextDemuxer
         int64_t prevLen = 0;        // the length of its frames (soundLenNs); 0: not known
         int64_t step = 0;           // the shortest step from one block to the next
         int64_t lastStep = 0;       // the step from the block before it to it; 0: not known
+        std::array<int64_t, 8> steps{};  // the last ones
+        size_t stepCount = 0;
+        // the longest of them that another one is as long as
+        [[nodiscard]] int64_t longStep() const
+        {
+            auto sorted = steps;
+            std::sort(sorted.begin(), sorted.end());
+            return sorted[sorted.size() - 2];
+        }
         int videoJumps = 0;         // m_videoJumps at the block before
         uint64_t skips = 0;         // m_skips at the latest block (see noteSkip)
         uint64_t videoSkips = 0;    // m_videoSkips at it
@@ -356,7 +365,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     int64_t m_gapVideoPrev = INT64_MIN;  // the time of the first video track's block before
     int m_gapVideoTrack = -1;
     int m_videoJumps = 0;  // how often the first video's time jumped, see noteSoundGap
-    void noteSoundGap(int track, int64_t ns, int64_t lenNs, int64_t frameNs, bool byData);
+    bool noteSoundGap(int track, int64_t ns, int64_t lenNs, int64_t frameNs, bool byData);
     int64_t soundPause(int track, int64_t ns, int64_t lenNs = 0);
     void noteTimelinePause(int track, int64_t fileNs, int64_t outNs, int64_t lenNs, bool byData);
     std::map<int, int64_t> m_timelineSoundStart;  // by track: its first frame on the timeline of an ordered edition
@@ -458,8 +467,12 @@ class MatroskaDemuxer final : public IOContextDemuxer
         int64_t byte;
         int64_t ns;
         int64_t leadNs;
+        uint64_t id = 0;
     };
     std::deque<HandedVideo> m_videoHanded;
+    std::deque<std::pair<int64_t, int64_t>> m_videoBytes;  // the number of each of the last blocks, and its byte
+    int64_t m_lossSince = -1;                              // where the steps asked at the last loss begin
+    std::deque<HandedVideo> m_videoEarlier;                // the ones before those
     std::multiset<int64_t> m_videoPtsWindow;  // the times of the last blocks not decoded yet (noteVideoBlock)
     static constexpr size_t VIDEO_REORDER = 4;
     int64_t m_videoFollowNs = -1;
@@ -477,6 +490,34 @@ class MatroskaDemuxer final : public IOContextDemuxer
     };
     ClockSteps m_clockSteps;  // of the first video, on the 90 kHz clock
     void noteClockStep(int64_t ns);
+    // Blocks of the picture lost beside a pause of picture and sound (LossPauses): the marks of a loss wait until the
+    // times up to their block are settled (its place, as the byte of a step), then for what the sound does at the long
+    // steps before it; the data from the first block after the loss on waits with them (heldTail)
+    struct LossBlock
+    {
+        int64_t pts;
+        int64_t byte;
+        int64_t readAt;  // m_processedBytes when it was read
+        int steps;
+        bool afterLoss;  // blocks are missing before it
+    };
+    struct LossMark
+    {
+        HandedVideo picture;
+        int64_t kind;
+        int64_t since;  // the steps after this block are asked
+    };
+    LossPauses<LossBlock, LossMark> m_lossPauses{INT64_C(1000000000)};
+    std::deque<LossMark> m_lossMarks;
+    std::deque<int64_t> m_lossHeld;  // where the blocks of those marks begin, those before a loss left out
+    std::multiset<int64_t> m_lossTimes;
+    std::deque<LossBlock> m_lossRecent;
+    int64_t m_lossSettled = 0;  // the block of the last time settled
+    void noteLossTime(int64_t ns, uint64_t id);
+    void settleLossTime();
+    void lossMark(const HandedVideo& picture, int64_t kind, int64_t since);
+    void handLossMark(const LossMark& mark);
+    void settleLossMarks(bool ended);
     PictureHoles<HoleBlock> m_holes{VIDEO_REORDER, 0, INT64_C(2000000000)};
     // longer ones, up to 10 s, where the sound runs on
     PictureHoles<HoleBlock> m_longHoles{VIDEO_REORDER, 0, INT64_C(10000000000)};
@@ -493,7 +534,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     [[nodiscard]] size_t soundFiles() const { return (std::max)(m_joinFiles.size(), size_t{1}); }
     // The sound at a hole where it lies far later in the file than the picture: a second look at the file reads on to
     // it, the sound alone, muted, on this thread. Unknown: it could not be made
-    SoundTimes::Answer soundAhead(const PictureHoles<HoleBlock>::Found& found);
+    SoundTimes::Answer soundAhead(const PictureHoles<HoleBlock>::Found& found, const SoundTimes::BesideLoss* loss);
     std::unique_ptr<MatroskaDemuxer> m_ahead;
     size_t m_aheadPart = 0;  // the file of the join it reads
     bool m_aheadEnded = false;
@@ -509,7 +550,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     // the time the sound of another file is measured from: that of the first block of the video, else of a track (0)
     [[nodiscard]] int64_t fileStartNs() const;
     bool soundAtHole(const PictureHoles<HoleBlock>::Found& found, int64_t readAt, bool ended,
-                     SoundTimes::Answer& answer, bool left, int steps);
+                     SoundTimes::Answer& answer, bool left, int steps, const SoundTimes::BesideLoss* loss = nullptr);
     // a hole left to the rate, its warning, and m_processedBytes when it was found
     struct LeftHole
     {
@@ -536,7 +577,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     [[nodiscard]] int64_t heldTail(int pid) const override;
     [[nodiscard]] bool holeWaits(int pid) const override
     {
-        return pid == m_gapVideoTrack + 1 && !m_holesWaiting.empty();
+        return pid == m_gapVideoTrack + 1 && (!m_holesWaiting.empty() || !m_lossHeld.empty());
     }
     bool keepJoinSound(int track, int64_t ns, int64_t lengthNs, int64_t leadNs = 0, int64_t padNs = 0,
                        bool readerTrims = false, bool counted = false, bool variable = false);

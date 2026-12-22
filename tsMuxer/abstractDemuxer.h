@@ -290,6 +290,8 @@ class AbstractDemuxer
     [[nodiscard]] virtual bool holeWaits(int pid) const { return false; }
     // The track of the picture the PES marks of the sound of pid are set against (PES_MARK_PICTURE_LOSS); -1 for none
     virtual int pictureTrackOf(int pid) { return -1; }
+    // The time of the source the PES marks of the sound of pid are counted from, in 90 kHz ticks; -1 for none
+    [[nodiscard]] virtual int64_t markOriginOf(int pid) const { return -1; }
     // Where each later file of a plain join begins in the data handed on for a track, in bytes, taken out once asked
     // for (AbstractStreamReader::addJoinStart)
     virtual std::vector<int64_t> takeJoinStarts(int pid) { return {}; }
@@ -415,6 +417,7 @@ class AbstractDemuxer
         bool ownSound = false;  // sound of the picture's own file goes on at its own time after a silence there
         bool left = false;      // the rate spreads it whatever the answer is: nothing is said about it here
         int steps = 0;          // how often the clock of the picture's file went back before it (ClockSteps)
+        bool besideLoss = false;  // pictures were lost there (SoundTimes::BesideLoss)
     };
     // Whether the sound of this file pauses there. A join of as many files is asked by the file, another one by the
     // time. taken: the tracks that are muxed; noMore: as SoundTimes::over

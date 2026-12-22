@@ -295,22 +295,67 @@ class SimplePacketizerReader : public AbstractStreamReader
         int pid;
         int64_t fromCount;  // the losses between these counts
         int64_t toCount;
+        std::vector<ClosedAt> closed;  // the pauses closed there: a step of the sound as long is none it goes on after
+        std::vector<int64_t> times;    // of lostTime, that of each loss, where they are told
+        double at;                     // the time of the sound when it was told
     };
     // in the order told; at PICTURE_OUTCOMES the two newest are merged (notePictureLossEnd): none is dropped that a
     // range still open needs
     std::deque<PictureOutcome> m_pictureOutcomes;
+    // the pauses of the outcomes no longer in that list which the PES times of this sound have not passed yet: the
+    // sound can lie later in the file than the picture, behind the next loss of it
+    struct ClosedEarlier
+    {
+        int pid;
+        ClosedAt pause;
+        double at;  // how far this sound was then
+    };
+    std::deque<ClosedEarlier> m_closedEarlier;
+    void keepClosed(const PictureOutcome& outcome);
+    [[nodiscard]] bool asLongAs(double step, int64_t pause) const;
     static constexpr size_t PICTURE_OUTCOMES = 16;
     static constexpr double PICTURE_MOVE_OFF = 0.25 * INTERNAL_PTS_FREQ;
     bool m_pendingVideo = false;  // a PES of the picture came since the loss
     double m_pendingTo = 0.0;
     double m_pendingCur = 0.0;
+    // where the PES times stood before each later loss of the picture that raised the step while it waited
+    struct Stand
+    {
+        double to;
+        double cur;
+    };
+    static constexpr size_t STANDS = 16;
+    std::vector<Stand> m_pendingStands;
+    double m_measuredTo[2] = {0.0, 0.0};  // the PES times of the last measure of the clock and of the one before
+    double m_pendingSince = 0.0;          // that of the one before the step
     void applyPesMark(double to, bool newClock, bool hole, bool video, bool pictureLoss, bool firstOfPes);
     [[nodiscard]] bool movableStep(double step) const;  // more than half a frame, up to 10 s
     // the outcomes of the losses of the picture the sound waits for are in; the step it moves by then (-1: none)
     [[nodiscard]] bool pictureOutcomeIn() const;
+    // a step that waits for how a loss of the picture ended when the sound itself loses data after it (applyPesMark):
+    // its values as those of the pending step above, and the measure before it
+    struct WaitingStep
+    {
+        double to;
+        double cur;
+        double lossCur;
+        double base;
+        double alt[2];
+        int pid;
+        int64_t from;
+        int64_t count;
+        std::vector<Stand> stands;
+        double since;
+    };
+    WaitingStep m_earlierStep = {};
+    bool m_earlierWaits = false;
+    void keepWaitingStep();
+    void settleEarlierStep();
     double pictureStep();
     void moveClock(double ahead);  // the sound goes on at its own time, ahead later
     double m_markGap = 0.0;        // the moves of the clock not yet asked for (takeMarkGap)
+    double m_lastMarkCur = 0.0;    // how far this sound was at the last PES mark
+    double m_pesLen[2] = {0.0, 0.0};  // the sound counted between the last PES marks, the newest first
 
    public:
     // The job reads the picture this track's PES marks are set against (AbstractDemuxer::pictureTrackOf); a loss of
@@ -318,7 +363,10 @@ class SimplePacketizerReader : public AbstractStreamReader
     // time already); lostTime, the time of the pictures lost there (internal ticks, -1: not known); which losses: the
     // picture's PID and its count of packets missing before them and after them (MPEGStreamReader::takeLossOutcome)
     void notePictureFollowed() { m_pictureFollowed = true; }
-    void notePictureLossEnd(bool onTime, int64_t move, int64_t lostTime, int pid, int64_t fromCount, int64_t lostCount);
+    // closed: the pauses the picture closed there with the sound (MPEGStreamReader::LOSS_MARK_CLOSED); times: the time
+    // of the pictures lost at each of those losses
+    void notePictureLossEnd(bool onTime, int64_t move, int64_t lostTime, int pid, int64_t fromCount, int64_t lostCount,
+                            const std::vector<ClosedAt>& closed, const std::vector<int64_t>& times);
     int64_t takeMarkGap() override
     {
         const auto gap = static_cast<int64_t>(m_markGap * m_stretch);

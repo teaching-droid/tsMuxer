@@ -264,7 +264,13 @@ void MatroskaDemuxer::nextJoinPart()
         // file only, and in a join of Matroska files every picture after a hole came early by it, to the end of the
         // join, with no line, where a join of transport streams kept them. They are looked for in each file, from its
         // start: the times of one file are not set against those of the one before.
+        while (!m_lossTimes.empty()) settleLossTime();
+        if (m_videoFollowNs != -1 || std::any_of(m_videoBlocksQueued.begin(), m_videoBlocksQueued.end(),
+                                                 [](const VideoBlock& block) { return block.afterLoss; }))
+            m_lossPauses.ask(m_videoHanded.empty() ? -1 : static_cast<int64_t>(m_videoHanded.front().id));
         handOnHoles(true);
+        m_lossPauses.endFile(static_cast<int64_t>(m_videoBlockIds) - 1);
+        m_lossRecent.clear();
         sayLeftHoles(true);
         SoundPart& read = m_soundParts[m_joinPart];
         read.times = std::make_shared<const SoundTimes>(m_soundTimes);
@@ -537,7 +543,7 @@ bool MatroskaDemuxer::keepJoinSound(const int track, const int64_t ns, const int
 //
 // lenNs: the length of the block's frames (soundLenNs), 0 where not known; frameNs: of one frame; byData: the
 // reader places the gap by the bytes of the block (Opus, Vorbis, FLAC, whose frames differ in length).
-void MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int64_t lenNs, const int64_t frameNs,
+bool MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int64_t lenNs, const int64_t frameNs,
                                    const bool byData)
 {
     const SoundGap before = m_soundGap[track];
@@ -548,7 +554,10 @@ void MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int6
         // the end of the block before: its frames, else the longer of the shortest step and the step into it, so
         // that blocks of different lengths make no gap
         const int64_t end =
-            before.prev + (before.prevLen > 0 ? before.prevLen : (std::max)(before.step, before.lastStep));
+            before.prev + (before.prevLen > 0
+                               ? before.prevLen
+                               // (a step no other one is as long as can be a short pause, which the reader closed)
+                               : (std::max)(before.step, (std::min)(before.lastStep, before.longStep())));
         const int64_t hole = ns - end;
         const int64_t frame = frameNs > 0 ? frameNs : before.step;
         const bool nearPicture = m_gapVideoTrack == -1 || std::llabs(ns - m_gapVideoPrev) < INT64_C(5000000000);
@@ -586,7 +595,7 @@ void MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int6
     sound.unknownSkips = m_unknownSkips;
     sound.videoAtSkip = -1;
     if (gap <= 0)
-        return;
+        return false;
     const int64_t end = ns - gap;
     const int64_t origin = sound.origin;
     if (byData)
@@ -605,6 +614,7 @@ void MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int6
              << " for " << (gap + 500000) / 1000000 << " ms: its sound goes on after a gap, at its own time.";
         sayOnce(line.str());
     }
+    return true;
 }
 
 // ** SAID ONCE. ** A job reads a file more than once: a line on blocks lost from a track came once for each reading.
@@ -962,7 +972,12 @@ int64_t MatroskaDemuxer::soundLenNs(const MatroskaTrack* track, const uint8_t* d
 void MatroskaDemuxer::markVideoBlock(const int pid, const VideoBlock& block)
 {
     constexpr int64_t TEN_S = INT64_C(10000000000);
+    // (a picture can be read long before those shown ahead of it, as with seven B pictures between two others)
+    constexpr size_t EARLIER = 16;
     const int64_t byte = m_handedBytes[pid];
+    m_videoBytes.emplace_back(static_cast<int64_t>(block.id), byte);
+    if (m_videoBytes.size() > 1024)
+        m_videoBytes.pop_front();
     const auto mark = [&](const int64_t at, const int64_t time, const int64_t lead, const int64_t kind)
     { videoMark(pid, at, time, lead, kind); };
     // the marks of a hole for this block, found before it was delivered
@@ -974,7 +989,7 @@ void MatroskaDemuxer::markVideoBlock(const int pid, const VideoBlock& block)
     }
     if (block.leadNs >= 0)
     {
-        m_holeHanded.emplace_back(block.id, HandedVideo{byte, block.ns, block.leadNs});
+        m_holeHanded.emplace_back(block.id, HandedVideo{byte, block.ns, block.leadNs, block.id});
         while (m_holeHanded.size() > 64 &&
                (m_holesWaitingByte.empty() ||
                 m_holeHanded.front().second.byte < m_holesWaitingByte.front() - HOLE_BACK_BYTES))
@@ -983,22 +998,153 @@ void MatroskaDemuxer::markVideoBlock(const int pid, const VideoBlock& block)
     if (block.afterLoss && block.leadNs >= 0 && !m_videoHanded.empty() &&
         std::llabs(m_videoHanded.back().ns - block.ns) <= TEN_S)
     {
+        // (a pause that some of them are shown before and some after can begin at an earlier one, in decoding order)
+        auto since = static_cast<int64_t>(m_videoHanded.front().id);
+        const int64_t shown = std::min_element(m_videoHanded.begin(), m_videoHanded.end(),
+                                               [](const auto& a, const auto& b) { return a.ns < b.ns; })
+                                  ->ns;
+        const auto across = [&](const HandedVideo& picture) { return picture.ns > shown; };
+        if (across(m_videoHanded.front()))
+            --since;
+        if (const auto first = std::find_if(m_videoEarlier.begin(), m_videoEarlier.end(), across);
+            first != m_videoEarlier.end())
+            since = static_cast<int64_t>(first->id) - 1;
         for (const HandedVideo& before : m_videoHanded)
             if (std::llabs(before.ns - block.ns) <= TEN_S)
-                mark(before.byte, before.ns, before.leadNs, MPEGStreamReader::LOSS_MARK_BEFORE);
-        mark(byte, block.ns, block.leadNs, MPEGStreamReader::LOSS_MARK_AFTER);
+                lossMark(before, MPEGStreamReader::LOSS_MARK_BEFORE, since);
+        lossMark(HandedVideo{byte, block.ns, block.leadNs, block.id}, MPEGStreamReader::LOSS_MARK_AFTER, since);
         m_videoFollowNs = block.ns + TEN_S;
+        m_lossSince = since;
     }
     else if (m_videoFollowNs != -1 && block.leadNs >= 0 && block.ns <= m_videoFollowNs &&
              block.ns > m_videoFollowNs - TEN_S - INT64_C(1000000000))
-        mark(byte, block.ns, block.leadNs, MPEGStreamReader::LOSS_MARK_TIME);
+        // (the first picture shown after a pause can be read some before the pause is known)
+        lossMark(HandedVideo{byte, block.ns, block.leadNs, block.id}, MPEGStreamReader::LOSS_MARK_TIME,
+                 (std::max)(m_lossSince, static_cast<int64_t>(block.id) - static_cast<int64_t>(EARLIER)));
     else
         m_videoFollowNs = -1;
     if (block.leadNs < 0)
         return;  // a block whose decoding time is not known yet measures nothing
-    m_videoHanded.push_back(HandedVideo{byte, block.ns, block.leadNs});
+    m_videoHanded.push_back(HandedVideo{byte, block.ns, block.leadNs, block.id});
     if (m_videoHanded.size() > 4)
+    {
+        m_videoEarlier.push_back(m_videoHanded.front());
         m_videoHanded.pop_front();
+    }
+    if (m_videoEarlier.size() > EARLIER)
+        m_videoEarlier.pop_front();
+}
+
+// ** BLOCKS OF THE PICTURE LOST BESIDE A PAUSE OF PICTURE AND SOUND. ** As in a transport stream
+// (TSDemuxer::handOnHoles): the time of the picture after the loss holds the pause, which the sound closes, and the
+// picture came late by it, to the end. The steps of the settled times are asked of the sound (LossPauses).
+void MatroskaDemuxer::noteLossTime(const int64_t ns, const uint64_t id)
+{
+    if (!m_lossRecent.empty() && std::llabs(ns - m_lossRecent.back().pts) > INT64_C(10000000000))
+    {
+        while (!m_lossTimes.empty()) settleLossTime();
+        m_lossPauses.add(LossBlock{}, 0, false, false);
+        m_lossRecent.clear();
+    }
+    m_lossTimes.insert(ns);
+    m_lossRecent.push_back(
+        LossBlock{ns, static_cast<int64_t>(id), m_processedBytes, m_clockSteps.inFile, m_videoLossPending});
+    if (m_lossRecent.size() > 4 * VIDEO_REORDER)
+        m_lossRecent.pop_front();
+    while (m_lossTimes.size() > VIDEO_REORDER) settleLossTime();
+}
+
+void MatroskaDemuxer::settleLossTime()
+{
+    const int64_t time = *m_lossTimes.begin();
+    m_lossTimes.erase(m_lossTimes.begin());
+    // (the first block in decoding order shown at that time or after it)
+    const auto first =
+        std::find_if(m_lossRecent.begin(), m_lossRecent.end(), [&](const LossBlock& b) { return b.pts >= time; });
+    if (first == m_lossRecent.end())
+        return;
+    // (a picture lost is missing in the times of up to VIDEO_REORDER blocks after it, and where blocks shown before
+    // this one follow it, up to the one after those; in a stream shown in its order, in that of the block after it
+    // alone)
+    const bool inOrder = std::is_sorted(m_lossRecent.begin(), m_lossRecent.end(),
+                                        [](const LossBlock& a, const LossBlock& b) { return a.pts < b.pts; });
+    const int64_t from = inOrder ? first->byte - 1 : m_lossSettled - static_cast<int64_t>(VIDEO_REORDER);
+    int64_t to = first->byte;
+    for (auto b = first; b != m_lossRecent.end(); ++b)
+        if (b->pts < time)
+            to = b->byte + 1;
+    const bool lost = std::any_of(m_lossRecent.begin(), m_lossRecent.end(),
+                                  [&](const LossBlock& b) { return b.afterLoss && b.byte > from && b.byte <= to; });
+    m_lossPauses.add(*first, time, true, lost);
+    m_lossSettled = first->byte;
+}
+
+void MatroskaDemuxer::lossMark(const HandedVideo& picture, const int64_t kind, const int64_t since)
+{
+    m_lossMarks.push_back(LossMark{picture, kind, since});
+    if (kind != MPEGStreamReader::LOSS_MARK_BEFORE)
+        m_lossHeld.push_back(picture.byte);
+}
+
+void MatroskaDemuxer::handLossMark(const LossMark& mark)
+{
+    const HandedVideo& at = mark.picture;
+    const auto id = static_cast<int64_t>(at.id);
+    std::vector<LossPauses<LossBlock, LossMark>::Kept> steps;
+    const int64_t kept =
+        m_lossPauses.keptBefore(id, mark.kind == MPEGStreamReader::LOSS_MARK_BEFORE, steps, at.ns, mark.since);
+    if (mark.kind == MPEGStreamReader::LOSS_MARK_BEFORE && m_lossPauses.keptAhead(id, at.ns - at.leadNs, at.ns))
+        return;
+    for (const auto& step : steps)
+    {
+        // (the steps know the numbers of the blocks: where the data of that one begins)
+        const auto block = std::lower_bound(m_videoBytes.begin(), m_videoBytes.end(), step.byte,
+                                            [](const auto& b, const int64_t number) { return b.first < number; });
+        if (block != m_videoBytes.end())
+            m_soundJumps[m_gapVideoTrack + 1].push_back(
+                TimeJump{block->second, step.length, MPEGStreamReader::LOSS_MARK_KEPT_STEP, PES_MARK});
+    }
+    // (a block read before the first one shown after a pause can be shown after it too)
+    const int64_t closed = m_lossPauses.closedBefore(id, at.ns) + m_lossPauses.closedShown(id, at.ns, true) + kept;
+    const int64_t lead = at.leadNs - m_lossPauses.closedAhead(id, at.ns - at.leadNs, at.ns);
+    videoMark(m_gapVideoTrack + 1, at.byte, at.ns - closed, lead,
+              mark.kind + (kept != 0 ? MPEGStreamReader::LOSS_MARK_KEPT : 0));
+    if (mark.kind != MPEGStreamReader::LOSS_MARK_BEFORE)
+        m_lossHeld.pop_front();
+}
+
+void MatroskaDemuxer::settleLossMarks(const bool ended)
+{
+    if (ended)
+    {
+        while (!m_lossTimes.empty()) settleLossTime();
+        m_lossPauses.noMore();
+    }
+    for (; !m_lossMarks.empty(); m_lossMarks.pop_front())
+    {
+        const LossMark& mark = m_lossMarks.front();
+        if (!ended && mark.picture.id + 2 * VIDEO_REORDER >= m_videoBlockIds)
+            break;
+        m_lossPauses.ask(mark.since);
+        if (!m_lossPauses.waits(mark))
+            handLossMark(mark);
+    }
+    m_lossPauses.settle(
+        [&](const auto& step, const int64_t length, const SoundTimes::BesideLoss& loss, SoundTimes::Answer& answer)
+        {
+            PictureHoles<HoleBlock>::Found found;
+            found.clean = true;
+            found.from = step.from;
+            found.to = step.to;
+            found.step = step.step;
+            found.longerBy = length;
+            found.before.push_back(
+                HoleBlock{step.before.pts, static_cast<uint64_t>(step.before.byte), step.before.steps});
+            found.after.push_back(HoleBlock{step.after.pts, static_cast<uint64_t>(step.after.byte), step.after.steps});
+            return soundAtHole(found, step.after.readAt, ended, answer, false, step.before.steps, &loss);
+        },
+        [&](const int64_t, const int64_t from, const int64_t to, const int64_t length)
+        { noteClosed(m_gapVideoTrack + 1, from, to, length); }, [&](const LossMark& mark) { handLossMark(mark); });
 }
 
 // A mark of the first video's block at byte at of its data, at ns, decoded leadNs before it
@@ -1046,6 +1192,7 @@ void MatroskaDemuxer::noteVideoBlock(const int64_t ns)
     // source's picture times as the reader takes them (readerRateNs), with fps= of the line or without.
     const uint64_t id = m_videoBlockIds++;
     noteClockStep(ns);
+    noteLossTime(ns, id);
     m_holes.setTolerance(static_cast<int64_t>(m_timestampScale) + 25000);
     const bool gapTrack = m_gapVideoTrack >= 0 && m_gapVideoTrack < num_tracks;
     const int64_t timedNs = gapTrack ? readerRateNs(m_gapVideoTrack) : 0;
@@ -1175,6 +1322,7 @@ SoundTimes::Answer MatroskaDemuxer::soundAround(const HoleAsked& hole, const PID
         from -= start;
     }
     const auto isTaken = [&](const int track) { return taken.count(track) != 0; };
+    const SoundTimes::BesideLoss loss{{}, false, true};
     if (part < m_joinPart)
     {
         const auto read = m_soundParts.find(part);
@@ -1182,7 +1330,7 @@ SoundTimes::Answer MatroskaDemuxer::soundAround(const HoleAsked& hole, const PID
             return SoundTimes::Answer::None;
         from += read->second.base.at(FILE_START);
         return read->second.times->over(from, from + hole.to - hole.from, hole.length, isTaken, true, -1, hole.steps,
-                                        true);
+                                        true, hole.besideLoss ? &loss : nullptr);
     }
     if (!m_joinRanges.empty() && (part != 0 || m_joinPart != 0))
         return SoundTimes::Answer::None;
@@ -1198,10 +1346,12 @@ SoundTimes::Answer MatroskaDemuxer::soundAround(const HoleAsked& hole, const PID
     const int64_t to = from + hole.to - hole.from;
     if (!noMore && !m_soundTimes.passed(to, isTaken, hole.steps))
         return SoundTimes::Answer::Unknown;
-    return m_soundTimes.over(from, to, hole.length, isTaken, noMore, -1, hole.steps, true);
+    return m_soundTimes.over(from, to, hole.length, isTaken, noMore, -1, hole.steps, true,
+                             hole.besideLoss ? &loss : nullptr);
 }
 
-SoundTimes::Answer MatroskaDemuxer::soundAhead(const PictureHoles<HoleBlock>::Found& found)
+SoundTimes::Answer MatroskaDemuxer::soundAhead(const PictureHoles<HoleBlock>::Found& found,
+                                               const SoundTimes::BesideLoss* loss)
 {
     if (!m_secondLook || m_aheadLook || m_aheadFailed)
         return SoundTimes::Answer::Unknown;
@@ -1252,7 +1402,7 @@ SoundTimes::Answer MatroskaDemuxer::soundAhead(const PictureHoles<HoleBlock>::Fo
         const auto taken = [&](const int track) { return sound.count(track) != 0; };
         if (m_aheadEnded)
             m_ahead->m_soundTimes.noMoreSteps(m_ahead->m_clockSteps.inFile, taken);
-        const auto answer = times.over(found.from, found.to, found.longerBy, taken, true, -1, steps);
+        const auto answer = times.over(found.from, found.to, found.longerBy, taken, true, -1, steps, false, loss);
         return answer == SoundTimes::Answer::Unknown ? SoundTimes::Answer::None : answer;
     }
     catch (...)
@@ -1276,7 +1426,8 @@ SoundTimes::Answer MatroskaDemuxer::soundAhead(const PictureHoles<HoleBlock>::Fo
 // tracks that are muxed are read a second past it, or until the picture is SoundTimes::aheadBytes of the file on; then
 // a second look reads on to its sound (soundAhead). ended: no more of the file comes, and nothing waits
 bool MatroskaDemuxer::soundAtHole(const PictureHoles<HoleBlock>::Found& found, const int64_t readAt, const bool ended,
-                                  SoundTimes::Answer& answer, const bool left, const int steps)
+                                  SoundTimes::Answer& answer, const bool left, const int steps,
+                                  const SoundTimes::BesideLoss* loss)
 {
     const auto taken = [this](const int track) { return m_takenPids.empty() || m_takenPids.count(track) != 0; };
     if (ended)
@@ -1289,7 +1440,7 @@ bool MatroskaDemuxer::soundAtHole(const PictureHoles<HoleBlock>::Found& found, c
     // at once: the picture of a file with its sound last ran 4.4 s ahead of it. While more of the file comes, a
     // track read to more than 10 s before the hole is not known there (SoundTimes::EVERY_TRACK)
     answer = m_soundTimes.over(found.from, found.to, found.longerBy, taken, false, ended ? -1 : SoundTimes::EVERY_TRACK,
-                               steps);
+                               steps, false, loss);
     const auto noneHere = [&answer]
     { return answer == SoundTimes::Answer::None || answer == SoundTimes::Answer::Silent; };
     const auto askOther = [&]
@@ -1297,8 +1448,9 @@ bool MatroskaDemuxer::soundAtHole(const PictureHoles<HoleBlock>::Found& found, c
         const int64_t start = partStartNs();
         if (!m_otherSound || start == INT64_MIN || !noneHere())
             return;
-        const auto other = m_otherSound({found.from - start, found.to - start, found.longerBy, m_joinPart, soundFiles(),
-                                         partOnTimelineNs(), answer == SoundTimes::Answer::Silent, left, steps});
+        const auto other =
+            m_otherSound({found.from - start, found.to - start, found.longerBy, m_joinPart, soundFiles(),
+                          partOnTimelineNs(), answer == SoundTimes::Answer::Silent, left, steps, loss != nullptr});
         if (other != SoundTimes::Answer::None)
             answer = other;
     };
@@ -1306,11 +1458,11 @@ bool MatroskaDemuxer::soundAtHole(const PictureHoles<HoleBlock>::Found& found, c
         askOther();
     if (answer != SoundTimes::Answer::Unknown && !(noneHere() && toCome))
         return true;
-    if (!ended && m_processedBytes - readAt <= SoundTimes::aheadBytes())
+    if (!ended && m_processedBytes - readAt <= SoundTimes::aheadBytes(loss != nullptr))
         return false;
-    answer = m_soundTimes.over(found.from, found.to, found.longerBy, taken, true, -1, steps);
+    answer = m_soundTimes.over(found.from, found.to, found.longerBy, taken, true, -1, steps, false, loss);
     if (!ended && (answer == SoundTimes::Answer::Unknown || noneHere()))
-        if (const auto ahead = soundAhead(found);
+        if (const auto ahead = soundAhead(found, loss);
             ahead != SoundTimes::Answer::Unknown &&
             (ahead != SoundTimes::Answer::None || answer != SoundTimes::Answer::Silent))
             answer = ahead;
@@ -1354,6 +1506,7 @@ void MatroskaDemuxer::sayLeftHoles(const bool ended)
 // A hole waits here until its sound is known (soundAtHole)
 void MatroskaDemuxer::handOnHoles(const bool ended)
 {
+    settleLossMarks(ended);
     if (m_holesWaiting.empty())
         return;
     const int pid = m_gapVideoTrack + 1;
@@ -1444,6 +1597,7 @@ int64_t MatroskaDemuxer::soundPause(const int track, const int64_t ns, const int
         else if (sound.step <= 0 || ns - sound.prev < sound.step)
             sound.step = ns - sound.prev;
         sound.lastStep = pause > 0 ? 0 : ns - sound.prev;
+        sound.steps[sound.stepCount++ % sound.steps.size()] = sound.lastStep;
         sound.prev = ns;
         sound.prevLen = lenNs;
     }
@@ -1465,8 +1619,10 @@ std::vector<AbstractDemuxer::TimeJump> MatroskaDemuxer::takeTimeJumps(const int 
 // back from its reader until that is decided, as in a transport stream (TSDemuxer::heldTail)
 int64_t MatroskaDemuxer::heldTail(const int pid) const
 {
-    if (m_gapVideoTrack < 0 || pid != m_gapVideoTrack + 1 || m_holeHanded.empty())
+    const auto handed = m_handedBytes.find(pid);
+    if (m_gapVideoTrack < 0 || pid != m_gapVideoTrack + 1 || handed == m_handedBytes.end())
         return 0;
+    const int64_t lossTail = m_lossHeld.empty() ? 0 : (std::max)(handed->second - m_lossHeld.front(), int64_t{0});
     uint64_t from = UINT64_MAX;
     for (const HoleBlock* open : {m_holes.firstOpen(), m_longHoles.firstOpen()})
         if (open != nullptr)
@@ -1474,13 +1630,12 @@ int64_t MatroskaDemuxer::heldTail(const int pid) const
     for (const auto& found : m_holesWaiting)
         if (!found.after.empty())
             from = (std::min)(from, found.after.front().id);
-    const auto handed = m_handedBytes.find(pid);
-    if (from == UINT64_MAX || handed == m_handedBytes.end())
-        return 0;
+    if (from == UINT64_MAX)
+        return lossTail;
     for (const auto& [id, block] : m_holeHanded)
         if (id >= from)
-            return (std::max)(handed->second - block.byte, int64_t{0});
-    return 0;
+            return (std::max)(handed->second - block.byte, lossTail);
+    return lossTail;
 }
 
 std::vector<int64_t> MatroskaDemuxer::takeTouchingCues(const int pid)
@@ -1633,13 +1788,18 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
         m_lastBlockNs = blockNs;
     if (!timeline && blockNs != TIME_UNSET)
     {
+        bool lossOfSound = false;
+        bool gapKept = false;
         if (tracks[track]->kind == IOContextTrackType::AUDIO)
         {
             // (after a loss the sound goes on at its own time but where the picture's jumped, noteSoundGap)
             const auto gap = m_soundGap.find(track + 1);
             const bool begins = !m_soundTimes.seen(track + 1);
+            lossOfSound = gap != m_soundGap.end() && gap->second.skips != m_skips;
             m_soundTimes.note(track + 1, blockNs, static_cast<int64_t>(m_skips), 0,
                               gap != m_soundGap.end() && gap->second.videoJumps != m_videoJumps);
+            if (lossOfSound)
+                m_soundTimes.lossWaits(track + 1, blockNs);
             // (a track that begins after a step back of the picture's clock can still begin before its own)
             if (begins && m_clockSteps.inFile > 0)
                 m_soundTimes.stepBack(m_clockSteps.from * 100000 / 9, m_clockSteps.last * 100000 / 9,
@@ -1670,11 +1830,11 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
                     // (with the time of the block behind the hole: the end of a gap of the pause)
                     m_placedGaps[track + 1].push_back(
                         PlacedGap{m_queuedPackets, 0, blockNs - before.origin, HOLE_MARK});
-            noteSoundGap(track + 1, blockNs, soundNs,
-                         tracks[track]->frameNs > 0 ? static_cast<int64_t>(tracks[track]->frameNs)
-                         : soundNs > 0              ? soundNs / laces
-                                                    : 0,
-                         delayCodec ? tracks[track]->codecId == "A_OPUS" : varCodec);
+            gapKept = noteSoundGap(track + 1, blockNs, soundNs,
+                                   tracks[track]->frameNs > 0 ? static_cast<int64_t>(tracks[track]->frameNs)
+                                   : soundNs > 0              ? soundNs / laces
+                                                              : 0,
+                                   delayCodec ? tracks[track]->codecId == "A_OPUS" : varCodec);
         }
         // A pause inside a part of a join, on the part's own clock: put where the sound before it ends on the timeline
         // of the join (keepJoinSound)
@@ -1690,6 +1850,11 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
                                << " ms while the picture goes on, and where its sound after that comes cannot be "
                                   "told: a file of the join before it has no picture to put its sound against. "
                                   "Mux the files of the join one by one.")
+        }
+        if (lossOfSound)
+        {
+            m_soundTimes.lossKnown(track + 1, !gapKept);
+            handOnHoles(false);
         }
     }
     const int64_t laceLenNs = tracks[track]->frameNs > 0 ? static_cast<int64_t>(tracks[track]->frameNs)

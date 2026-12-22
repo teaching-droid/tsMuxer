@@ -1328,7 +1328,9 @@ int METADemuxer::readPacket(MediaPacket& avPacket)
                         int64_t lostTime = -1;
                         int64_t fromCount = 0;
                         int64_t lostCount = 0;
-                        const int outcome = video->takeLossOutcome(lostTime, fromCount, lostCount);
+                        std::vector<ClosedAt> closed;
+                        std::vector<int64_t> times;
+                        const int outcome = video->takeLossOutcome(lostTime, fromCount, lostCount, closed, times);
                         const auto source = m_containerReader.m_demuxers.find(chosen.m_streamName);
                         if (source != m_containerReader.m_demuxers.end() && source->second.m_demuxer != nullptr)
                             for (StreamInfo& other : m_codecInfo)
@@ -1339,9 +1341,15 @@ int METADemuxer::readPacket(MediaPacket& avPacket)
                                     source->second.m_demuxer->pictureTrackOf(other.m_pid) == chosen.m_pid)
                                 {
                                     sound->notePictureFollowed();
-                                    if (outcome != 0)
-                                        sound->notePictureLossEnd(outcome > 0, moved, lostTime, chosen.m_pid, fromCount,
-                                                                  lostCount);
+                                    if (outcome == 0)
+                                        continue;
+                                    const int64_t origin = source->second.m_demuxer->markOriginOf(other.m_pid);
+                                    std::vector<ClosedAt> onSound = closed;
+                                    for (ClosedAt& pause : onSound)
+                                        if (pause.end != INT64_MIN)
+                                            pause.end = origin != -1 ? (pause.end - origin) * 100000 / 9 : INT64_MIN;
+                                    sound->notePictureLossEnd(outcome > 0, moved, lostTime, chosen.m_pid, fromCount,
+                                                              lostCount, onSound, times);
                                 }
                     }
                 }

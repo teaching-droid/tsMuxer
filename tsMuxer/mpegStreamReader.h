@@ -126,6 +126,11 @@ class MPEGStreamReader : public AbstractStreamReader
     // Matroska give it, and not its presentation time: the move is measured on the decoding times
     static constexpr int64_t LOSS_MARK_DECODE_TIME = 8;
     static constexpr int64_t LOSS_MARK_DTS = 16;
+    // added to the kind of a mark before a loss: a step of the source's times that the sound keeps lies between the
+    // marks before it and this one, and its time is less by that step. The count of the pictures can hold the step
+    // already (the order count of the stream goes on over lost pictures), so the marks before it are the measure where
+    // there is one.
+    static constexpr int64_t LOSS_MARK_KEPT = INT64_C(1) << 30;
     // added to the mark after a loss and to the mark of the PES right before it, times the packets of the track
     // missing by the continuity counter so far there (of a transport stream): which loss it was, for the sound set
     // against the picture (takeLossOutcome)
@@ -148,6 +153,13 @@ class MPEGStreamReader : public AbstractStreamReader
     // the times of more than 10 s, as of two recordings put one after the other byte by byte): the marks after it are
     // on a clock of their own (otherClock). Two of the kinds above at once, which no other mark carries.
     static constexpr int64_t LOSS_MARK_CLOCK = LOSS_MARK_STEP | LOSS_MARK_JOINED;
+    // atNs of a mark that says a pause of picture and sound beside a loss was closed before the picture at its byte
+    // (LossPauses): the times of the marks from there on are without it. toNs: how long it was, in ns. Added: the time
+    // of the source it ended at, in 90 kHz ticks (0: not known).
+    static constexpr int64_t LOSS_MARK_CLOSED = LOSS_MARK_STEP | LOSS_MARK_UNEVEN;
+    // atNs of a mark that says which step the time of the next mark, one with LOSS_MARK_KEPT, is less by: the picture
+    // after the step is at its byte, toNs is the step's length in ns. One for each such step.
+    static constexpr int64_t LOSS_MARK_KEPT_STEP = LOSS_MARK_STEP | LOSS_MARK_CLEAN;
     // The longest step from one picture to the next a kept hole may make, in internal ticks: 0.7 s, as a transport
     // stream allows between two picture times; a Matroska output sets a longer one
     void setHoleBound(const int64_t ticks) { m_holeBound = ticks; }
@@ -163,14 +175,20 @@ class MPEGStreamReader : public AbstractStreamReader
     // keeps its count (no key picture within reach, or in a later file of a join), 0 none since asked. lostTime: how
     // long the pictures lost there played (the decoding times across each loss less the pictures read between), in
     // internal ticks, -1 where that cannot be told; which losses: the LOSS_MARK_LOST count before the first of them
-    // (fromCount) and the highest count of their marks after them (lostCount).
-    int takeLossOutcome(int64_t& lostTime, int64_t& fromCount, int64_t& lostCount)
+    // (fromCount) and the highest count of their marks after them (lostCount); closed: the pauses closed there
+    // (LOSS_MARK_CLOSED); times: of lostTime, that of each loss (the first ones of many).
+    int takeLossOutcome(int64_t& lostTime, int64_t& fromCount, int64_t& lostCount, std::vector<ClosedAt>& closed,
+                        std::vector<int64_t>& times)
     {
         const int outcome = m_lossOutcome;
         m_lossOutcome = 0;
         lostTime = m_outcomeLostTime;
         fromCount = m_outcomeFromCount;
         lostCount = m_outcomeLostCount;
+        closed.swap(m_outcomeClosed);
+        m_outcomeClosed.clear();
+        times.swap(m_outcomeTimes);
+        m_outcomeTimes.clear();
         return outcome;
     }
     int readPacket(MediaPacket& avPacket) override;
@@ -303,6 +321,12 @@ class MPEGStreamReader : public AbstractStreamReader
     [[nodiscard]] int64_t byteOf(const uint8_t* pos) const { return m_bytesGiven - (m_bufEnd - pos); }
 
    private:
+    struct KeptStep  // LOSS_MARK_KEPT_STEP
+    {
+        int64_t atByte;
+        int64_t length;  // in internal ticks
+    };
+    std::vector<KeptStep> m_keptSteps;  // of the next mark
     struct LossMark
     {
         int64_t atByte;
@@ -311,7 +335,17 @@ class MPEGStreamReader : public AbstractStreamReader
         int64_t dts;
         int64_t lost;        // LOSS_MARK_LOST
         bool clean = false;  // LOSS_MARK_CLEAN
+        bool kept = false;   // LOSS_MARK_KEPT
+        std::vector<KeptStep> steps = {};
     };
+    [[nodiscard]] int64_t keptInCount(const LossMark& mark, int64_t atByte) const;
+    // (-1: not told)
+    static int64_t keptOf(const LossMark& mark)
+    {
+        int64_t length = mark.steps.empty() ? -1 : 0;
+        for (const KeptStep& step : mark.steps) length += step.length;
+        return length;
+    }
     std::vector<LossMark> m_lossMarks;    // in the order of the data
     std::vector<LossMark> m_unevenMarks;  // LOSS_MARK_UNEVEN, in the order of the data
     // What a time of the source lasts in the output: where fps= changes the speed of the video, its pictures are
@@ -404,6 +438,12 @@ class MPEGStreamReader : public AbstractStreamReader
     bool m_lossDtsMoved = false;  // its decoding times were moved already (lossMove)
     int64_t m_lossAt = 0;         // the presentation time of the first picture after the loss
     int64_t m_lossMoved = 0;      // takeMarkGap
+    // the byte of the first PES after the last loss, and of the picture the count went on at the time of the source
+    // from
+    // (-1: it did not)
+    int64_t m_lossAtByte = -1;
+    int64_t m_lossMovedByte = -1;
+    int64_t m_lossTimedByte = -1;  // the same, or the one it was at that time already
     int m_lossOutcome = 0;        // takeLossOutcome
     // of the loss behind: the time of the pictures lost (-1: not to be told), the count before its first loss and
     // the highest count of its marks after it, and the last PES before a loss (its byte, decoding time, whether it is
@@ -415,6 +455,17 @@ class MPEGStreamReader : public AbstractStreamReader
     int64_t m_outcomeLostTime = -1;  // of m_lossOutcome
     int64_t m_outcomeFromCount = 0;
     int64_t m_outcomeLostCount = 0;
+    std::vector<ClosedAt> m_outcomeClosed;
+    static constexpr size_t LOSS_TIMES = 16;
+    std::vector<int64_t> m_lossTimes;  // of m_lossLostTime, that of each loss
+    std::vector<int64_t> m_outcomeTimes;
+    struct ClosedPause  // LOSS_MARK_CLOSED
+    {
+        int64_t atByte;
+        ClosedAt at;
+        int64_t pts;  // of the picture there (INT64_MIN: not read yet)
+    };
+    std::vector<ClosedPause> m_closedPauses;
     void endLoss(int outcome);
     // a clean hole of the source's picture times (LOSS_MARK_CLEAN): the loss behind is one, how often a warning of a
     // hole or an uneven stretch was said, how often a hole kept was told, the bound of setHoleBound

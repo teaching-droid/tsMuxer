@@ -18,6 +18,14 @@
 
 static constexpr int PTS_CONST_OFFSET = 0;
 
+// A pause that the picture closed with the sound: how long it was (internal ticks), and the time of the source it
+// ended at (INT64_MIN: not known), as the demuxer counts it, or for a track of sound in ns from its first PES
+struct ClosedAt
+{
+    int64_t length;
+    int64_t end;
+};
+
 class AbstractStreamReader : public BaseAbstractStreamReader
 {
    public:

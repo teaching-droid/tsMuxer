@@ -575,6 +575,11 @@ class TSDemuxer final : public AbstractDemuxer
     [[nodiscard]] bool holeWaits(int pid) const override;
     std::vector<int64_t> takeJoinStarts(int pid) override;
     int pictureTrackOf(int pid) override { return pictureOf(pid).pid; }
+    [[nodiscard]] int64_t markOriginOf(const int pid) const override
+    {
+        const auto sound = m_soundGap.find(pid);
+        return sound != m_soundGap.end() ? sound->second.origin : -1;
+    }
     // A file of a join the reader steps over: a regular file with no bytes (see nextJoinFile)
     [[nodiscard]] static bool isEmptyJoinFile(const std::string& name);
     [[nodiscard]] static bool isStreamFile(const std::string& name, bool* notRegular = nullptr);  // a pipe or a device
@@ -617,6 +622,7 @@ class TSDemuxer final : public AbstractDemuxer
         int markVideoJumps = 0;
         int64_t markVideoLoss = 0;
         int64_t markPictureLost = 0;
+        int64_t markPictureRead = INT64_MIN;  // how far the picture was read at the last sign (SoundTimes::pictureLost)
         int markPicturePid = -1;              // the picture of the track there (pictureOf)
         int64_t markFromPicture = INT64_MIN;  // the sound's PES time less the picture's decoding time there
         int farFromPicture = 0;               // PES since then whose distance from the picture moved by > 1 s
@@ -666,6 +672,14 @@ class TSDemuxer final : public AbstractDemuxer
         int steps = 0;        // how often the clock went back before it (ClockSteps)
         int stepsInFile = 0;  // and in its file
     };
+    // A mark of markPicture
+    struct PictureMark
+    {
+        PesAt picture;
+        int64_t kind = 0;
+        bool trusted = false;
+        int64_t count = 0;
+    };
     struct VideoLoss
     {
         PesAt last;
@@ -692,6 +706,7 @@ class TSDemuxer final : public AbstractDemuxer
         // longer ones, up to 10 s, where the sound runs on
         PictureHoles<PesAt> longHoles{8, 2, 10 * 90000};
         std::deque<PictureHoles<PesAt>::Found> waiting;  // holes whose sound is not read yet (handOnHoles)
+        LossPauses<PesAt, PictureMark> pauses{90000};
     };
     std::map<int, VideoLoss> m_videoLoss;
     void noteClockStep(int pid, int64_t pts);
@@ -730,7 +745,11 @@ class TSDemuxer final : public AbstractDemuxer
     // Whether PES marks of the loss were handed on at this PES of a video track
     bool noteVideoLoss(int pid, int64_t pts, int64_t dts, bool damagedPes);
     void markPicture(int pid, const PesAt& pes, int64_t kind, bool trusted, int64_t count);
+    void handOnMark(int pid, const PictureMark& mark);
     void markStep(int pid, int64_t step);
+    // What the sound does at a hole or a loss: false where it is not read that far yet (handOnHoles)
+    bool soundAtHole(int pid, const PictureHoles<PesAt>::Found& found, bool ended, bool anew,
+                     SoundTimes::Answer& answer, const SoundTimes::BesideLoss* loss = nullptr);
     // The marks of the holes whose sound is known (SoundTimes). ended: no more of the file comes; anew: the clock goes
     // on anew
     void handOnHoles(int pid, bool ended, bool anew = false);
@@ -759,7 +778,8 @@ class TSDemuxer final : public AbstractDemuxer
     void endSoundClock();
     // The sound at a hole where it lies far later in the file than the picture: a second look at the file reads on
     // to it, the sound alone. sound: the tracks that are muxed
-    SoundTimes::Answer soundAhead(int pid, const PictureHoles<PesAt>::Found& found, const PIDSet& sound);
+    SoundTimes::Answer soundAhead(int pid, const PictureHoles<PesAt>::Found& found, const PIDSet& sound,
+                                  const SoundTimes::BesideLoss* loss);
     std::unique_ptr<TSDemuxer> m_ahead;
     uint32_t m_aheadFile = 0;  // the file of the join it reads
     bool m_aheadEnded = false;

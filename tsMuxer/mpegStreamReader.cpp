@@ -117,6 +117,20 @@ void MPEGStreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, con
             m_clockStarts.push_back(atByte);
         return;
     }
+    if ((atNs & LOSS_MARK_CLOSED) == LOSS_MARK_CLOSED)
+    {
+        // (its length at the speed of the output, as the sound compares it; its end at the time of the source)
+        const int64_t end = atNs & ~LOSS_MARK_CLOSED;
+        const double length = static_cast<double>(toNs) * INTERNAL_PTS_FREQ / 1e9 * m_markScale;
+        m_closedPauses.push_back({atByte, {std::llround(length), end > 0 ? end : INT64_MIN}, INT64_MIN});
+        return;
+    }
+    if ((atNs & LOSS_MARK_KEPT_STEP) == LOSS_MARK_KEPT_STEP)
+    {
+        const double length = static_cast<double>(toNs) * INTERNAL_PTS_FREQ / 1e9 * m_markScale;
+        m_keptSteps.push_back({atByte, std::llround(length)});
+        return;
+    }
     if ((atNs & LOSS_MARK_STEP) != 0)
     {
         if (m_sourceStepNs == 0)
@@ -130,7 +144,7 @@ void MPEGStreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, con
             m_joinLeads.emplace_back(atByte, (atNs & ~LOSS_MARK_JOINED) / LOSS_MARK_DTS * (INTERNAL_PTS_FREQ / 90000));
         return;
     }
-    const int64_t kindNs = atNs & ~(LOSS_MARK_CLEAN | LOSS_MARK_UNEVEN);
+    const int64_t kindNs = atNs & ~(LOSS_MARK_CLEAN | LOSS_MARK_UNEVEN | LOSS_MARK_KEPT);
     if ((kindNs & 3) == 0)
         return;
     const auto pts = static_cast<int64_t>(static_cast<double>(toNs) * INTERNAL_PTS_FREQ / 1e9);
@@ -139,7 +153,10 @@ void MPEGStreamReader::addTimeJump(const int64_t atByte, const int64_t toNs, con
                   kindNs & (LOSS_MARK_DTS - 1),
                   pts - kindNs % LOSS_MARK_LOST / LOSS_MARK_DTS * (INTERNAL_PTS_FREQ / 90000),
                   kindNs / LOSS_MARK_LOST,
-                  (atNs & LOSS_MARK_CLEAN) != 0};
+                  (atNs & LOSS_MARK_CLEAN) != 0,
+                  (atNs & LOSS_MARK_KEPT) != 0,
+                  {}};
+    mark.steps.swap(m_keptSteps);
     if (m_markScale != 1.0)
     {
         mark.pts = std::llround(static_cast<double>(mark.pts) * m_markScale);
@@ -181,7 +198,25 @@ void MPEGStreamReader::scaleMarks(const double scale)
         {
             mark.pts = std::llround(static_cast<double>(mark.pts) * scale);
             mark.dts = std::llround(static_cast<double>(mark.dts) * scale);
+            for (KeptStep& step : mark.steps) step.length = std::llround(static_cast<double>(step.length) * scale);
         }
+    for (ClosedPause& pause : m_closedPauses)
+        pause.at.length = std::llround(static_cast<double>(pause.at.length) * scale);
+}
+
+// ** A STEP THE SOUND KEEPS IS IN THE COUNT ONCE THE PICTURE WENT ON AFTER IT. ** The time of a mark before a loss is
+// less by the steps right before it that the sound keeps (LOSS_MARK_KEPT), as the pictures are counted on over them.
+// Where a step lies between an earlier loss and the picture the count went on at the time of the source from, that move
+// held it, and the picture went on later by it a second time after the later loss, to the end. So much is taken less
+// from the mark of a picture at atByte (all of it: the mark is one as any other).
+int64_t MPEGStreamReader::keptInCount(const LossMark& mark, const int64_t atByte) const
+{
+    int64_t length = 0;
+    if (m_lossTimedByte >= 0 && atByte >= m_lossTimedByte)
+        for (const KeptStep& step : mark.steps)
+            if (step.atByte <= m_lossTimedByte)
+                length += step.length;
+    return length;
 }
 
 int64_t MPEGStreamReader::joinLeadAt(const int64_t atByte)
@@ -207,8 +242,16 @@ void MPEGStreamReader::endLoss(const int outcome)
 {
     m_lossOutcome = outcome;
     m_outcomeLostTime = m_lossLostTime;
+    m_outcomeTimes = m_lossTimes;
     m_outcomeFromCount = m_lossFromCount;
     m_outcomeLostCount = m_lossLostCount;
+    // (those right before the loss as well; one after the key picture of an earlier loss is none of this one)
+    for (const ClosedPause& pause : m_closedPauses)
+        if (pause.pts != INT64_MIN && pause.pts > m_lossAt - 3 * INTERNAL_PTS_FREQ)
+            m_outcomeClosed.push_back(pause.at);
+    m_closedPauses.erase(std::remove_if(m_closedPauses.begin(), m_closedPauses.end(),
+                                        [](const ClosedPause& pause) { return pause.pts != INT64_MIN; }),
+                         m_closedPauses.end());
 }
 
 // A clean hole of the source's picture times is no loss here (LOSS_MARK_CLEAN): no data is missing, the order count
@@ -280,7 +323,19 @@ void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, co
         m_unevenAhead = m_unevenUnsaid = 0;
         while (!m_unevenMarks.empty() && m_unevenMarks.front().atByte < m_lossJoinByte)
             m_unevenMarks.erase(m_unevenMarks.begin());
+        // (nor is a pause closed before it one of this file)
+        m_closedPauses.erase(std::remove_if(m_closedPauses.begin(), m_closedPauses.end(),
+                                            [this](const ClosedPause& pause) { return pause.atByte < m_lossJoinByte; }),
+                             m_closedPauses.end());
     }
+    // (a pause closed after an earlier loss had ended is taken up here at the next loss only: it was where its picture
+    // was, not here, and one long before this loss is none of it)
+    for (ClosedPause& pause : m_closedPauses)
+        if (pause.pts == INT64_MIN && pause.atByte <= atByte)
+        {
+            const PictureAt* picture = pause.atByte > m_lastPictureByte ? nullptr : holePictureAt(pause.atByte);
+            pause.pts = pause.atByte > m_lastPictureByte ? pts : picture != nullptr ? picture->pts : INT64_MIN / 2;
+        }
     ofThis = beforeOfThis = nullptr;
     int64_t ofThisAt = -1;
     int64_t beforeAt = -1;
@@ -294,6 +349,7 @@ void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, co
             if (!m_afterLoss)
             {
                 m_lossLostTime = 0;
+                m_lossTimes.clear();
                 m_lossLostCount = 0;
                 // the count at the PES right before it (where that PES is not known, the loss is this mark's last
                 // packet only)
@@ -308,9 +364,18 @@ void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, co
                     ++pictures;
             if (m_lossLostTime >= 0 && m_lossBeforeMark.atByte >= 0 && m_lossBeforeMark.atByte < mark.atByte &&
                 ((m_lossBeforeMark.kind | mark.kind) & LOSS_MARK_UNTIMED) == 0 && m_pcrIncPerFrame > 0)
-                m_lossLostTime += (std::max)(mark.dts - m_lossBeforeMark.dts - pictures * m_pcrIncPerFrame, int64_t{0});
+            {
+                const int64_t took =
+                    (std::max)(mark.dts - m_lossBeforeMark.dts - pictures * m_pcrIncPerFrame, int64_t{0});
+                m_lossLostTime += took;
+                if (m_lossTimes.size() < LOSS_TIMES)
+                    m_lossTimes.push_back(took);
+            }
             else
+            {
                 m_lossLostTime = -1;
+                m_lossTimes.clear();
+            }
             m_lossLostCount = (std::max)(m_lossLostCount, mark.lost);
         }
         else if (before && !mark.clean)
@@ -345,10 +410,15 @@ void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, co
                     reaches = true;
                 else
                 {
-                    if (reaches && picture.pts != INT64_MIN)
+                    // (one read between an earlier loss and the picture the count went on at the time of the source
+                    // from still holds the count before that)
+                    const int64_t inCount = keptInCount(mark, picture.byte);
+                    if (reaches && picture.pts != INT64_MIN &&
+                        (picture.byte < m_lossAtByte || picture.byte >= m_lossMovedByte) &&
+                        (!mark.kept || inCount == keptOf(mark) || m_baseCandidates.empty()))
                     {
-                        m_baseCandidates.push_back(mark.pts - picture.pts);
-                        m_baseDtsCandidates.push_back(mark.dts - picture.dts);
+                        m_baseCandidates.push_back(mark.pts + inCount - picture.pts);
+                        m_baseDtsCandidates.push_back(mark.dts + inCount - picture.dts);
                     }
                     break;
                 }
@@ -361,6 +431,8 @@ void MPEGStreamReader::takeLossMarks(const int64_t atByte, const int64_t pts, co
             m_afterLoss = true;
             m_lossDtsMoved = false;
             m_lossAt = pts;
+            m_lossAtByte = mark.atByte;
+            m_lossMovedByte = m_lossTimedByte = -1;
             m_lossClean = mark.clean;
             std::sort(m_baseCandidates.begin(), m_baseCandidates.end());
             std::sort(m_baseDtsCandidates.begin(), m_baseDtsCandidates.end());
@@ -779,10 +851,13 @@ int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, 
             m_holeMove = move;
             m_dtsHoldTo = lastShownBefore(taken, ofThis->pts - shownFrom, move);
         }
+        if (!clean && m_lossOutcome == 1)
+            m_lossTimedByte = atByte;
         if (!clean && m_lossOutcome == 1 && ahead > m_pcrIncPerFrame / 2)
         {
             move = (ahead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
             m_lossMoved += move;
+            m_lossMovedByte = atByte;
             LTRACE(
                 LT_INFO, 2,
                 getCodecInfo().displayName
@@ -864,11 +939,13 @@ int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, 
             pts + move - m_holeMove >= dtsGiven - m_pcrIncPerFrame * getFrameDepth())
             m_shownBack = m_holeMove;
     }
+    const int64_t inCount = beforeOfThis != nullptr ? keptInCount(*beforeOfThis, atByte) : 0;
     if (beforeOfThis != nullptr && (beforeOfThis->kind & LOSS_MARK_UNTIMED) == 0 && !m_afterLoss &&
-        !notBefore(*beforeOfThis))
+        !notBefore(*beforeOfThis) &&
+        (!beforeOfThis->kept || inCount == keptOf(*beforeOfThis) || m_baseCandidates.empty()))
     {
-        m_baseCandidates.push_back(beforeOfThis->pts - (pts + move - m_shownBack));
-        m_baseDtsCandidates.push_back(beforeOfThis->dts - dtsGiven);
+        m_baseCandidates.push_back(beforeOfThis->pts + inCount - (pts + move - m_shownBack));
+        m_baseDtsCandidates.push_back(beforeOfThis->dts + inCount - dtsGiven);
     }
     const int64_t shown =
         readAfter != nullptr && shownMove != nullptr ? anchorHoleMove(taken, atByte, dts + move, *readAfter) : 0;

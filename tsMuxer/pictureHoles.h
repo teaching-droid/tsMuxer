@@ -801,6 +801,47 @@ class SoundTimes
 
     explicit SoundTimes(const int64_t second) : m_second(second) {}
 
+    // Asked for a step of the picture beside lost pictures (LossPauses). lost: the last steps that packets are missing
+    // in, in their order; own: that step, or one close to it that is asked for with it, is one of them; elsewhere: the
+    // sound is that of another file, whose reader is not told how the loss ended
+    struct LostStep
+    {
+        int64_t longerBy;  // than a picture
+        int64_t from;      // as of the step asked for
+        int64_t to;
+        int64_t decoded;  // when the picture before it is decoded
+        int64_t closed;   // how much of it is a pause that is closed (-1: not known yet)
+        bool asked;       // it is the step asked for (the last one, where several are asked for together)
+    };
+    struct BesideLoss
+    {
+        std::vector<LostStep> lost;
+        bool own = false;
+        bool elsewhere = false;
+    };
+    static constexpr int64_t BESIDE = 8;  // the times of the picture are known to an eighth of a second there
+    // The reader of the sound was told at this time that packets of the picture went missing: it can go on at the time
+    // of the source there (SimplePacketizerReader::applyPesMark). decoded: when the last picture read by then is
+    // decoded, or a little more where packets after that one are known to be missing: of a later loss it is not told;
+    // since: the same when it was told before (INT64_MIN: never): the losses up to there it was told of then
+    void pictureLost(const int track, const int64_t time, const int64_t since, const int64_t decoded)
+    {
+        std::vector<Told>& told = m_tracks[track].pictureLost;
+        told.push_back({time, since, decoded});
+        if (told.size() > TOLD_KEPT)
+            told.erase(told.begin());
+    }
+
+    // Its reader was told of packets of the sound itself missing between its marks at these two times: it goes on at
+    // the time of the source there, over all the steps between them, a pause of the picture as well
+    void soundLost(const int track, const int64_t from, const int64_t to)
+    {
+        std::vector<std::pair<int64_t, int64_t>>& told = m_tracks[track].soundLost;
+        told.emplace_back(from, to);
+        if (told.size() > TOLD_KEPT)
+            told.erase(told.begin());
+    }
+
     void reset() { m_tracks.clear(); }
 
     // The next PES or block of a track; lost: the count of its packets lost so far. Its reader goes on at the time of
@@ -814,6 +855,8 @@ class SoundTimes
         Track& sound = m_tracks[track];
         const bool afterLoss = lost != sound.lost && !closes;  // (sound.loss: before a time that was not kept)
         sound.lost = lost;
+        sound.notedBefore = sound.noted;
+        sound.noted = time;
         if (sound.times.empty())
         {
             sound.push({time, 0, sound.loss || afterLoss});
@@ -860,7 +903,10 @@ class SoundTimes
     void lossWaits(const int track, const int64_t time)
     {
         if (Track& sound = m_tracks[track]; sound.lossAt == INT64_MIN)
+        {
             sound.lossAt = time;
+            sound.lossFrom = sound.notedBefore;
+        }
     }
     // It does, and all the steps since the loss are kept, or, with closes, it goes on from its count of the frames, and
     // they are pauses as any
@@ -936,7 +982,7 @@ class SoundTimes
     template <typename Taken>
     [[nodiscard]] Answer over(const int64_t from, const int64_t to, const int64_t length, const Taken& taken,
                               const bool noMore = false, const int reading = -1, const int steps = 0,
-                              const bool elsewhere = false) const
+                              const bool elsewhere = false, const BesideLoss* loss = nullptr) const
     {
         bool paused = false;
         bool unknown = false;
@@ -962,7 +1008,7 @@ class SoundTimes
                 continue;  // it ended before the step, or its file knows none
             if (const Times* before = sound.earlierOver(from, to, steps); before != nullptr)
             {
-                const Answer then = judge(*before, from, to, length, to);
+                const Answer then = judge(*before, from, to, length, to, loss, sound, true);
                 if (then == Answer::RunsOn)
                     return then;
                 paused = paused || then == Answer::Paused;
@@ -983,12 +1029,14 @@ class SoundTimes
             // (once for a hole: each PES or block on the way would be a look at all the steps around it)
             if (!noMore && ((reading != -1 && sound.times.back().time < to + m_second) ||
                             (sound.lossAt != INT64_MIN && sound.lossAt <= to + m_second &&
-                             sound.times.back().time < to + LOSS_TOLD * m_second)))
+                             sound.times.back().time < to + LOSS_TOLD * m_second) ||
+                            (loss != nullptr && sound.lossAt != INT64_MIN && sound.lossFrom <= to + m_second &&
+                             sound.times.back().time < sound.lossAt + LOSS_TOLD * m_second)))
             {
                 unknown = true;
                 continue;
             }
-            const Answer then = judge(sound.times, from, to, length, to + m_second);
+            const Answer then = judge(sound.times, from, to, length, to + m_second, loss, sound, noMore);
             if (then == Answer::RunsOn)
                 return then;
             paused = paused || then == Answer::Paused;
@@ -1006,6 +1054,10 @@ class SoundTimes
 
     // How far the picture is read past a hole before a second look at the file reads on to its sound (64 MiB). A test
     // build may set it lower, so that small files reach the second look.
+    // Beside lost pictures half as far: every loss waits so where the sound has ended, and a larger picture of the same
+    // file held a quarter of the buffer before, at which the data of the smaller one goes out without waiting for its
+    // marks (ContainerToReaderWrapper::readBlock).
+    static int64_t aheadBytes(const bool besideLoss) { return besideLoss ? aheadBytes() / 2 : aheadBytes(); }
     static int64_t aheadBytes()
     {
 #ifdef TSMUXER_TEST_HOOKS
@@ -1058,6 +1110,7 @@ class SoundTimes
     // MatroskaDemuxer::soundPause)
     static constexpr int64_t KEPT_PAUSE = 10;  // seconds
     static constexpr size_t EARLIER = 8;
+    static constexpr size_t TOLD_KEPT = 64;  // pictureLost
     struct Time
     {
         int64_t time;
@@ -1182,6 +1235,14 @@ class SoundTimes
         Time m_last{};
         bool m_empty = true;
     };
+    // Its reader was told of lost packets of the picture (pictureLost)
+    struct Told
+    {
+        int64_t time;
+        int64_t since;
+        int64_t decoded;
+        [[nodiscard]] bool of(const LostStep& step) const { return step.decoded >= since && step.decoded < decoded; }
+    };
     struct Track
     {
         Times times;
@@ -1190,8 +1251,13 @@ class SoundTimes
         int64_t lost = 0;
         bool loss = false;           // packets were lost since the last one kept
         int64_t lossAt = INT64_MIN;  // the first time after a loss of which it is not known what the reader does
+        int64_t lossFrom = INT64_MIN;     // the time before it
+        int64_t noted = INT64_MIN;        // the last time given to note
+        int64_t notedBefore = INT64_MIN;  // and the one before that
         bool restarted = false;      // the times began anew within the file
         int steps = 0;               // how often its clock went back
+        std::vector<Told> pictureLost;
+        std::vector<std::pair<int64_t, int64_t>> soundLost;  // soundLost
         // the times from which on that of the picture went back and this one not yet (stepBack)
         std::vector<int64_t> awaited;
         struct Run
@@ -1328,7 +1394,8 @@ class SoundTimes
     // Whether a run of times of a track pauses at a hole; readTo: how far it has to be read for the answer that it runs
     // on
     [[nodiscard]] Answer judge(const Times& sound, const int64_t from, const int64_t to, const int64_t length,
-                               const int64_t readTo) const
+                               const int64_t readTo, const BesideLoss* loss, const Track& track,
+                               const bool noMore) const
     {
         // the times up to NEAR_HOLE seconds before and after the hole, and a few more
         size_t high = 0;
@@ -1345,22 +1412,102 @@ class SoundTimes
         const auto kept = [&](const size_t i)
         { return times[i].time - times[i - 1].time > KEPT_PAUSE * m_second && !(jump && around(i)); };
         for (size_t i = high; i-- > 1 && times[i].time > from;) quiet = quiet || (around(i) && kept(i));
-        for (size_t i = high; i-- > 1 && times[i].time > from - m_second;)
-            if (times[i - 1].time < to + m_second && !times[i].afterLoss && !kept(i))
+        // Beside lost pictures only the silence whose middle lies at their step: a pause of the sound beside it, that
+        // the picture ran on in or that another step holds, is none of it. (Where in a PES of several frames the
+        // silence is is not known: it can lie before each of them, or after the last.) And where the reader of the
+        // sound was told of a loss at a pause, or at the time after it, and the pause is about as long as what the
+        // picture lost there, it goes on at the time of the source as the picture does; but not at a pause alone,
+        // before the loss (the picture closes it then, and tells it to the reader of the sound). That can be another
+        // loss than the one at this step: sound that lies earlier or later in the file than its picture stands
+        // elsewhere when it is read. What is closed at that loss is not lost there.
+        const auto beside = [&](const size_t i, const int64_t silent, const int64_t first, const int64_t last)
+        {
+            const int64_t half = (std::max)(silent, int64_t{0}) / 2;
+            return times[i].time - half < first - m_second / BESIDE ||
+                   times[i - 1].time + half > last + m_second / BESIDE;
+        };
+        const auto elsewhere = [&](const size_t i, const int64_t silent)
+        { return loss != nullptr && beside(i, silent, from, to); };
+        const auto silence = [&](const size_t i)
+        {
+            const int64_t step = times[i].time - times[i - 1].time;
+            const int64_t holds = times[i - 1].holds;
+            return offSound >= 0 && holds > 0 ? step - holds : (std::max)(step - usual, int64_t{0});
+        };
+        // (a pause that the sound's own loss lies close behind: its reader keeps both as one)
+        const auto withLoss = [&](const size_t i)
+        {
+            return loss != nullptr &&
+                   std::any_of(track.soundLost.begin(), track.soundLost.end(), [&](const auto& lost)
+                               { return times[i - 1].time >= lost.first && times[i].time <= lost.second; });
+        };
+        // (how much of a loss is a pause, where that is not known yet: what the sound is silent there, once it is read
+        // that far; of the loss that is asked for, but for the silence at i, which is looked at)
+        bool unread = false;
+        const auto lostIn = [&](const LostStep& step, const size_t at)
+        {
+            int64_t closed = step.closed;
+            if (closed < 0)
             {
-                const int64_t step = times[i].time - times[i - 1].time;
-                const int64_t holds = times[i - 1].holds;
-                pause += offSound >= 0 && holds > 0 ? step - holds : (std::max)(step - usual, int64_t{0});
+                unread = unread || sound.back().time < step.to + m_second / BESIDE;
+                closed = 0;
+                for (size_t i = 1; i < times.size(); ++i)
+                    if (const int64_t silent = silence(i); silent > usual / 2 && !(step.asked && i == at) &&
+                                                           !times[i].afterLoss && !withLoss(i) &&
+                                                           !beside(i, silent, step.from, step.to))
+                        closed += silent;
+            }
+            return (std::max)(step.longerBy - closed, int64_t{0});
+        };
+        const auto asLost = [&](const size_t i, const int64_t silent, const Told& told)
+        {
+            if (!loss->own && silent <= to - from + m_second / BESIDE)
+                return false;
+            if (silent <= m_second / 4)
+                return true;  // (a loss can take no picture)
+            for (size_t first = 0; loss->own && first < loss->lost.size(); ++first)
+            {
+                int64_t run = 0;
+                for (size_t last = first; last < loss->lost.size() && told.of(loss->lost[last]); ++last)
+                    if (run += lostIn(loss->lost[last], i); std::llabs(silent - run) <= m_second / 4)
+                        return true;
+            }
+            return false;
+        };
+        const auto onTime = [&](const size_t i, const int64_t silent)
+        {
+            return loss != nullptr &&
+                   std::any_of(track.pictureLost.begin(), track.pictureLost.end(),
+                               [&](const Told& told)
+                               {
+                                   return told.time >= times[i].time &&
+                                          told.time <= times[(std::min)(i + 1, times.size() - 1)].time &&
+                                          (loss->elsewhere || asLost(i, silent, told));
+                               });
+        };
+        for (size_t i = high; i-- > 1 && times[i].time > from - m_second;)
+            if (times[i - 1].time < to + m_second && !times[i].afterLoss && !kept(i) && !withLoss(i))
+            {
+                const int64_t silent = silence(i);
+                if (elsewhere(i, silent) || (silent > usual / 2 && onTime(i, silent)))
+                    continue;
+                pause += silent;
                 begins = i - 1;
                 ends = (std::max)(ends, i);
             }
+        // (beside lost pictures the times after it can be those after a loss of the sound: only the silence itself)
         if (offSound >= 0 && ends > 0)
-            pause += lateness(times, 0, begins, begins + 2) - lateness(times, begins, ends, ends, to);
+        {
+            const int64_t late = lateness(times, 0, begins, begins + 2) - lateness(times, begins, ends, ends, to);
+            pause += loss != nullptr ? (std::min)(late, int64_t{0}) : late;
+        }
         pause -= (std::max)(offSound, int64_t{0});
         if (sound.front().time > from || usual <= 0)
             return Answer::Unknown;
         if (quiet)
             return Answer::Silent;
+        if (unread && !noMore)
+            return Answer::Unknown;
         if (pause * 2 >= length)
             return Answer::Paused;
         return sound.back().time >= readTo ? Answer::RunsOn : Answer::Unknown;
@@ -1462,6 +1609,582 @@ class SoundTimes
 
     int64_t m_second;
     std::map<int, Track> m_tracks;
+};
+
+// ** PICTURES LOST BESIDE A PAUSE OF PICTURE AND SOUND. ** After a loss the picture goes on at its time of the source,
+// from the next key picture (MPEGStreamReader::lossMove). Where the source pauses there too, or before that key
+// picture, that time holds the pause, but the sound closes it: the picture came late by the pause, to the end. So each
+// step of the picture's decoding times in a loss, among the last pictures before it and while its marks run on, that is
+// longer than the others is asked of the sound: what the sound closes there is taken off the times of the marks from
+// that picture on. The marks wait until the sound is read that far, and the picture's data with them (firstWaiting).
+//
+// ** A PICTURE CAN BE DECODED BEFORE THE PAUSE AND SHOWN AFTER IT. ** With pictures shown out of their order the
+// decoding times step on at the pause only some pictures later than the first one shown after it. The time of showing
+// of such a picture holds the pause, its decoding time does not: with only the pictures from that step on made less by
+// the pause, one that a loss is measured at kept it, and the picture came late by the pause, to the end (H.264, HEVC
+// and VVC with several B pictures in a row). Such a picture is shown longer after its decoding than those before it:
+// its mark waits until the decoding times have come to where the step would be (early), and the pause is taken off its
+// time of showing alone (closedShown).
+//
+// Picture: as of PictureHoles, with an int64_t byte, where it begins in the data of the track. Mark: what is handed to
+// the reader, with a member picture.
+template <typename Picture, typename Mark>
+class LossPauses
+{
+   public:
+    struct Step
+    {
+        Picture before;  // the pictures around it, in decoding order
+        Picture after;
+        int64_t from;  // when they are shown, but for the order of the pictures
+        int64_t to;
+        int64_t step;           // the usual one
+        int64_t longerBy;       // than that
+        bool lost;              // packets of the picture are missing in it
+        int64_t number = 0;     // of the long steps: two can end at the same picture in decoding order
+        bool newClock = false;  // within a second after a step of the clock
+        int64_t count = 0;      // the pictures read by then
+        int64_t decoded = 0;    // when the picture before it is
+    };
+
+    // second: in the unit of the times
+    explicit LossPauses(const int64_t second) : m_second(second) {}
+
+    // The next picture in decoding order; decoded: when it is decoded; timed: its times are right, and on the clock of
+    // the one before; lost: packets are missing before it
+    void add(const Picture& picture, const int64_t decoded, const bool timed, const bool lost)
+    {
+        if (!timed)
+        {
+            m_last = INT64_MIN;
+            noMore();
+            m_usualLeads.clear();
+            return;
+        }
+        noteEarly(picture, decoded);
+        if (m_lastTimed != INT64_MIN && (decoded < m_lastTimed - m_second || decoded > m_lastTimed + 10 * m_second))
+            m_clockFrom = decoded;
+        m_lastTimed = decoded;
+        m_leads.push_back(picture.pts - decoded);
+        if (m_leads.size() > KEPT)
+            m_leads.pop_front();
+        if (m_last != INT64_MIN && decoded > m_last)
+        {
+            const int64_t step = decoded - m_last;
+            int64_t usual = 0;
+            int64_t longest = 0;
+            usualSteps(usual, longest);
+            if (usual > 0 && step > longest + usual / 2)
+            {
+                const int64_t lead = (std::max)(*std::min_element(m_leads.begin(), m_leads.end()), int64_t{0});
+                if (step <= 10 * m_second)
+                    m_long.push_back(
+                        Step{m_before, picture, m_last + lead, decoded + lead, usual, step - usual, lost, ++m_number,
+                             m_clockFrom != INT64_MIN && m_last >= m_clockFrom && m_last < m_clockFrom + m_second,
+                             m_count, m_last});
+                if (m_long.size() > KEPT)
+                    m_long.pop_front();
+                if (++m_longInRow > 3)  // the pictures come at another rate
+                    m_steps.clear();
+            }
+            else
+            {
+                m_longInRow = 0;
+                m_steps.push_back(step);
+                if (m_steps.size() > KEPT)
+                    m_steps.pop_front();
+            }
+        }
+        else if (m_last != INT64_MIN && m_last - decoded <= m_second)
+            return;  // (times of showing alone, in decoding order: the latest one counts)
+        m_last = decoded;
+        m_before = picture;
+    }
+
+    // The next picture is one of another file: the steps not asked yet are none of its loss, and those asked lie close
+    // to none of it, wherever its times begin. lastByte: where the last picture of this file begins
+    void endFile(const int64_t lastByte)
+    {
+        m_fileEnds.push_back(lastByte);
+        m_long.clear();
+        m_asked.clear();
+        noMore();
+        m_usualLeads.clear();
+        m_last = m_lastTimed = m_clockFrom = INT64_MIN;
+    }
+
+    // No picture comes that could tell more
+    void noMore()
+    {
+        for (Early& early : m_early) early.passed = true;
+        m_passedTo = m_number;
+    }
+    // A picture shown longer after its decoding than those before it: it can be shown after a pause it is decoded
+    // before
+    [[nodiscard]] bool early(const int64_t byte) const
+    {
+        const Early* early = earlyAt(byte);
+        return early != nullptr && !early->passed;
+    }
+
+    // The marks of a loss go to the reader: the long steps since a picture are asked of the sound
+    void ask(const int64_t sinceByte)
+    {
+        for (const Step& step : m_long)
+            if (step.after.byte > sinceByte && step.number > m_askedTo)
+            {
+                // (before the mark of a picture decoded before it and shown after it, which waits for it)
+                const auto place = std::find_if(
+                    m_waiting.begin(), m_waiting.end(),
+                    [&](const Waiting& next)
+                    {
+                        const Early* early = next.early && !next.asked ? earlyAt(next.mark.picture.byte) : nullptr;
+                        return early != nullptr && inOneFile(early->byte, step.after.byte) &&
+                               shownAfter(step.from, step.to, early->pts);
+                    });
+                m_waiting.insert(place, {step, Mark{}, true, false});
+                m_askedTo = step.number;
+            }
+    }
+
+    // A mark: true where it waits for the answers before it
+    bool waits(const Mark& mark)
+    {
+        const bool early = this->early(mark.picture.byte);
+        if (m_waiting.empty() && !early)
+            return false;
+        m_waiting.push_back({Step{}, mark, false, early});
+        return true;
+    }
+    [[nodiscard]] bool waiting() const { return !m_waiting.empty(); }
+
+    // Where the data begins that is held back until its marks are known (INT64_MAX: nowhere)
+    [[nodiscard]] int64_t firstWaiting() const
+    {
+        // (they are asked in the order of their places, but for those a picture before them waits for)
+        int64_t first = INT64_MAX;
+        bool asked = false;
+        for (const Waiting& next : m_waiting)
+        {
+            if (next.early && !next.asked)
+                return (std::min)(first, next.mark.picture.byte);
+            if (next.asked && !asked)
+                first = next.step.after.byte;
+            asked = asked || next.asked;
+        }
+        return first;
+    }
+
+    // A step right before the loss that packets are not missing in and that the sound keeps: the pictures are counted
+    // on over it, and measured after it, the picture came early by it, to the end. So much is taken off the time of the
+    // mark of a picture at a byte of the data, the marks in the order they go to the reader (before: it is one before a
+    // loss), for the count to be measured as before that step. pts: closedBefore; since: the steps after this byte
+    // count (-1: after the first of those marks). steps: those it is made of, each with the picture after it.
+    struct Kept
+    {
+        int64_t byte;
+        int64_t length;
+    };
+    [[nodiscard]] int64_t keptBefore(const int64_t byte, const bool before, std::vector<Kept>& steps,
+                                     const int64_t pts = INT64_MAX, const int64_t since = -1)
+    {
+        if (!before)
+        {
+            if (m_firstBefore >= 0)
+                m_afterLoss = byte;  // (the marks before a loss are followed by the one after it)
+            m_firstBefore = -1;
+            return 0;
+        }
+        if (m_firstBefore < 0)
+            m_firstBefore = byte;
+        int64_t length = 0;
+        for (const auto& [number, kept] : m_kept)
+            if (kept.byte > (since < 0 ? m_firstBefore : since) && kept.byte <= byte && !shownBefore(kept, byte, pts) &&
+                // (after an earlier loss the picture went on at its time of the source, with the steps before that
+                // loss)
+                (kept.byte > m_afterLoss || byte < m_afterLoss))
+            {
+                length += kept.length;
+                steps.push_back({kept.byte, kept.length});
+            }
+        return length;
+    }
+
+    // How much is closed before the picture at a byte of the data. pts: when it is shown, on the clock of the steps,
+    // where the place of a step is that of the first picture shown after it: in decoding order, pictures shown before
+    // the step can follow that one.
+    [[nodiscard]] int64_t closedBefore(const int64_t byte, const int64_t pts = INT64_MAX) const
+    {
+        int64_t closed = 0;
+        for (const Closed& pause : m_closed)
+            if (pause.byte <= byte && !shownBefore(pause, byte, pts))
+                closed += pause.length;
+        return closed;
+    }
+
+    // How much is closed between the picture at a byte of the data and the time it is shown at. ofShowing: the steps
+    // are those of the times of showing; else a picture shown no longer after its decoding than others is shown before
+    // the pause, though a short pause can seem to end before that.
+    [[nodiscard]] int64_t closedShown(const int64_t byte, const int64_t pts, const bool ofShowing = false) const
+    {
+        if (!ofShowing && earlyAt(byte) == nullptr)
+            return 0;
+        int64_t closed = 0;
+        for (const Closed& pause : m_closed)
+            if (pause.byte > byte && shownAfter(pause.from, pause.to, pts) && inOneFile(byte, pause.byte))
+                closed += pause.length;
+        return closed;
+    }
+
+    // How much is closed between when the picture at a byte of the data is decoded and when it is shown, both on the
+    // clock of the steps, which are those of the times of showing
+    [[nodiscard]] int64_t closedAhead(const int64_t byte, const int64_t decoded, const int64_t pts) const
+    {
+        int64_t closed = 0;
+        for (const Closed& pause : m_closed)
+            if (const int64_t middle = pause.from + (pause.to - pause.from) / 2;
+                decoded < middle && pts >= middle &&
+                inOneFile((std::min)(byte, pause.byte), (std::max)(byte, pause.byte)))
+                closed += pause.length;
+        return closed;
+    }
+
+    // A picture decoded before a pause that the sound keeps and shown after it, with pictures lost in it: how far its
+    // time of showing lies off the count of the pictures is not known, so it measures nothing before the loss, or only
+    // where no other picture does. (Both times on the clock of the steps, which are those of the times of showing.)
+    [[nodiscard]] bool keptAhead(const int64_t byte, const int64_t decoded, const int64_t pts) const
+    {
+        return std::any_of(m_keptLost.begin(), m_keptLost.end(),
+                           [&](const Closed& pause)
+                           {
+                               const int64_t middle = pause.from + (pause.to - pause.from) / 2;
+                               return decoded < middle && pts >= middle &&
+                                      inOneFile((std::min)(byte, pause.byte), (std::max)(byte, pause.byte));
+                           });
+    }
+
+    // sound(step, length, lost, answer): what the sound does there (SoundTimes::over, BesideLoss), false where it is
+    // not read that far;
+    // closed(byte, from, to, length): so much of the step is closed, for the pictures from the one at byte on;
+    // hand(mark): a mark that waited goes to the reader
+    template <typename Sound, typename Close, typename Hand>
+    void settle(const Sound& sound, const Close& closed, const Hand& hand)
+    {
+        while (!m_waiting.empty())
+        {
+            if (!m_waiting.front().asked)
+            {
+                const Mark mark = m_waiting.front().mark;
+                if (m_waiting.front().early && !stepsPassed(mark.picture.byte))
+                    return;
+                m_waiting.pop_front();
+                hand(mark);
+                continue;
+            }
+            const Step step = m_waiting.front().step;
+            // (half a second more of the picture, for a pause right behind the loss: leaveNext)
+            const bool moreToCome =
+                step.number > m_passedTo && m_last < step.to + m_second / 2 && m_count - step.count < 2 * REORDER;
+            if (m_waiting.front().early && moreToCome)
+                return;
+            leaveOutAsked(step);
+            // (the silence of two steps close to each other is that of both: asked for them together)
+            constexpr int64_t NEAR = 2;
+            const bool together = !m_asked.empty() && step.from >= m_asked.front().from &&
+                                  step.from <= m_asked.back().to + NEAR * m_second / SoundTimes::BESIDE;
+            Step whole = step;
+            bool own = step.lost;
+            int64_t before = 0;
+            if (together)
+            {
+                whole.from = m_asked.front().from;
+                for (const Closed& asked : m_asked)
+                {
+                    whole.longerBy += asked.longerBy;
+                    own = own || asked.lost;
+                    before += asked.length;
+                }
+            }
+            SoundTimes::BesideLoss lost;
+            lost.own = own;
+            for (const Step& other : m_long)
+                if (const auto known = m_closedOf.find(other.number); other.lost)
+                    lost.lost.push_back({other.longerBy, other.from, other.to, other.decoded,
+                                         known != m_closedOf.end() ? known->second : -1, other.number == step.number});
+            int64_t length = 0;
+            if (!soundCloses(whole, lost, sound, length))
+                return;
+            if (step.lost && length > before)
+            {
+                if (moreToCome)
+                {
+                    m_waiting.front().early = true;
+                    return;
+                }
+                if (!leaveNext(step, whole, lost, sound, before, length))
+                    return;
+            }
+            m_waiting.pop_front();
+            // (more than this step has: the ones before it hold it, whose silence was not told apart from what is lost
+            // beside them)
+            int64_t rest = length - before - step.longerBy;
+            if (together)
+                for (auto asked = m_asked.rbegin(); asked != m_asked.rend() && rest > step.step / 2; ++asked)
+                    if (const int64_t more = (std::min)(rest, asked->longerBy - asked->length); more > step.step / 2)
+                    {
+                        rest -= more;
+                        asked->length += more;
+                        if (const auto known = m_closedOf.find(asked->number); known != m_closedOf.end())
+                            known->second += more;
+                        if (const auto kept = m_kept.find(asked->number); kept != m_kept.end())
+                            kept->second.length -= more;
+                        m_closed.push_back(
+                            {asked->byte, asked->from, asked->to, more, more, asked->lost, asked->number});
+                        closed(firstShown(m_closed.back()), asked->from, asked->to, more);
+                    }
+            length = (std::min)(length - before, step.longerBy);
+            if (length <= step.step / 2)
+                length = 0;
+            // (one with nothing missing in it is closed as a whole, as beside no loss: the silence is known to a PES or
+            // block of the sound only)
+            else if (!step.lost && length * 2 >= step.longerBy)
+                length = step.longerBy;
+            if (step.lost)
+                m_closedOf[step.number] = length;
+            if (m_closedOf.size() > KEPT)
+                m_closedOf.erase(m_closedOf.begin());
+            if (!together)
+                m_asked.clear();
+            m_asked.push_back({step.after.byte, step.from, step.to, length, step.longerBy, step.lost, step.number});
+            // (not right after a step of the clock: a PES or two of the sound on that clock do not tell whether it
+            // keeps the step or closes it with the clock's, and taken for kept the picture came late by it, to the end)
+            if (!step.lost && !step.newClock && step.longerBy - length > step.step / 2)
+            {
+                m_kept[step.number] = m_asked.back();
+                m_kept[step.number].length = step.longerBy - length;
+                if (m_kept.size() > KEPT)
+                    m_kept.erase(m_kept.begin());
+            }
+            if (step.lost && step.longerBy - length > m_second / SoundTimes::BESIDE)
+            {
+                m_keptLost.push_back(m_asked.back());
+                if (m_keptLost.size() > KEPT)
+                    m_keptLost.pop_front();
+            }
+            if (length == 0)
+                continue;
+            m_closed.push_back(m_asked.back());
+            closed(firstShown(m_closed.back()), step.from, step.to, length);
+        }
+    }
+
+   private:
+    static constexpr size_t KEPT = 16;
+    struct Waiting
+    {
+        Step step;
+        Mark mark;
+        bool asked;  // the step, not the mark
+        bool early;  // the mark waits for the decoding times (stepsPassed); a step that the sound answered: for more
+                     // of the picture
+    };
+    struct Closed
+    {
+        int64_t byte;
+        int64_t from;
+        int64_t to;
+        int64_t length;
+        int64_t longerBy;  // of the step
+        bool lost;
+        int64_t number;
+    };
+
+    // A picture shown longer after its decoding than those before it
+    struct Early
+    {
+        int64_t byte;
+        int64_t pts;
+        int64_t due;    // decoding times up to here are before it
+        int64_t count;  // the pictures read by then
+        bool passed;    // no mark waits for it any more
+    };
+    void noteEarly(const Picture& picture, const int64_t decoded)
+    {
+        ++m_count;
+        int64_t usual = 0;
+        int64_t longest = 0;
+        usualSteps(usual, longest);
+        const int64_t lead = picture.pts - decoded;
+        if (usual > 0 && m_usualLeads.size() > 3)
+        {
+            const int64_t most = *std::max_element(m_usualLeads.begin(), m_usualLeads.end());
+            // (a stream that begins to order its pictures deeper goes on so: more than a few in a row are usual)
+            if (lead > most + usual / 2 && lead <= most + 10 * m_second && ++m_earlyInRow <= REORDER)
+            {
+                m_early.push_back({picture.byte, picture.pts, picture.pts - most - usual / 2, m_count, false});
+                if (m_early.size() > KEPT)
+                    m_early.pop_front();
+                return;
+            }
+        }
+        m_earlyInRow = 0;
+        m_usualLeads.push_back(lead);
+        if (m_usualLeads.size() > KEPT)
+            m_usualLeads.pop_front();
+    }
+    [[nodiscard]] const Early* earlyAt(const int64_t byte) const
+    {
+        for (const Early& early : m_early)
+            if (early.byte == byte)
+                return &early;
+        return nullptr;
+    }
+    // The decoding times have come to where a step before the picture at byte is shown would be
+    [[nodiscard]] bool stepsPassed(const int64_t byte) const
+    {
+        const Early* early = earlyAt(byte);
+        return early == nullptr || early->passed || m_last >= early->due || m_count - early->count >= REORDER;
+    }
+    [[nodiscard]] bool shownAfter(const int64_t from, const int64_t to, const int64_t pts) const
+    {
+        return pts >= from + (to - from) / 2 && pts <= to + 2 * m_second;
+    }
+    // No other file begins between two pictures
+    [[nodiscard]] bool inOneFile(const int64_t byte, const int64_t later) const
+    {
+        return std::none_of(m_fileEnds.begin(), m_fileEnds.end(),
+                            [&](const int64_t end) { return byte <= end && later > end; });
+    }
+    // The first picture shown after a pause, in decoding order
+    [[nodiscard]] int64_t firstShown(const Closed& pause) const
+    {
+        int64_t first = pause.byte;
+        for (const Early& early : m_early)
+            if (early.byte < first && shownAfter(pause.from, pause.to, early.pts))
+                first = early.byte;
+        return first;
+    }
+
+    // Pictures lost again and again, close to each other: the steps more than two seconds before this one are asked for
+    // no longer, up to one whose sound holds nothing that was closed at those
+    void leaveOutAsked(const Step& step)
+    {
+        constexpr size_t MOST = 64;
+        size_t leave = m_asked.size() > MOST ? m_asked.size() - MOST : 0;
+        int64_t closedTo = INT64_MIN;  // the end of the last one closed
+        for (size_t i = 0; i + 1 < m_asked.size() && m_asked[i].to < step.from - 2 * m_second; ++i)
+        {
+            if (m_asked[i].length > 0)
+                closedTo = m_asked[i].to;
+            if (closedTo < m_asked[i + 1].from - m_second / SoundTimes::BESIDE)
+                leave = (std::max)(leave, i + 1);
+        }
+        m_asked.erase(m_asked.begin(), m_asked.begin() + static_cast<std::ptrdiff_t>(leave));
+    }
+
+    // Whether the picture at a byte is shown before the step (up to a second before it: the clock can begin anew after
+    // the step). A picture of a later file is not, wherever the clock of that file stands: set against the times of the
+    // file before, a pause closed in one file of a join of Matroska files was taken off some marks of a loss in the
+    // next file and not off others, and the picture there came late by the pause, to the end.
+    [[nodiscard]] bool shownBefore(const Closed& step, const int64_t byte, const int64_t pts) const
+    {
+        if (std::any_of(m_fileEnds.begin(), m_fileEnds.end(),
+                        [&](const int64_t end) { return step.byte <= end && byte > end; }))
+            return false;
+        return pts < step.from + (step.to - step.from) / 2 && pts >= step.from - m_second;
+    }
+
+    // The middle one of the last steps, and the longest one up to twice as long (pulldown, fields beside frames)
+    void usualSteps(int64_t& usual, int64_t& longest) const
+    {
+        if (m_steps.size() < 3)
+            return;
+        std::vector<int64_t> steps(m_steps.begin(), m_steps.end());
+        std::sort(steps.begin(), steps.end());
+        usual = steps[steps.size() / 2];
+        for (const int64_t step : steps)
+            if (step <= 2 * usual)
+                longest = step;
+    }
+
+    // ** A SHORT PAUSE RIGHT AFTER A LOSS IS NONE OF IT. ** Beside a loss the sound's silence is known to an eighth of
+    // a second: a pause of up to a quarter that begins right after the picture the loss ends at was taken for one in
+    // the loss, and the picture came early by the pictures lost, to the end, each time. Where the next step of the
+    // pictures lies so close and nothing is lost in it, only what the sound closes at both together more than at that
+    // one alone is closed in the loss. False: not all is read yet
+    template <typename Sound>
+    bool leaveNext(const Step& step, const Step& whole, const SoundTimes::BesideLoss& lost, const Sound& sound,
+                   const int64_t before, int64_t& length) const
+    {
+        const auto next = std::find_if(m_long.begin(), m_long.end(),
+                                       [&](const Step& other)
+                                       {
+                                           return other.number > step.number && !other.lost &&
+                                                  other.from >= step.to - step.step &&
+                                                  other.from <= step.to + m_second / SoundTimes::BESIDE;
+                                       });
+        if (next == m_long.end())
+            return true;
+        Step both = whole;
+        both.to = next->to;
+        both.longerBy += next->longerBy;
+        int64_t all = 0;
+        int64_t own = 0;
+        if (!soundCloses(both, lost, sound, all) || !soundCloses(*next, {}, sound, own))
+            return false;
+        length = (std::min)(length, (std::max)(all - own, before));
+        return true;
+    }
+
+    // How long the sound is silent there, which is asked for by lengths: it pauses where that is at least half of one
+    template <typename Sound>
+    bool soundCloses(const Step& step, const SoundTimes::BesideLoss& lost, const Sound& sound, int64_t& length) const
+    {
+        auto answer = SoundTimes::Answer::None;
+        if (!sound(step, step.step, lost, answer))
+            return false;
+        if (answer != SoundTimes::Answer::Paused)
+            return true;
+        int64_t least = step.step / 2;
+        int64_t most = step.longerBy + 1;
+        while (most - least > m_second / 1000)
+        {
+            const int64_t middle = least + (most - least) / 2;
+            if (sound(step, 2 * middle, lost, answer) && answer == SoundTimes::Answer::Paused)
+                least = middle;
+            else
+                most = middle;
+        }
+        length = most > step.longerBy ? step.longerBy : least;
+        return true;
+    }
+
+    int64_t m_second;
+    int64_t m_last = INT64_MIN;       // the decoding time of the picture before
+    int64_t m_clockFrom = INT64_MIN;  // that of the first one after the last step of the clock
+    int64_t m_lastTimed = INT64_MIN;  // that of the last one with a right time
+    Picture m_before{};
+    std::deque<int64_t> m_leads;        // of the last pictures: when they are shown less when they are decoded
+    static constexpr int REORDER = 16;  // pictures
+    std::deque<int64_t> m_usualLeads;   // of those that are not early
+    std::deque<Early> m_early;
+    int m_earlyInRow = 0;
+    int64_t m_count = 0;  // the pictures read
+    std::deque<int64_t> m_steps;
+    std::deque<Step> m_long;  // the last steps longer than those
+    int m_longInRow = 0;
+    int64_t m_number = 0;
+    int64_t m_askedTo = 0;                  // the number of the last step asked
+    int64_t m_passedTo = 0;                 // that of the last one no picture comes after that could tell more
+    std::map<int64_t, int64_t> m_closedOf;  // by its number: how much of a step with pictures lost in it is closed
+    std::map<int64_t, Closed> m_kept;       // keptBefore: by the number of the step
+    std::deque<Closed> m_keptLost;          // the last steps with pictures lost in them that the sound keeps
+    std::vector<int64_t> m_fileEnds;        // the last picture of each file before this one
+    int64_t m_afterLoss = -1;               // the mark after the last loss
+    int64_t m_firstBefore = -1;             // the first of the marks before the loss that is told now
+    std::deque<Waiting> m_waiting;          // in the order they go to the reader
+    std::vector<Closed> m_closed;
+    std::vector<Closed> m_asked;  // the last steps asked, close to each other
 };
 
 // The sound of a file of a join that is read, kept for the holes of another file: that one may be read behind it
