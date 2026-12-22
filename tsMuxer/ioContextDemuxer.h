@@ -3,7 +3,10 @@
 #ifndef IO_CONTEXT_DEMUXER_H_
 #define IO_CONTEXT_DEMUXER_H_
 
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "abstractDemuxer.h"
@@ -58,70 +61,42 @@ enum class IOContextTrackType
     DATA = 0x40
 };
 
+// A track of a file as its reader keeps it, whatever the container. It owns what it holds.
 struct Track
 {
-    // Everything zero, empty or null
-    Track()
-        : type(IOContextTrackType::UNDEFINED),
-          num(0),
-          uid(0),
-          stream_index(0),
-          name(nullptr),
-          language{},
-          languageBCP47{},
-          hasLanguageElement(false),
-          codec_id(nullptr),
-          codec_name(nullptr),
-          codec_priv(nullptr),
-          codec_priv_size(0),
-          parsed_priv_data(nullptr),
-          default_duration(0),
-          codecDelayNs(0),
-          timestampScale(0.0),
-          encodingAlgo(0),
-          encodingAlgoPriv(),
-          flags(0)
+    // What it is
+    IOContextTrackType kind = IOContextTrackType::UNDEFINED;
+    int64_t number = 0;  // the number the blocks of the file name it by
+    uint64_t uid = 0;
+    bool isDefault = false;      // the file marks it as one to be played without being asked for
+    bool blocksDropped = false;  // nothing of it is read: the file does not say what it holds
+
+    // Its codec
+    std::optional<std::string> codecId;              // as the file names it; an empty name is not the same as none
+    std::vector<uint8_t> codecPrivate;               // the settings the file holds for the decoder
+    bool codecPrivateGiven = false;                  // the file has an element for them, if only an empty one
+    std::unique_ptr<ParsedTrackPrivData> converter;  // makes packets of its stored frames; none: they go as they are
+
+    // Its texts
+    std::string title;
+    std::string language;        // three letters, empty where the file gives none
+    std::string languageTag;     // the language as a tag (pt-BR, es-419, zh-Hant), empty where the file gives none
+    bool languageGiven = false;  // the file names the language itself, rather than leaving it to the default
+
+    // Its times
+    uint64_t frameNs = 0;   // how long a frame lasts, 0 where the file does not say
+    int64_t delayNs = 0;    // the samples of a block begin that much before its time
+    double timeFactor = 0;  // the times of its blocks are to be multiplied by it, 0 for none
+
+    // How its frames are packed: below 0 not at all, else the number of the method, and the bytes that belong to it
+    int32_t packing = -1;
+    std::vector<uint8_t> packingData;
+
+    [[nodiscard]] int codecPrivateSize() const { return static_cast<int>(codecPrivate.size()); }
+    [[nodiscard]] bool codecIdBegins(const std::string_view with) const
     {
+        return codecId && codecId->starts_with(with);
     }
-
-    // Frees the owned texts, the private bytes and the converter
-    ~Track()
-    {
-        delete[] name;
-        delete[] codec_id;
-        delete[] codec_name;
-        delete[] codec_priv;
-        delete parsed_priv_data;
-    }
-
-    IOContextTrackType type;
-    // Track number in the file, track UID, and the index the rest of the program knows the track by
-    int64_t num;
-    uint64_t uid;
-    int stream_index;
-
-    char* name;
-    char language[4];
-    // The Matroska LanguageBCP47 element as it stands (pt-BR, es-419, zh-Hant), empty without one.
-    // 40 characters held a tag such as de-CH, but a tag with its extensions and private parts can be longer, and one
-    // of 40 or more was dropped without a word.
-    char languageBCP47[256];
-    bool hasLanguageElement;  // the Language element was there, rather than its default
-
-    char* codec_id;
-    char* codec_name;
-
-    unsigned char* codec_priv;
-    int codec_priv_size;
-    ParsedTrackPrivData* parsed_priv_data;
-    uint64_t default_duration;
-    int64_t codecDelayNs;   // Matroska CodecDelay: the samples of a block begin that much before its time
-    double timestampScale;  // Matroska TrackTimestampScale; 0 when the track has none (as 1)
-
-    int32_t encodingAlgo;                   // compression algorithm
-    std::vector<uint8_t> encodingAlgoPriv;  // compression parameters
-    // Track flag bits (default, forced, ...)
-    int flags;
 };
 
 class IOContextDemuxer : public AbstractDemuxer

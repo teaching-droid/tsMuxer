@@ -65,14 +65,6 @@ uint64_t valueMask(const int width) { return (uint64_t{1} << (7 * width)) - 1; }
 // The part of a number's first byte that belongs to its value
 uint64_t valueOfFirst(const int first, const int width) { return static_cast<uint64_t>(first & (0xFF >> width)); }
 
-// A copy of a text as the track record holds it (freed with it)
-char* heldText(const std::string& text)
-{
-    auto* copy = new char[text.size() + 1];
-    memcpy(copy, text.c_str(), text.size() + 1);
-    return copy;
-}
-
 // A real number cut to a whole one; one that does not fit becomes the lowest number of the type
 template <typename Int>
 Int cutToWhole(const double value)
@@ -452,13 +444,11 @@ void MatroskaDemuxer::readHeader(Element first)
         readAfterClusters(kIdInfo);
     if (num_tracks == 0)
         readAfterClusters(kIdTracks);
-    int streams = 0;
     for (int i = 0; i < num_tracks; ++i)
     {
-        tracks[i]->stream_index = tracks[i]->codec_id != nullptr ? streams++ : -1;
-        if (tracks[i]->stream_index < 0)
-            continue;  // its blocks are dropped
-        makeTrackConverter(tracks[i]);
+        tracks[i]->blocksDropped = !tracks[i]->codecId;
+        if (!tracks[i]->blocksDropped)
+            makeTrackConverter(tracks[i]);
     }
     finishTrackSetup();
 }
@@ -672,9 +662,9 @@ void MatroskaDemuxer::readTrackEntry(const Element& entry)
 {
     std::unique_ptr<MkvTrack, void (*)(MatroskaTrack*)> unlisted(new MkvTrack(), freeTrack);
     MkvTrack& track = *unlisted;
-    track.encodingAlgo = FRAMES_AS_THEY_ARE;
-    track.flags = kTrackFlagDefault;
-    memcpy(track.language, "eng", 4);
+    track.packing = FRAMES_AS_THEY_ARE;
+    track.isDefault = true;
+    track.language = "eng";
     int place = -1;  // in the track list
 
     eachChild(entry,
@@ -707,17 +697,17 @@ void MatroskaDemuxer::readTrackEntry(const Element& entry)
 // Whether the entry can be of the kind a TrackType names: the kind it has first stays
 bool MatroskaDemuxer::takeTrackType(MkvTrack& track, const int32_t value)
 {
-    if (track.type != MatroskaTrackType::UNDEFINED)
+    if (track.kind != MatroskaTrackType::UNDEFINED)
     {
-        if (value == static_cast<int32_t>(track.type))
+        if (value == static_cast<int32_t>(track.kind))
             return true;
         LTRACE(LT_INFO, 0, "A second, different track type in one track entry is ignored");
         return false;
     }
     for (const auto kind : {MatroskaTrackType::VIDEO, MatroskaTrackType::AUDIO, MatroskaTrackType::SUBTITLE})
         if (value == static_cast<int32_t>(kind))
-            track.type = kind;
-    if (track.type == MatroskaTrackType::UNDEFINED)
+            track.kind = kind;
+    if (track.kind == MatroskaTrackType::UNDEFINED)
         LTRACE(LT_INFO, 0, "Track type " << static_cast<uint32_t>(value) << " is not video, sound or subtitles");
     return true;
 }
@@ -727,9 +717,9 @@ void MatroskaDemuxer::readTrackField(MkvTrack& track, Element& child)
     // The Video or Audio element belongs to a track of its kind, and an entry of no kind yet becomes one by it
     const auto settingsFit = [&](const MatroskaTrackType kind, const char* what)
     {
-        if (track.type == MatroskaTrackType::UNDEFINED)
-            track.type = kind;
-        if (track.type == kind)
+        if (track.kind == MatroskaTrackType::UNDEFINED)
+            track.kind = kind;
+        if (track.kind == kind)
             return takeExtent(child);
         LTRACE(LT_INFO, 0, "The " << what << " settings of a track of another kind are skipped");
         skip(child);
@@ -739,34 +729,27 @@ void MatroskaDemuxer::readTrackField(MkvTrack& track, Element& child)
     {
     case kIdTrackNumber:
         if (const auto value = takeUnsigned(child))
-            track.num = static_cast<int64_t>(*value);
+            track.number = static_cast<int64_t>(*value);
         break;
     case kIdTrackUID:
         if (const auto value = takeUnsigned(child))
             track.uid = *value;
         break;
     case kIdCodecID:
-        if (const auto text = takeText(child))
-        {
-            char* id = heldText(*text);
-            delete[] track.codec_id;
-            track.codec_id = id;
-        }
+        if (auto text = takeText(child))
+            track.codecId = std::move(text);
         break;
     case kIdCodecPrivate:
-        if (auto body = takeBinary(child))
+        if (const auto body = takeBinary(child))
         {
-            delete[] track.codec_priv;
-            track.codec_priv = body->bytes.release();
-            track.codec_priv_size = body->size;
+            track.codecPrivate.assign(body->bytes.get(), body->bytes.get() + body->size);
+            track.codecPrivateGiven = true;
         }
         break;
     case kIdName:
         if (const auto text = takeText(child))
         {
-            char* name = heldText(*text);
-            delete[] track.name;
-            track.name = name;
+            track.title = *text;
             diagReport::addName(*text, "track name");
         }
         break;
@@ -774,30 +757,30 @@ void MatroskaDemuxer::readTrackField(MkvTrack& track, Element& child)
         if (const auto text = takeText(child))
             if (const std::string code = text->substr(0, text->find('-')); code.size() == 3)
             {
-                memcpy(track.language, code.c_str(), 4);
-                track.hasLanguageElement = true;
+                track.language = code;
+                track.languageGiven = true;
             }
         break;
     case kIdLanguageBCP47:
         if (const auto text = takeText(child))
-            takeLanguageBcp47(&track, heldText(*text));
+            takeLanguageBcp47(&track, *text);
         break;
     case kIdFlagDefault:
         if (const auto value = takeUnsigned(child))
-            track.flags = *value != 0 ? track.flags | kTrackFlagDefault : track.flags & ~kTrackFlagDefault;
+            track.isDefault = *value != 0;
         break;
     case kIdDefaultDuration:
         if (const auto value = takeUnsigned(child))
-            track.default_duration = *value;
+            track.frameNs = *value;
         break;
     case kIdCodecDelay:
         if (const auto value = takeUnsigned(child))
-            track.codecDelayNs = static_cast<int64_t>(*value);
+            track.delayNs = static_cast<int64_t>(*value);
         break;
     case kIdTrackTimestampScale:
         // a scale of 0 is none
         if (const auto scale = takeFloat(child))
-            track.timestampScale = *scale > 0 && std::isfinite(*scale) ? *scale : 0;
+            track.timeFactor = *scale > 0 && std::isfinite(*scale) ? *scale : 0;
         break;
     case kIdMaxBlockAdditionID:
         if (const auto value = takeUnsigned(child))
@@ -854,13 +837,13 @@ void MatroskaDemuxer::readVideoSettings(MkvTrack& track, const Element& video)
                   {
                   case kIdDefaultDuration:
                       if (const auto value = takeUnsigned(child))
-                          track.default_duration = *value;
+                          track.frameNs = *value;
                       break;
                   case kIdFrameRate:
                       // only where no length was given; a rate of nearly 0, or below it, gives none
-                      if (const auto rate = takeFloat(child); rate && track.default_duration == 0)
+                      if (const auto rate = takeFloat(child); rate && track.frameNs == 0)
                           if (const double frameNs = 1e9 / *rate; frameNs >= 0 && frameNs < std::ldexp(1.0, 64))
-                              track.default_duration = static_cast<uint64_t>(frameNs);
+                              track.frameNs = static_cast<uint64_t>(frameNs);
                       break;
                   case kIdStereoMode:
                       readUpTo(child, kStereoTopBottomLeftFirst, "StereoMode");
@@ -922,12 +905,12 @@ void MatroskaDemuxer::readEncodings(MkvTrack& track, const Element& encodings)
         if (child.id == kIdContentCompAlgo)
         {
             if (const auto value = takeUnsigned(child))
-                track.encodingAlgo = static_cast<int32_t>((std::min)(*value, uint64_t{INT32_MAX}));
+                track.packing = static_cast<int32_t>((std::min)(*value, uint64_t{INT32_MAX}));
         }
         else if (child.id == kIdContentCompSettings)
         {
             if (const auto body = takeBinary(child); body && body->size > 0)
-                track.encodingAlgoPriv.assign(body->bytes.get(), body->bytes.get() + body->size);
+                track.packingData.assign(body->bytes.get(), body->bytes.get() + body->size);
         }
         else
             skip(child);
@@ -938,7 +921,7 @@ void MatroskaDemuxer::readEncodings(MkvTrack& track, const Element& encodings)
             skip(child);
         else if (takeExtent(child))
         {
-            track.encodingAlgo = FRAMES_ZLIB;
+            track.packing = FRAMES_ZLIB;
             eachChild(child, readCompression);
         }
     };
@@ -956,7 +939,7 @@ void MatroskaDemuxer::readEncodings(MkvTrack& track, const Element& encodings)
 int MatroskaDemuxer::trackIndexByNumber(const int64_t num) const
 {
     for (int i = 0; i < num_tracks && num >= 0; ++i)
-        if (tracks[i]->num == num)
+        if (tracks[i]->number == num)
             return i;
     return -1;
 }
@@ -1185,7 +1168,7 @@ void MatroskaDemuxer::readBlock(const Body& block, const int64_t pos, const int6
         return;
     }
     const MatroskaTrack* record = tracks[track];
-    if (record->stream_index < 0)
+    if (record->blocksDropped)
         return;
     const auto relative = static_cast<int16_t>(data[0] << 8 | data[1]);
     const int flags = data[2];
@@ -1218,7 +1201,7 @@ void MatroskaDemuxer::readBlock(const Body& block, const int64_t pos, const int6
             ~OwnedPacket() { freePayload(*this); }
         } packet;
         packet.presentTime = blockPacketPts(ticks, plan.timelineShiftNs);
-        if (m_beginsPastClock && ticks > lastTimeCounted() && record->type == IOContextTrackType::SUBTITLE &&
+        if (m_beginsPastClock && ticks > lastTimeCounted() && record->kind == IOContextTrackType::SUBTITLE &&
             m_secondLook && m_takenPids.count(track + 1) != 0)
             THROW(ERR_SOURCE,
                   "The times of "
@@ -1236,10 +1219,10 @@ void MatroskaDemuxer::readBlock(const Body& block, const int64_t pos, const int6
         if (!unpackFrame(record, frame, frameSize, left))
             return;
         noteBlockSideData(track, n, frames, packet.presentTime, ticks, duration, plan.timeline);
-        if (record->parsed_priv_data != nullptr)
+        if (record->converter != nullptr)
         {
             passBlockExtras(track, n, frames, discardNs);
-            record->parsed_priv_data->extractData(&packet, frame, frameSize);
+            record->converter->extractData(&packet, frame, frameSize);
         }
         else if (frameSize > 0)
         {
@@ -1260,13 +1243,13 @@ bool MatroskaDemuxer::unpackFrame(const MatroskaTrack* track, uint8_t*& frame, i
 {
     m_tmpBuffer.clear();
     int stripped = 0;
-    if (track->encodingAlgo == FRAMES_STRIPPED && !track->encodingAlgoPriv.empty())
+    if (track->packing == FRAMES_STRIPPED && !track->packingData.empty())
     {
-        stripped = static_cast<int>(track->encodingAlgoPriv.size());
+        stripped = static_cast<int>(track->packingData.size());
         if (!prependStrippedBytes(track, stripped, size, frame, left))
             return false;
     }
-    else if (track->encodingAlgo == FRAMES_ZLIB)
+    else if (track->packing == FRAMES_ZLIB)
     {
         inflateFrame(frame, size);
         limitClusterUnpack(size);

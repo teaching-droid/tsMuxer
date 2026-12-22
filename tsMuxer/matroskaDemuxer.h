@@ -62,7 +62,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     [[nodiscard]] bool isAudioOrVideo(const int32_t pid) const
     {
         return pid >= 1 && pid <= num_tracks && tracks[pid - 1] &&
-               (tracks[pid - 1]->type == MatroskaTrackType::VIDEO || tracks[pid - 1]->type == MatroskaTrackType::AUDIO);
+               (tracks[pid - 1]->kind == MatroskaTrackType::VIDEO || tracks[pid - 1]->kind == MatroskaTrackType::AUDIO);
     }
     [[nodiscard]] SoundTimes::Answer soundAround(const HoleAsked& hole, const PIDSet& taken,
                                                  bool noMore) const override;
@@ -77,16 +77,16 @@ class MatroskaDemuxer final : public IOContextDemuxer
         // matching how TS/PS demuxers compute delay relative to video
         for (int i = 0; i < num_tracks; i++)
         {
-            if (tracks[i]->type == IOContextTrackType::VIDEO)
+            if (tracks[i]->kind == IOContextTrackType::VIDEO)
             {
                 // Measured from the picture the video shows first, which for VC-1 in the Video for Windows
                 // mapping can come after its first block (vfwVc1FirstShown), and for MPEG-1 and MPEG-2 before
                 // it, or after it in a file cut inside a group; a second MPEG video track from the picture it
                 // shows first as well.
-                const auto it = m_firstTimecode.find(tracks[i]->num);
-                const auto shown = m_shownAfterFirstBlock.find(tracks[i]->num);
+                const auto it = m_firstTimecode.find(tracks[i]->number);
+                const auto shown = m_shownAfterFirstBlock.find(tracks[i]->number);
                 const auto own = m_shownAfterFirstBlock.find(pid);
-                if (it != m_firstTimecode.end() && tracks[i]->num != pid)
+                if (it != m_firstTimecode.end() && tracks[i]->number != pid)
                     return m_firstTimecode[pid] + (own == m_shownAfterFirstBlock.end() ? 0 : own->second) - it->second -
                            (shown == m_shownAfterFirstBlock.end() ? 0 : shown->second);
                 if (it != m_firstTimecode.end())
@@ -692,7 +692,7 @@ class MatroskaDemuxer final : public IOContextDemuxer
     void clearTrackFacts();
     void makeTrackConverter(MatroskaTrack* track);
     void finishTrackSetup();
-    void takeLanguageBcp47(MatroskaTrack* track, char* text);
+    void takeLanguageBcp47(MatroskaTrack* track, const std::string& text);
     void keepAdditionMapping(const MatroskaTrack* track, uint8_t* body, int bodySize);
     static void applyLanguageBcp47(MatroskaTrack* track);
 

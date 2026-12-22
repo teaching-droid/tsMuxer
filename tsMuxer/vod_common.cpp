@@ -132,21 +132,6 @@ std::vector<std::string> extractFileList(const std::string& val)
     return rez;
 }
 
-uint16_t AV_RB16(const uint8_t* buffer) { return static_cast<uint16_t>(*buffer << 8 | buffer[1]); }
-uint32_t AV_RB32(uint8_t* buffer) { return my_ntohl(loadUnaligned<uint32_t>(buffer)); }
-uint32_t AV_RB24(const uint8_t* buffer) { return buffer[0] << 16 | buffer[1] << 8 | buffer[2]; }
-
-void AV_WB16(uint8_t* buffer, const uint16_t value) { storeUnaligned<uint16_t>(buffer, my_htons(value)); }
-
-void AV_WB24(uint8_t* buffer, const uint32_t value)
-{
-    buffer[0] = static_cast<uint8_t>(value >> 16);
-    buffer[1] = static_cast<uint8_t>(value >> 8);
-    buffer[2] = static_cast<uint8_t>(value);
-}
-void AV_WB32(uint8_t* buffer, const uint32_t value) { storeUnaligned<uint32_t>(buffer, my_htonl(value)); }
-void AV_WB64(uint8_t* buffer, const uint64_t value) { storeUnaligned<uint64_t>(buffer, my_htonll(value)); }
-
 std::string floatToTime(const double time, const char msSeparator)
 {
     // To the nearest millisecond. The fraction used to be cut off, and a time is rarely exact in a

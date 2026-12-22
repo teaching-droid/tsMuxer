@@ -11,6 +11,7 @@
 #include <fs/systemlog.h>
 
 #include "bitStream.h"
+#include "byteOrder.h"
 #include "hevc.h"
 #include "nalUnits.h"
 #include "textSubtitles.h"
@@ -26,8 +27,6 @@ using namespace wave_format;
 ParsedH264TrackData::ParsedH264TrackData(uint8_t* buff, const int size) : ParsedTrackPrivData(buff, size), m_nalSize(0)
 {
     m_firstExtract = true;
-    if (buff == nullptr)
-        return;
     BitStreamReader bitReader{};
     try
     {
@@ -230,7 +229,7 @@ void ParsedH264TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int
 }
 
 // ----------- H.265 -----------------
-ParsedH265TrackData::ParsedH265TrackData(const uint8_t* buff, const int size) : ParsedH264TrackData(nullptr, 0)
+ParsedH265TrackData::ParsedH265TrackData(const uint8_t* buff, const int size)
 {
     m_spsPpsList = hevc_extract_priv_data(buff, size, &m_nalSize);
 }
@@ -298,7 +297,7 @@ bool ParsedH265TrackData::isSetOrDelimiter(const int nalType) const
 }
 
 // ----------- H.266 -----------------
-ParsedH266TrackData::ParsedH266TrackData(const uint8_t* buff, const int size) : ParsedH264TrackData(nullptr, 0)
+ParsedH266TrackData::ParsedH266TrackData(const uint8_t* buff, const int size)
 {
     m_spsPpsList = vvc_extract_priv_data(buff, size, &m_nalSize);
 }
@@ -680,18 +679,18 @@ void ParsedAACTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int 
 
 // ------------ LPCM --------------
 ParsedLPCMTrackData::ParsedLPCMTrackData(MatroskaTrack* track)
-    : ParsedTrackPrivData(track->codec_priv, track->codec_priv_size)
+    : ParsedTrackPrivData(track->codecPrivate.data(), track->codecPrivateSize())
 {
-    m_convertBytes = strEndWith(track->codec_id, "/BIG");
+    m_convertBytes = strEndWith(*track->codecId, "/BIG");
     const auto audiotrack = static_cast<const MkvTrack*>(track);
     m_channels = audiotrack->channels;
     m_bitdepth = audiotrack->bitsPerSample;
 
     buildWaveHeader(m_waveBuffer, audiotrack->outputRate, m_channels, m_channels >= 6, m_bitdepth,
-                    !strcmp(track->codec_id, kCodecA_PCM_FLOAT_IEEE));
+                    track->codecId == kCodecA_PCM_FLOAT_IEEE);
 
-    if (track->codec_priv_size == sizeof(WAVEFORMATPCMEX))
-        memcpy(m_waveBuffer.data() + 20, track->codec_priv, track->codec_priv_size);
+    if (track->codecPrivateSize() == sizeof(WAVEFORMATPCMEX))
+        memcpy(m_waveBuffer.data() + 20, track->codecPrivate.data(), track->codecPrivateSize());
 }
 
 void ParsedLPCMTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int size)
@@ -723,7 +722,7 @@ void ParsedAC3TrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int 
 {
     if (m_firstPacket && size > 2)
     {
-        if (AV_RB16(buff) != 0x0b77)
+        if (loadBE16(buff) != 0x0b77)
             m_shortHeaderMode = true;
     }
     m_firstPacket = false;
@@ -1243,7 +1242,7 @@ void ParsedPGTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int s
     int blocks = 0;
     while (curPtr <= end - 3)
     {
-        const int blockSize = AV_RB16(curPtr + 1) + 3;
+        const int blockSize = loadBE16(curPtr + 1) + 3;
         curPtr += blockSize;
         blocks++;
     }
@@ -1271,20 +1270,20 @@ void ParsedPGTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int s
     int64_t planeInit = 0;
     int64_t windowsTransfer = 0;
     std::vector<int64_t> objectDecode;  // per ODS segment: the time to decode its picture, 0 for a continuation
-    for (const uint8_t* p = buff; p <= end - 3; p += AV_RB16(p + 1) + 3)
+    for (const uint8_t* p = buff; p <= end - 3; p += loadBE16(p + 1) + 3)
     {
-        const int len = AV_RB16(p + 1);
+        const int len = loadBE16(p + 1);
         const uint8_t* s = p + 3;
         if (p[0] == 0x16 && len >= 8 && (s[7] & 0x80))  // PCS, epoch start: the whole plane is cleared
-            planeInit = ticks(static_cast<double>(AV_RB16(s)) * AV_RB16(s + 2), PIXEL_COMPOSITION_RATE);
+            planeInit = ticks(static_cast<double>(loadBE16(s)) * loadBE16(s + 2), PIXEL_COMPOSITION_RATE);
         else if (p[0] == 0x17 && len >= 1)  // WDS: id, x, y, width, height of each window
             for (int w = 0; w < s[0] && 1 + 9 * (w + 1) <= len; ++w)
-                windowsTransfer += ticks(static_cast<double>(AV_RB16(s + 1 + 9 * w + 5)) * AV_RB16(s + 1 + 9 * w + 7),
+                windowsTransfer += ticks(static_cast<double>(loadBE16(s + 1 + 9 * w + 5)) * loadBE16(s + 1 + 9 * w + 7),
                                          PIXEL_COMPOSITION_RATE);
         else if (p[0] == 0x15)  // ODS: the first part of an object gives its size
             objectDecode.push_back(
                 len >= 11 && (s[3] & 0x80)
-                    ? ticks(static_cast<double>(AV_RB16(s + 7)) * AV_RB16(s + 9), PIXEL_DECODING_RATE)
+                    ? ticks(static_cast<double>(loadBE16(s + 7)) * loadBE16(s + 9), PIXEL_DECODING_RATE)
                     : 0);
     }
     // A Matroska time is in milliseconds, so a set shown on a frame came out up to half a millisecond beside it, and
@@ -1316,7 +1315,7 @@ void ParsedPGTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int s
     size_t ods = 0;
     while (curPtr <= end - 3)
     {
-        const int blockSize = AV_RB16(curPtr + 1) + 3;
+        const int blockSize = loadBE16(curPtr + 1) + 3;
 
         int64_t pts = shown;
         int64_t dts = start;
@@ -1342,9 +1341,8 @@ void ParsedPGTrackData::extractData(MediaPacket* pkt, uint8_t* buff, const int s
 
         dst[0] = 'P';
         dst[1] = 'G';
-        const auto ptsDts = UnalignedPtr<uint32_t>(dst + 2);
-        ptsDts[0] = my_htonl(static_cast<uint32_t>(pts));
-        ptsDts[1] = my_htonl(static_cast<uint32_t>(dts));
+        storeBE32(dst + 2, static_cast<uint32_t>(pts));
+        storeBE32(dst + 6, static_cast<uint32_t>(dts));
         dst += PG_HEADER_SIZE;
         memcpy(dst, curPtr, blockSize);
         curPtr += blockSize;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "bitStream.h"
+#include "byteOrder.h"
 #include "hevc.h"
 #include "nalUnits.h"
 #include "pictureEnd.h"
@@ -637,14 +638,11 @@ int HEVCStreamReader::getTSDescriptor(uint8_t* dstBuff, const bool blurayMode, c
             N = 1000 * getFPS();
             num_units_in_tick = 1000;
         }
-        N = my_htonl(N);
-        K = my_htonl(K);
-        num_units_in_tick = my_htonl(num_units_in_tick);
-        memcpy(dstBuff, &N, 4);
+        storeBE32(dstBuff, N);
         dstBuff += 4;
-        memcpy(dstBuff, &K, 4);
+        storeBE32(dstBuff, K);
         dstBuff += 4;
-        memcpy(dstBuff, &num_units_in_tick, 4);
+        storeBE32(dstBuff, num_units_in_tick);
         dstBuff += 4;
         */
     }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "byteOrder.h"
 #include "tsMuxer.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -1256,13 +1257,13 @@ vector<vector<uint8_t>> vvc_extract_priv_data(const uint8_t* buff, int size, uin
         if (type != 12 && type != 13)  // an OPI or a DCI array holds one unit and has no count
         {
             need(2);
-            count = AV_RB16(src);
+            count = loadBE16(src);
             src += 2;
         }
         for (int j = 0; j < count; ++j)
         {
             need(2);
-            const int nalSize = AV_RB16(src);
+            const int nalSize = loadBE16(src);
             src += 2;
             need(nalSize);
             if (nalSize > 0)

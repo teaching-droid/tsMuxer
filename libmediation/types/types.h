@@ -16,13 +16,6 @@
 #endif
 char* strnstr(const char* s1, const char* s2, size_t len);
 
-uint64_t my_ntohll(const uint64_t& original);
-uint64_t my_htonll(const uint64_t& original);
-uint32_t my_ntohl(uint32_t val);
-uint16_t my_ntohs(uint16_t val);
-#define my_htonl(val) my_ntohl(val)
-#define my_htons(val) my_ntohs(val)
-
 int64_t strToInt64(const char*);
 uint64_t strToInt64u(const char*);
 int32_t strToInt32(const char*);

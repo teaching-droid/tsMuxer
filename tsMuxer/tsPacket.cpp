@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "bitStream.h"
+#include "byteOrder.h"
 #include "crc32.h"
 #include "h264StreamReader.h"
 #include "metaDemuxer.h"
@@ -118,7 +119,6 @@ int read16Advance(uint8_t** pos)
 TS_program_association_section::TS_program_association_section() : transport_stream_id(0)
 {
     m_nitPID = -1;
-    // av_crc_init(tmpAvCrc, 0, 32, 0x04c11db7, sizeof(AVCRC)*257);
 }
 
 bool TS_program_association_section::deserialize(uint8_t* buffer, const int buf_size, const bool checkCrc)
@@ -188,7 +188,6 @@ uint32_t TS_program_association_section::serialize(uint8_t* buffer, const int bu
     buffer++;
     BitStreamWriter bitWriter{};
 
-    // init_bitWriter.putBits(buffer, buf_size*8);
     bitWriter.setBuffer(buffer, buffer + buf_size);
 
     bitWriter.putBits(8, 0);
@@ -211,8 +210,8 @@ uint32_t TS_program_association_section::serialize(uint8_t* buffer, const int bu
     }
     bitWriter.flushBits();
     const uint32_t crc = calculateCRC32(buffer, bitWriter.getBitsCount() / 8);
-    const auto crcPtr = UnalignedPtr<uint32_t>(buffer + bitWriter.getBitsCount() / 8);
-    *crcPtr = my_htonl(crc);
+    const auto crcPtr = buffer + bitWriter.getBitsCount() / 8;
+    storeBE32(crcPtr, crc);
 
     return bitWriter.getBitsCount() / 8 + 5;
 }
@@ -380,7 +379,6 @@ bool TS_program_map_section::deserialize(uint8_t* buffer, const int buf_size)
         if (curPos != crcPos)
             return false;
 
-        // uint32_t rez = my_htonl(calculateCRC32(buffer, curPos - buffer));
         return true;
     }
     catch (BitStreamException&)
@@ -453,7 +451,7 @@ uint32_t TS_program_map_section::serialize(uint8_t* buffer, const int max_buf_si
     bitWriter.setBuffer(buffer, buffer + max_buf_size);
     bitWriter.putBits(8, 2);  // table id
 
-    const auto LengthPos1 = UnalignedPtr<uint16_t>(bitWriter.getBuffer() + bitWriter.getBitsCount() / 8);
+    const auto LengthPos1 = bitWriter.getBuffer() + bitWriter.getBitsCount() / 8;
     bitWriter.putBits(2, 2);   // indicator
     bitWriter.putBits(2, 3);   // reserved
     bitWriter.putBits(12, 0);  // length
@@ -467,7 +465,7 @@ uint32_t TS_program_map_section::serialize(uint8_t* buffer, const int max_buf_si
     bitWriter.putBits(3, 7);         // reserved
     bitWriter.putBits(13, pcr_pid);  // reserved
 
-    const auto LengthPos2 = UnalignedPtr<uint16_t>(bitWriter.getBuffer() + bitWriter.getBitsCount() / 8);
+    const auto LengthPos2 = bitWriter.getBuffer() + bitWriter.getBitsCount() / 8;
     bitWriter.putBits(4, 15);  // reserved
     bitWriter.putBits(12, 0);  // program info len
     const unsigned beforeCount2 = bitWriter.getBitsCount() / 8;
@@ -493,7 +491,7 @@ uint32_t TS_program_map_section::serialize(uint8_t* buffer, const int max_buf_si
         bitWriter.putBits(16, casID);
         bitWriter.putBits(16, casPID);
     }
-    *LengthPos2 = my_htons(static_cast<uint16_t>(0xf000 + bitWriter.getBitsCount() / 8 - beforeCount2));
+    storeBE16(LengthPos2, static_cast<uint16_t>(0xf000 + bitWriter.getBitsCount() / 8 - beforeCount2));
 
     if (video_pid)
     {
@@ -536,7 +534,7 @@ uint32_t TS_program_map_section::serialize(uint8_t* buffer, const int max_buf_si
         bitWriter.putBits(3, 7);  // reserved
         bitWriter.putBits(13, si.m_pid);
 
-        const auto esInfoLen = UnalignedPtr<uint16_t>(bitWriter.getBuffer() + bitWriter.getBitsCount() / 8);
+        const auto esInfoLen = bitWriter.getBuffer() + bitWriter.getBitsCount() / 8;
         bitWriter.putBits(4, 15);  // reserved
         bitWriter.putBits(12, 0);  // es_info_len
         const unsigned beforeCount = bitWriter.getBitsCount() / 8;
@@ -585,15 +583,15 @@ uint32_t TS_program_map_section::serialize(uint8_t* buffer, const int max_buf_si
             for (int k = 0; k < 3; k++) bitWriter.putBits(8, si.m_lang[k]);      // lang code[i]
             bitWriter.putBits(8, 0);
         }
-        *esInfoLen = my_htons(static_cast<uint16_t>(0xf000 + bitWriter.getBitsCount() / 8 - beforeCount));
+        storeBE16(esInfoLen, static_cast<uint16_t>(0xf000 + bitWriter.getBitsCount() / 8 - beforeCount));
     }
-    *LengthPos1 = my_htons(static_cast<uint16_t>(0xb000 + bitWriter.getBitsCount() / 8 - beforeCount1 + 4));
+    storeBE16(LengthPos1, static_cast<uint16_t>(0xb000 + bitWriter.getBitsCount() / 8 - beforeCount1 + 4));
     bitWriter.flushBits();
 
     const uint32_t crc = calculateCRC32(buffer, bitWriter.getBitsCount() / 8);
 
-    const auto crcPtr = UnalignedPtr<uint32_t>(buffer + bitWriter.getBitsCount() / 8);
-    *crcPtr = my_htonl(crc);
+    const auto crcPtr = buffer + bitWriter.getBitsCount() / 8;
+    storeBE32(crcPtr, crc);
 
     return bitWriter.getBitsCount() / 8 + 5;
 }
@@ -736,7 +734,7 @@ void CLPIParser::parseProgramInfo(uint8_t* buffer, const uint8_t* end, std::vect
 
 void CLPIParser::composeProgramInfo(BitStreamWriter& writer, const bool isSsExt)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
 
     const int beforeCount = writer.getBitsCount() / 8;
@@ -774,7 +772,7 @@ void CLPIParser::composeProgramInfo(BitStreamWriter& writer, const bool isSsExt)
     if (isSsExt && (writer.getBitsCount() - m_extensionDataStart) % 32 != 0)
         writer.putBits(16, 0);
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void CLPIParser::TS_type_info_block(BitStreamReader& reader)
@@ -789,7 +787,7 @@ void CLPIParser::TS_type_info_block(BitStreamReader& reader)
 
 void CLPIParser::composeTS_type_info_block(BitStreamWriter& writer)
 {
-    const auto lengthPos = UnalignedPtr<uint16_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(16, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -799,7 +797,7 @@ void CLPIParser::composeTS_type_info_block(BitStreamWriter& writer)
     for (int i = 0; i < 9; i++) writer.putBits(8, 0);
     // Stream_format_name 8*16
     for (int i = 0; i < 4; i++) writer.putBits(32, 0);
-    *lengthPos = my_ntohs(static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
+    storeBE16(lengthPos, static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
 }
 
 void CLPIParser::parseClipInfo(BitStreamReader& reader)
@@ -818,7 +816,7 @@ void CLPIParser::parseClipInfo(BitStreamReader& reader)
 
 void CLPIParser::composeClipInfo(BitStreamWriter& writer) const
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -835,7 +833,7 @@ void CLPIParser::composeClipInfo(BitStreamWriter& writer) const
         THROW(ERR_SOURCE, "CLPI is_ATC_delta is not implemented yet.")
     if (application_type == 6)
         THROW(ERR_SOURCE, "CLPI application_type==6 is not implemented yet.")
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void CLPIParser::parseSequenceInfo(uint8_t* buffer, const uint8_t* end)
@@ -862,7 +860,7 @@ void CLPIParser::parseSequenceInfo(uint8_t* buffer, const uint8_t* end)
 
 void CLPIParser::composeSequenceInfo(BitStreamWriter& writer) const
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -883,7 +881,7 @@ void CLPIParser::composeSequenceInfo(BitStreamWriter& writer) const
             writer.putBits(32, presentation_end_time);
         }
     }
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void CLPIParser::parseCPI(uint8_t* buffer, const uint8_t* end)
@@ -981,7 +979,7 @@ bool readClipEntryPoints(const std::string& clpiFileName, int& videoPid, std::ve
 
 void CLPIParser::composeCPI(BitStreamWriter& writer, const bool isCPIExt)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
 
     if ((isDependStream && !isCPIExt) || (!isDependStream && isCPIExt))
@@ -996,7 +994,7 @@ void CLPIParser::composeCPI(BitStreamWriter& writer, const bool isCPIExt)
     if (isCPIExt && (writer.getBitsCount() - m_extensionDataStart) % 32 != 0)
         writer.putBits(16, 0);
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void CLPIParser::composeEP_map(BitStreamWriter& writer, const bool isSSExt)
@@ -1037,7 +1035,7 @@ void CLPIParser::composeEP_map(BitStreamWriter& writer, const bool isSSExt)
     // ------------------
     writer.putBits(8, 0);                                       // reserved_for_word_align
     writer.putBits(8, static_cast<int>(processStream.size()));  // number_of_stream_PID_entries
-    std::vector<UnalignedPtr<uint32_t>> epStartAddrPos;
+    std::vector<uint8_t*> epStartAddrPos;
 
     for (auto& i : processStream)
     {
@@ -1052,7 +1050,7 @@ void CLPIParser::composeEP_map(BitStreamWriter& writer, const bool isSSExt)
             writer.putBits(18, static_cast<int>(i.m_index[m_clpiNum].size()));  // number_of_EP_fine_entries[k]
         else
             writer.putBits(18, 0);
-        epStartAddrPos.push_back(UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8));
+        epStartAddrPos.push_back(writer.getBuffer() + writer.getBitsCount() / 8);
         writer.putBits(32, 0);  // EP_map_for_one_stream_PID_start_address[k]
     }
     if (writer.getBitsCount() % 16 != 0)
@@ -1060,7 +1058,7 @@ void CLPIParser::composeEP_map(BitStreamWriter& writer, const bool isSSExt)
 
     for (size_t i = 0; i < processStream.size(); ++i)
     {
-        *epStartAddrPos[i] = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+        storeBE32(epStartAddrPos[i], writer.getBitsCount() / 8 - beforeCount);
         composeEP_map_for_one_stream_PID(writer, processStream[i]);
         if (writer.getBitsCount() % 16 != 0)
             writer.putBits(8, 0);  // padding_word
@@ -1095,7 +1093,7 @@ std::vector<BluRayCoarseInfo> CLPIParser::buildCoarseInfo(M2TSStreamInfo& stream
 
 void CLPIParser::composeEP_map_for_one_stream_PID(BitStreamWriter& writer, M2TSStreamInfo& streamInfo) const
 {
-    const auto epFineStartAddr = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto epFineStartAddr = writer.getBuffer() + writer.getBitsCount() / 8;
     const uint32_t beforePos = writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // EP_fine_table_start_address
     const std::vector<BluRayCoarseInfo> coarseInfo = buildCoarseInfo(streamInfo);
@@ -1107,7 +1105,7 @@ void CLPIParser::composeEP_map_for_one_stream_PID(BitStreamWriter& writer, M2TSS
     }
     if (writer.getBitsCount() % 16 != 0)
         writer.putBits(8, 0);  // padding_word
-    *epFineStartAddr = my_htonl(writer.getBitsCount() / 8 - beforePos);
+    storeBE32(epFineStartAddr, writer.getBitsCount() / 8 - beforePos);
     if (m_clpiNum < streamInfo.m_index.size())
     {
         const PMTIndex& curIndex = streamInfo.m_index[m_clpiNum];
@@ -1226,7 +1224,7 @@ void CLPIParser::CPI_SS(uint8_t* buffer, const unsigned dataLength) { parseCPI(b
 
 void CLPIParser::composeExtentStartPoint(BitStreamWriter& writer) const
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -1240,12 +1238,12 @@ void CLPIParser::composeExtentStartPoint(BitStreamWriter& writer) const
         writer.putBits(32, sum);
     }
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void CLPIParser::composeExtentInfo(BitStreamWriter& writer)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     const int beforeCount = writer.getBitsCount() / 8;
     m_extensionDataStart = writer.getBitsCount();
 
@@ -1263,25 +1261,25 @@ void CLPIParser::composeExtentInfo(BitStreamWriter& writer)
     // write Extent_Start_Point header
 
     writer.putBits(32, 0x00020004);  // extent start point
-    const auto extentStartPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto extentStartPos = writer.getBuffer() + writer.getBitsCount() / 8;
 
     writer.putBits(32, 0);  // skip extent start address
     writer.putBits(32, 0);  // skip extent dataLen
 
-    UnalignedPtr<uint32_t> CPI_SS_StartPos;
-    UnalignedPtr<uint32_t> ProgramInfo_StartPos;
+    uint8_t* CPI_SS_StartPos = nullptr;
+    uint8_t* ProgramInfo_StartPos = nullptr;
     if (isDependStream)
     {
         // write ProgramInfo_SS header
         writer.putBits(32, 0x00020005);  // extent start point
-        ProgramInfo_StartPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+        ProgramInfo_StartPos = writer.getBuffer() + writer.getBitsCount() / 8;
 
         writer.putBits(32, 0);  // skip extent start address
         writer.putBits(32, 0);  // skip extent dataLen
 
         // write CPI_SS header
         writer.putBits(32, 0x00020006);  // extent start point
-        CPI_SS_StartPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+        CPI_SS_StartPos = writer.getBuffer() + writer.getBitsCount() / 8;
 
         writer.putBits(32, 0);  // skip extent start address
         writer.putBits(32, 0);  // skip extent dataLen
@@ -1290,31 +1288,31 @@ void CLPIParser::composeExtentInfo(BitStreamWriter& writer)
     if ((writer.getBitsCount() - m_extensionDataStart) % 32)
         writer.putBits(16, 0);
 
-    lengthPos[1] =
-        my_htonl(writer.getBitsCount() / 8 - beforeCount);  // data_block_start_address, same as extentStart point start
+    storeBE32(lengthPos + 4,
+              writer.getBitsCount() / 8 - beforeCount);  // data_block_start_address, same as extentStart point start
 
     // write Extent_Start_Point body
-    *extentStartPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(extentStartPos, writer.getBitsCount() / 8 - beforeCount);
     int beforeExtentCount = writer.getBitsCount() / 8;
     composeExtentStartPoint(writer);
-    extentStartPos[1] = my_htonl(writer.getBitsCount() / 8 - beforeExtentCount);
+    storeBE32(extentStartPos + 4, writer.getBitsCount() / 8 - beforeExtentCount);
 
     if (isDependStream)
     {
         // write ProgramInfo_SS body
-        *ProgramInfo_StartPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+        storeBE32(ProgramInfo_StartPos, writer.getBitsCount() / 8 - beforeCount);
         beforeExtentCount = writer.getBitsCount() / 8;
         composeProgramInfo(writer, true);
-        ProgramInfo_StartPos[1] = my_htonl(writer.getBitsCount() / 8 - beforeExtentCount);
+        storeBE32(ProgramInfo_StartPos + 4, writer.getBitsCount() / 8 - beforeExtentCount);
 
         // write CPI_SS body
-        *CPI_SS_StartPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+        storeBE32(CPI_SS_StartPos, writer.getBitsCount() / 8 - beforeCount);
         beforeExtentCount = writer.getBitsCount() / 8;
         composeCPI(writer, true);
-        CPI_SS_StartPos[1] = my_htonl(writer.getBitsCount() / 8 - beforeExtentCount);
+        storeBE32(CPI_SS_StartPos + 4, writer.getBitsCount() / 8 - beforeExtentCount);
     }
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount - 4);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount - 4);
 }
 
 void CLPIParser::parseExtensionData(uint8_t* buffer, const uint8_t* end)
@@ -1409,15 +1407,15 @@ int CLPIParser::compose(uint8_t* buffer, const int bufferSize)
     writer.setBuffer(buffer, buffer + bufferSize);
     CLPIStreamInfo::writeString("HDMV", writer, 4);
     CLPIStreamInfo::writeString(version_number, writer, 4);
-    const auto sequenceInfo_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto sequenceInfo_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // sequenceInfo_start_address
-    const auto programInfo_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto programInfo_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // programInfo_start_address
-    const auto CPI_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto CPI_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // CPI start address
-    const auto clipMark_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto clipMark_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // clipMark
-    const auto extentInfo_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto extentInfo_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);                              // extent info
     for (int i = 0; i < 3; i++) writer.putBits(32, 0);  // reserved_for_future_use
 
@@ -1425,19 +1423,19 @@ int CLPIParser::compose(uint8_t* buffer, const int bufferSize)
     // only, and padding to 32 bits left 2 bytes free after a block whose length was not a multiple of 4.
     composeClipInfo(writer);
     while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
-    *sequenceInfo_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(sequenceInfo_pos, writer.getBitsCount() / 8);
     composeSequenceInfo(writer);
     while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
 
-    *programInfo_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(programInfo_pos, writer.getBitsCount() / 8);
     composeProgramInfo(writer, false);
     while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
 
-    *CPI_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(CPI_pos, writer.getBitsCount() / 8);
     composeCPI(writer, false);
     while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
 
-    *clipMark_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(clipMark_pos, writer.getBitsCount() / 8);
     composeClipMark(writer);
     while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
 
@@ -1445,7 +1443,7 @@ int CLPIParser::compose(uint8_t* buffer, const int bufferSize)
     // the empty one written for every clip. A Blu-ray clip keeps the empty one, as most Blu-ray discs seen have it.
     if (!interleaveInfo.empty() || memcmp(version_number, "0300", 4) != 0)
     {
-        *extentInfo_pos = my_htonl(writer.getBitsCount() / 8);
+        storeBE32(extentInfo_pos, writer.getBitsCount() / 8);
         composeExtentInfo(writer);
         while (writer.getBitsCount() % 16 != 0) writer.putBits(8, 0);
     }
@@ -1554,7 +1552,7 @@ void MPLSParser::parse(uint8_t* buffer, const int len)
 
 void MPLSParser::SubPath_extension(BitStreamWriter& writer)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -1568,7 +1566,7 @@ void MPLSParser::SubPath_extension(BitStreamWriter& writer)
     writer.putBits(8, static_cast<unsigned>(pmtIndexList.size()));  // number_of_SubPlayItems
     for (size_t i = 0; i < pmtIndexList.size(); ++i) composeSubPlayItem(writer, i, 0, pmtIndexList);
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 int MPLSParser::composeSubPathEntryExtension(uint8_t* buffer, const int bufferSize)
@@ -1577,7 +1575,7 @@ int MPLSParser::composeSubPathEntryExtension(uint8_t* buffer, const int bufferSi
     writer.setBuffer(buffer, buffer + bufferSize);
     try
     {
-        const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+        const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
         writer.putBits(32, 0);  // length
         const int beforeCount = writer.getBitsCount() / 8;
 
@@ -1588,7 +1586,7 @@ int MPLSParser::composeSubPathEntryExtension(uint8_t* buffer, const int bufferSi
             writer.putBits(16, 0);
 
         writer.flushBits();
-        *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+        storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
         return writer.getBitsCount() / 8;
     }
     catch (...)
@@ -1685,23 +1683,23 @@ int MPLSParser::compose(uint8_t* buffer, int bufferSize, const DiskType dt)
         version_number = "0100";
     CLPIStreamInfo::writeString(type_indicator.c_str(), writer, 4);
     CLPIStreamInfo::writeString(version_number.c_str(), writer, 4);
-    const auto playList_bit_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto playList_bit_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);
-    const auto playListMark_bit_pos = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto playListMark_bit_pos = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);
-    const auto extDataStartAddr = UnalignedPtr<uint32_t>(buffer + writer.getBitsCount() / 8);
+    const auto extDataStartAddr = buffer + writer.getBitsCount() / 8;
     writer.putBits(32, 0);                              // extension data start address
     for (int i = 0; i < 5; i++) writer.putBits(32, 0);  // reserved_for_future_use
     composeAppInfoPlayList(writer);
 
     if (writer.getBitsCount() % 16 != 0)
         writer.putBits(8, 0);
-    *playList_bit_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(playList_bit_pos, writer.getBitsCount() / 8);
     composePlayList(writer);
 
     if (writer.getBitsCount() % 16 != 0)
         writer.putBits(8, 0);
-    *playListMark_bit_pos = my_htonl(writer.getBitsCount() / 8);
+    storeBE32(playListMark_bit_pos, writer.getBitsCount() / 8);
     composePlayListMark(writer);
 
     if (writer.getBitsCount() % 16 != 0)
@@ -1709,7 +1707,7 @@ int MPLSParser::compose(uint8_t* buffer, int bufferSize, const DiskType dt)
 
     if (number_of_SubPaths > 0 || isDependStreamExist || isV3())
     {
-        *extDataStartAddr = my_htonl(writer.getBitsCount() / 8);
+        storeBE32(extDataStartAddr, writer.getBitsCount() / 8);
         uint8_t buff[1024 * 4];
         const MPLSStreamInfo& mainStreamInfo = getMainStream();
         vector<ExtDataBlockInfo> blockVector;
@@ -1769,7 +1767,7 @@ void MPLSParser::AppInfoPlayList(BitStreamReader& reader)
 
 void MPLSParser::composeAppInfoPlayList(BitStreamWriter& writer) const
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -1793,7 +1791,7 @@ void MPLSParser::composeAppInfoPlayList(BitStreamWriter& writer) const
     writer.putBit(0);  // lossless_may_bypass_mixer_flag
     writer.putBit(mvc_base_view_r);
     writer.putBits(12, 0);  // reserved_for_future_use
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void MPLSParser::UO_mask_table(BitStreamReader& reader)
@@ -2342,7 +2340,7 @@ MPLSStreamInfo& MPLSParser::getMVCDependStream()
 
 void MPLSParser::composePlayList(BitStreamWriter& writer)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
     writer.putBits(16, 0);  // reserved_for_future_use
@@ -2367,13 +2365,13 @@ void MPLSParser::composePlayList(BitStreamWriter& writer)
         composeSubPath(writer, SubPath_id, dependStreamInfo.m_index, m_subPathTypes[SubPath_id]);
     }
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void MPLSParser::composeSubPath(BitStreamWriter& writer, const size_t subPathNum,
                                 const std::vector<PMTIndex>& pmtIndexList, const int type) const
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -2389,13 +2387,13 @@ void MPLSParser::composeSubPath(BitStreamWriter& writer, const size_t subPathNum
     {
         composeSubPlayItem(writer, i, subPathNum, pmtIndexList);
     }
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void MPLSParser::composeSubPlayItem(BitStreamWriter& writer, const size_t playItemNum, size_t subPathNum,
                                     const std::vector<PMTIndex>& pmtIndexList) const
 {
-    const auto lengthPos = UnalignedPtr<uint16_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(16, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
 
@@ -2435,7 +2433,7 @@ void MPLSParser::composeSubPlayItem(BitStreamWriter& writer, const size_t playIt
         writer.putBits(32, IN_time);
 
     // writer.flushBits();
-    *lengthPos = my_htons(static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
+    storeBE16(lengthPos, static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
 }
 
 int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
@@ -2444,7 +2442,7 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
     // The ID1 value and the ID2 value of the ExtensionData() shall be set to 0x0001 and 0x0001
     BitStreamWriter writer{};
     writer.setBuffer(buffer, buffer + bufferSize);
-    const auto lengthPos = UnalignedPtr<uint32_t>(buffer);
+    const auto lengthPos = buffer;
     writer.putBits(32, 0);  // length
 
     vector<MPLSStreamInfo> pipStreams;
@@ -2470,7 +2468,7 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
     const auto pmtIndexListSize = static_cast<unsigned>(pmtIndexList.size());
 
     writer.putBits(16, pipStreamsSize * pmtIndexListSize);
-    vector<UnalignedPtr<uint32_t>> blockDataAddressPos;
+    vector<uint8_t*> blockDataAddressPos;
     for (unsigned i = 0; i < pmtIndexListSize; ++i)
     {
         for (unsigned k = 0; k < pipStreamsSize; k++)
@@ -2495,7 +2493,7 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
                 writer.putBits(8, 0);  // reserved_for_future_use
             }
             writer.putBits(16, 0);  // reserved_for_future_use
-            blockDataAddressPos.push_back(UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8));
+            blockDataAddressPos.push_back(writer.getBuffer() + writer.getBitsCount() / 8);
             writer.putBits(32, 0);  // metadata_block_data_start_address
         }
     }
@@ -2506,7 +2504,7 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
         {
             PIPParams pipParams = pipStreams[k].pipParams;
 
-            *(blockDataAddressPos[i * pipStreams.size() + k]) = my_htonl(writer.getBitsCount() / 8);
+            storeBE32(blockDataAddressPos[i * pipStreams.size() + k], writer.getBitsCount() / 8);
 
             writer.putBits(16, 1);  // number_of_pip_metadata_entries
             {
@@ -2559,7 +2557,7 @@ int MPLSParser::composePip_metadata(uint8_t* buffer, const int bufferSize,
     }
 
     writer.flushBits();
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - 4);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - 4);
     return writer.getBitsCount() / 8;
 }
 
@@ -2779,9 +2777,9 @@ void MPLSParser::parseExtensionData(uint8_t* data, const uint8_t* dataEnd)
 
 void MPLSParser::composeExtensionData(BitStreamWriter& writer, const vector<ExtDataBlockInfo>& extDataBlockInfo)
 {
-    vector<UnalignedPtr<uint32_t>> extDataStartAddrPos;
+    vector<uint8_t*> extDataStartAddrPos;
     extDataStartAddrPos.resize(extDataBlockInfo.size());
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int initPos = writer.getBitsCount() / 8;
     if (!extDataBlockInfo.empty())
@@ -2794,20 +2792,20 @@ void MPLSParser::composeExtensionData(BitStreamWriter& writer, const vector<ExtD
         {
             writer.putBits(16, extDataBlockInfo[i].id1);
             writer.putBits(16, extDataBlockInfo[i].id2);
-            extDataStartAddrPos[i] = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+            extDataStartAddrPos[i] = writer.getBuffer() + writer.getBitsCount() / 8;
             writer.putBits(32, 0);                                                       // ext_data_start_address
             writer.putBits(32, static_cast<unsigned>(extDataBlockInfo[i].data.size()));  // ext_data_length
         }
         while ((writer.getBitsCount() / 8 - initPos) % 4 != 0) writer.putBits(16, 0);
-        lengthPos[1] = my_htonl(writer.getBitsCount() / 8 - initPos + 4);  // data_block_start_address
+        storeBE32(lengthPos + 4, writer.getBitsCount() / 8 - initPos + 4);  // data_block_start_address
         for (unsigned i = 0; i < extDataBlockInfoSize; ++i)
         {
-            *(extDataStartAddrPos[i]) = my_htonl(writer.getBitsCount() / 8 - initPos + 4);
+            storeBE32(extDataStartAddrPos[i], writer.getBitsCount() / 8 - initPos + 4);
             for (const auto& j : extDataBlockInfo[i].data) writer.putBits(8, j);
         }
     }
 
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - initPos);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - initPos);
 }
 
 void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
@@ -2858,7 +2856,7 @@ void MPLSParser::parsePlayItem(BitStreamReader& reader, const int PlayItem_id)
 void MPLSParser::composePlayItem(BitStreamWriter& writer, const size_t playItemNum,
                                  const std::vector<PMTIndex>& pmtIndexList)
 {
-    const auto lengthPos = UnalignedPtr<uint16_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(16, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
     int fileNum = static_cast<int>(playItemNum);
@@ -2895,7 +2893,7 @@ void MPLSParser::composePlayItem(BitStreamWriter& writer, const size_t playItemN
     writer.putBits(8, 0);   // still_mode
     writer.putBits(16, 0);  // reserved after stillMode != 0x01
     composeSTN_table(writer, playItemNum, false);
-    *lengthPos = my_htons(static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
+    storeBE16(lengthPos, static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
 }
 
 void MPLSParser::parsePlayListMark(uint8_t* buffer, const int len)
@@ -2934,7 +2932,7 @@ int MPLSParser::calcPlayItemID(const MPLSStreamInfo& streamInfo, const uint32_t 
 
 void MPLSParser::composePlayListMark(BitStreamWriter& writer)
 {
-    const auto lengthPos = UnalignedPtr<uint32_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(32, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
     const MPLSStreamInfo& streamInfo = getMainStream();
@@ -2974,12 +2972,12 @@ void MPLSParser::composePlayListMark(BitStreamWriter& writer)
         writer.putBits(16, 0xffff);  // entry_ES_PID always 0xffff for mark_type 1
         writer.putBits(32, 0);       // duration always 0 for mark_type 1
     }
-    *lengthPos = my_htonl(writer.getBitsCount() / 8 - beforeCount);
+    storeBE32(lengthPos, writer.getBitsCount() / 8 - beforeCount);
 }
 
 void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem_id, const bool isSSEx)
 {
-    const auto lengthPos = UnalignedPtr<uint16_t>(writer.getBuffer() + writer.getBitsCount() / 8);
+    const auto lengthPos = writer.getBuffer() + writer.getBitsCount() / 8;
     writer.putBits(16, 0);  // length
     const int beforeCount = writer.getBitsCount() / 8;
     writer.putBit(0);       // Fixed_offset_during_PopUp_flag for ext mode
@@ -3201,7 +3199,7 @@ void MPLSParser::composeSTN_table(BitStreamWriter& writer, const size_t PlayItem
     if (isSSEx && writer.getBitsCount() % 32 != 0)
         writer.putBits(16, 0);
 
-    *lengthPos = my_htons(static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
+    storeBE16(lengthPos, static_cast<uint16_t>(writer.getBitsCount() / 8 - beforeCount));
 }
 
 void MPLSParser::STN_table(BitStreamReader& reader, int PlayItem_id)

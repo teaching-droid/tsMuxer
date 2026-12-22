@@ -1,6 +1,7 @@
 // Largely rewritten by teaching-droid, 2026 (https://github.com/teaching-droid/tsMuxer).
 // Apache License 2.0, see LICENSE and NOTICE.
 #include "matroskaDemuxer.h"
+#include "byteOrder.h"
 #include "tsDemuxer.h"
 
 #include <algorithm>
@@ -107,7 +108,7 @@ bool MatroskaDemuxer::skipUnknownChild(Element& element, int64_t& trackNumber, i
     if (n > 0 && n + 2 <= static_cast<int>(got) && trackIndexByNumber(static_cast<int64_t>(number)) >= 0)
     {
         trackNumber = static_cast<int64_t>(number);
-        ticks = clusterTime + static_cast<int16_t>(AV_RB16(head + n));
+        ticks = clusterTime + static_cast<int16_t>(loadBE16(head + n));
     }
     skipAhead(length - got);
     return true;
@@ -185,12 +186,12 @@ void MatroskaDemuxer::applyStartCodeRule()
     int applied = 0;
     for (int i = 0; i < num_tracks; i++)
     {
-        if (tracks[i] != nullptr && tracks[i]->parsed_priv_data != nullptr)
+        if (tracks[i] != nullptr && tracks[i]->converter != nullptr)
         {
             const std::string own = perTrack ? ownRule(tracks[i]) : rule;
             if (own.empty())
                 continue;
-            tracks[i]->parsed_priv_data->setStartCodeRule(own);
+            tracks[i]->converter->setStartCodeRule(own);
             applied++;
         }
     }
@@ -226,7 +227,7 @@ bool MatroskaDemuxer::keepBlock(const MatroskaTrack* track, const int64_t ns, co
     const JoinRange& range = m_joinRanges[m_joinPart];
     if (ns == TIME_UNSET)
         return false;
-    if (track->type == IOContextTrackType::VIDEO)
+    if (track->kind == IOContextTrackType::VIDEO)
     {
         if (!m_partVideoOn && !m_partVideoDone && keyFrame && ns >= range.startNs)
             m_partVideoOn = true;
@@ -322,10 +323,10 @@ void MatroskaDemuxer::nextJoinPart()
 
 bool MatroskaDemuxer::isJoinTimedCodec(const MatroskaTrack* track)
 {
-    if (track->codec_id == nullptr)
+    if (!track->codecId)
         return false;
     for (const char* prefix : {"A_AC3", "A_EAC3", "A_DTS", "A_TRUEHD", "A_MLP", "A_PCM/", "A_MPEG/L"})
-        if (strncmp(track->codec_id, prefix, strlen(prefix)) == 0)
+        if (track->codecIdBegins(prefix))
             return true;
     return false;
 }
@@ -333,15 +334,13 @@ bool MatroskaDemuxer::isJoinTimedCodec(const MatroskaTrack* track)
 // AAC and Opus: frames of one length, the first block of a file timed before its start, the last one cut short
 bool MatroskaDemuxer::isJoinDelayCodec(const MatroskaTrack* track)
 {
-    return track->codec_id != nullptr &&
-           (strncmp(track->codec_id, "A_AAC", 5) == 0 || strcmp(track->codec_id, "A_OPUS") == 0);
+    return track->codecIdBegins("A_AAC") || track->codecId == "A_OPUS";
 }
 
 // Vorbis and FLAC: frames whose length can differ from one to the next
 bool MatroskaDemuxer::isJoinVarCodec(const MatroskaTrack* track)
 {
-    return track->codec_id != nullptr && (strcmp(track->codec_id, kCodecA_VORBIS) == 0 ||
-                                          strcmp(track->codec_id, kCodecA_FLAC) == 0);
+    return track->codecId == kCodecA_VORBIS || track->codecId == kCodecA_FLAC;
 }
 
 // The block size of a Vorbis packet of a joined track, by the setup header of the part being read (0: not known). The
@@ -350,14 +349,14 @@ bool MatroskaDemuxer::isJoinVarCodec(const MatroskaTrack* track)
 int MatroskaDemuxer::joinVorbisBlock(const int track, const uint8_t* packet, const int size)
 {
     const MatroskaTrack* t = tracks[track];
-    if (t->codec_priv == nullptr || t->codec_priv_size <= 0 || t->encodingAlgo >= 0)
+    if (t->codecPrivate.empty() || t->packing >= 0)
         return 0;
     auto& modes = m_joinVorbis[track];
-    if (!modes || modes->getCodecPrivate().size() != static_cast<size_t>(t->codec_priv_size) ||
-        memcmp(modes->getCodecPrivate().data(), t->codec_priv, t->codec_priv_size) != 0)
+    if (!modes || !std::equal(modes->getCodecPrivate().begin(), modes->getCodecPrivate().end(), t->codecPrivate.begin(),
+                              t->codecPrivate.end()))
     {
         modes = std::make_unique<VorbisStreamReader>();
-        if (!modes->setCodecPrivate(t->codec_priv, t->codec_priv_size))
+        if (!modes->setCodecPrivate(t->codecPrivate.data(), t->codecPrivateSize()))
             return 0;
         m_joinSound[track + 1].vorbisHandedPrev = 0;
     }
@@ -396,10 +395,8 @@ int MatroskaDemuxer::flacFrameSamples(const uint8_t* p, const int size)
 // The sample rate of a FLAC track, from the STREAMINFO of its CodecPrivate ("fLaC" and the metadata blocks); 0: none
 int MatroskaDemuxer::flacSampleRate(const MatroskaTrack* track)
 {
-    const uint8_t* p = track->codec_priv;
-    int size = track->codec_priv_size;
-    if (p == nullptr)
-        return 0;
+    const uint8_t* p = track->codecPrivate.data();
+    int size = track->codecPrivateSize();
     if (size >= 4 && memcmp(p, "fLaC", 4) == 0)
     {
         p += 4;
@@ -562,7 +559,7 @@ void MatroskaDemuxer::noteSoundGap(const int track, const int64_t ns, const int6
             // the picture went on through the hole: no lost block named the video track, and where a lost block
             // could be of any track, the first video has at least half the blocks since that the hole would hold
             const int64_t videoFrame =
-                m_gapVideoTrack >= 0 ? static_cast<int64_t>(tracks[m_gapVideoTrack]->default_duration) : 0;
+                m_gapVideoTrack >= 0 ? static_cast<int64_t>(tracks[m_gapVideoTrack]->frameNs) : 0;
             const int64_t videoSince =
                 before.videoAtSkip >= 0 ? static_cast<int64_t>(m_videoBlocks) - before.videoAtSkip : 0;
             const bool pictureOn = (m_videoSkips == before.videoSkips &&
@@ -663,9 +660,9 @@ void MatroskaDemuxer::noteSkip(const std::string& what, const int64_t trackNumbe
     const int track = trackNumber >= 0 ? trackIndexByNumber(trackNumber) : -1;
     if (track < 0)
         ++m_unknownSkips;
-    else if (tracks[track]->type == IOContextTrackType::VIDEO)
+    else if (tracks[track]->kind == IOContextTrackType::VIDEO)
         ++m_videoSkips;
-    m_videoLossPending = m_videoLossPending || track < 0 || tracks[track]->type == IOContextTrackType::VIDEO;
+    m_videoLossPending = m_videoLossPending || track < 0 || tracks[track]->kind == IOContextTrackType::VIDEO;
     const double ns = ticks >= 0 ? static_cast<double>(ticks) * static_cast<double>(m_timestampScale)
                       : m_lastBlockNs != INT64_MIN
                           ? static_cast<double>(m_lastBlockNs)
@@ -684,12 +681,12 @@ void MatroskaDemuxer::noteSkip(const std::string& what, const int64_t trackNumbe
 // VVC), the sync word of AC-3, E-AC-3, DTS, MPEG audio and FLAC. 1 or 0; -1 for a track of any other codec.
 int MatroskaDemuxer::markedFrameFits(const MatroskaTrack* track, const uint8_t* data, const int size)
 {
-    if (track->codec_id == nullptr || track->encodingAlgo >= 0 || size <= 0)
+    if (!track->codecId || track->packing >= 0 || size <= 0)
         return -1;
-    const auto is = [track](const char* prefix) { return strncmp(track->codec_id, prefix, strlen(prefix)) == 0; };
+    const auto is = [track](const char* prefix) { return track->codecIdBegins(prefix); };
     const auto word = [data, size](const uint32_t sync)
     { return size >= 4 && (static_cast<uint32_t>(data[0]) << 24 | data[1] << 16 | data[2] << 8 | data[3]) == sync; };
-    if (const auto* video = dynamic_cast<const ParsedH264TrackData*>(track->parsed_priv_data))
+    if (const auto* video = dynamic_cast<const ParsedH264TrackData*>(track->converter.get()))
         return video->firstUnitFits(data, size) ? 1 : 0;
     if (is("A_AC3") || is("A_EAC3"))
         return size >= 2 && data[0] == 0x0B && data[1] == 0x77 ? 1 : 0;
@@ -697,7 +694,7 @@ int MatroskaDemuxer::markedFrameFits(const MatroskaTrack* track, const uint8_t* 
         return word(0x7FFE8001) || word(0xFE7F0180) || word(0x1FFFE800) || word(0xFF1F00E8) || word(0x64582025) ? 1 : 0;
     if (is("A_MPEG/L"))
         return size >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 ? 1 : 0;
-    if (strcmp(track->codec_id, kCodecA_FLAC) == 0)
+    if (track->codecId == kCodecA_FLAC)
         return size >= 2 && data[0] == 0xFF && (data[1] & 0xFE) == 0xF8 ? 1 : 0;
     return -1;
 }
@@ -711,18 +708,18 @@ int MatroskaDemuxer::markedFrameFits(const MatroskaTrack* track, const uint8_t* 
 // left out on a picture track.
 int64_t MatroskaDemuxer::lostBlockTrack(const MatroskaTrack* named, const uint8_t* data, const int size) const
 {
-    if (named->type != IOContextTrackType::AUDIO)
+    if (named->kind != IOContextTrackType::AUDIO)
         return -1;
     for (int i = 0; i < num_tracks; i++)
     {
         const MatroskaTrack* other = tracks[i];
-        if (other == named || other->type != IOContextTrackType::VIDEO)
+        if (other == named || other->kind != IOContextTrackType::VIDEO)
             continue;
-        const auto checked = m_trackFits.find(other->num);
+        const auto checked = m_trackFits.find(other->number);
         if (markedFrameFits(other, data, size) != 0 || (checked != m_trackFits.end() && !checked->second))
             return -1;
     }
-    return named->num;
+    return named->number;
 }
 
 // Whether the first frame of a block can be one of its track: a NAL unit of the size the block has for H.264, HEVC
@@ -735,7 +732,7 @@ int64_t MatroskaDemuxer::lostBlockTrack(const MatroskaTrack* named, const uint8_
 bool MatroskaDemuxer::blockFitsTrack(const MatroskaTrack* track, const uint8_t* data, const int size,
                                      const int64_t ticks, const bool secondFrame)
 {
-    if (track->codec_id == nullptr || track->encodingAlgo >= 0 || size <= 0)
+    if (!track->codecId || track->packing >= 0 || size <= 0)
         return true;
     bool fits = true;
     if (const int marked = markedFrameFits(track, data, size); marked >= 0)
@@ -756,7 +753,7 @@ bool MatroskaDemuxer::blockFitsTrack(const MatroskaTrack* track, const uint8_t* 
         // of its configuration (cannotBeFrame), now has the first blocks of the track read ahead (holdsAacFrames):
         // where they hold a run of AAC frames one frame time apart, such a block is left out wherever it is, and the
         // run goes on without it. A track that only has the name and holds other data is not touched.
-        if (const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->parsed_priv_data);
+        if (const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->converter.get());
             aac != nullptr && aac->cannotBeFrame(size))
         {
             if (start.aac < 0)
@@ -767,7 +764,7 @@ bool MatroskaDemuxer::blockFitsTrack(const MatroskaTrack* track, const uint8_t* 
                 return false;
             }
         }
-        int& run = m_trackFitRun.emplace(track->num, 0).first->second;
+        int& run = m_trackFitRun.emplace(track->number, 0).first->second;
         if (run < 0)
             return true;
         const int sound = soundFrameFits(track, data, size, ticks);
@@ -804,7 +801,7 @@ bool MatroskaDemuxer::blockFitsTrack(const MatroskaTrack* track, const uint8_t* 
         run = -1;
         return true;
     }
-    const auto [first, added] = m_trackFits.emplace(track->num, fits);
+    const auto [first, added] = m_trackFits.emplace(track->number, fits);
     return fits || !first->second;
 }
 
@@ -815,13 +812,13 @@ bool MatroskaDemuxer::blockFitsTrack(const MatroskaTrack* track, const uint8_t* 
 int MatroskaDemuxer::soundFrameFits(const MatroskaTrack* track, const uint8_t* data, const int size,
                                     const int64_t ticks)
 {
-    if (const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->parsed_priv_data))
+    if (const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->converter.get()))
         return aac->frameFits(data, size);
-    if (const auto* opus = dynamic_cast<const ParsedOpusTrackData*>(track->parsed_priv_data))
+    if (const auto* opus = dynamic_cast<const ParsedOpusTrackData*>(track->converter.get()))
         return opus->packetFits(data, size);
-    if (track->type != IOContextTrackType::AUDIO)
+    if (track->kind != IOContextTrackType::AUDIO)
         return -1;
-    if (track->codec_id != nullptr && strcmp(track->codec_id, kCodecA_VORBIS) == 0)
+    if (track->codecId == kCodecA_VORBIS)
     {
         const VorbisStreamReader* modes = vorbisModes(track);
         return modes ? (modes->blockSizeOf(data, size) > 0 ? 1 : 0) : -1;
@@ -836,29 +833,28 @@ int MatroskaDemuxer::soundFrameFits(const MatroskaTrack* track, const uint8_t* d
     const bool timeline = m_joinPart < m_joinRanges.size() && m_joinRanges[m_joinPart].startNs >= 0;
     if (ticks < 0 || timeline || m_joinFiles.size() > 1 || m_clusterPos < 0)
         return -1;
-    return nextBlockAt(track->num, ticks) >= 0 ? 0 : 1;
+    return nextBlockAt(track->number, ticks) >= 0 ? 0 : 1;
 }
 
 // The bytes of a sample frame of a PCM track: the channels times the bytes of a sample (A_PCM/*), or the block align
 // of a WAVEFORMATEX of integer or float PCM (A_MS/ACM); 0 for any other track.
 int MatroskaDemuxer::pcmFrameBytes(const MatroskaTrack* track)
 {
-    if (track->type != IOContextTrackType::AUDIO || track->codec_id == nullptr)
+    if (track->kind != IOContextTrackType::AUDIO || !track->codecId)
         return 0;
     const auto* audio = static_cast<const MkvTrack*>(track);
     int frame = 0;
-    if (strncmp(track->codec_id, "A_PCM/", 6) == 0)
+    if (track->codecIdBegins("A_PCM/"))
         frame = audio->channels * ((audio->bitsPerSample + 7) / 8);
-    else if (strcmp(track->codec_id, kCodecA_MS_ACM) == 0 && track->codec_priv &&
-             track->codec_priv_size >= 16)
+    else if (track->codecId == kCodecA_MS_ACM && track->codecPrivateSize() >= 16)
     {
         // WAVEFORMATEX: the format tag of integer or float PCM, or of WAVEFORMATEXTENSIBLE with the SubFormat of one
         // of them, then its block align
-        const uint8_t* priv = track->codec_priv;
+        const uint8_t* priv = track->codecPrivate.data();
         static constexpr uint8_t baseGuid[14] = {0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80,
                                                  0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
         const int tag = priv[0] | priv[1] << 8;
-        const int sub = track->codec_priv_size >= 40 && memcmp(priv + 26, baseGuid, sizeof(baseGuid)) == 0
+        const int sub = track->codecPrivateSize() >= 40 && memcmp(priv + 26, baseGuid, sizeof(baseGuid)) == 0
                             ? priv[24] | priv[25] << 8
                             : 0;
         if (tag == 1 || tag == 3 || (tag == 0xFFFE && (sub == 1 || sub == 3)))
@@ -872,11 +868,9 @@ int MatroskaDemuxer::pcmFrameBytes(const MatroskaTrack* track)
 int64_t MatroskaDemuxer::blockSoundNs(const MatroskaTrack* track, const uint8_t* data, const int* laceSize,
                                       const int laces, const int size)
 {
-    const bool opus = track->codec_id != nullptr && strcmp(track->codec_id, "A_OPUS") == 0;
-    const int flacRate = track->codec_id != nullptr && strcmp(track->codec_id, kCodecA_FLAC) == 0
-                             ? flacSampleRate(track)
-                             : 0;
-    if ((opus || flacRate > 0) && track->encodingAlgo < 0)
+    const bool opus = track->codecId == "A_OPUS";
+    const int flacRate = track->codecId == kCodecA_FLAC ? flacSampleRate(track) : 0;
+    if ((opus || flacRate > 0) && track->packing < 0)
     {
         int64_t samples = 0;
         int left = size;
@@ -893,18 +887,18 @@ int64_t MatroskaDemuxer::blockSoundNs(const MatroskaTrack* track, const uint8_t*
         if (samples > 0)
             return samples * INT64_C(1000000000) / (opus ? 48000 : flacRate);
     }
-    return track->default_duration > 0 ? laces * static_cast<int64_t>(track->default_duration) : 0;
+    return track->frameNs > 0 ? laces * static_cast<int64_t>(track->frameNs) : 0;
 }
 
 // The reader of the modes of a Vorbis track's setup header, made at the first ask; null where the track has none it
 // can read.
 const VorbisStreamReader* MatroskaDemuxer::vorbisModes(const MatroskaTrack* track)
 {
-    auto [modes, added] = m_vorbisModes.emplace(track->num, nullptr);
-    if (added && track->codec_priv && track->codec_priv_size > 0)
+    auto [modes, added] = m_vorbisModes.emplace(track->number, nullptr);
+    if (added && !track->codecPrivate.empty())
     {
         modes->second = std::make_unique<VorbisStreamReader>();
-        if (!modes->second->setCodecPrivate(track->codec_priv, track->codec_priv_size))
+        if (!modes->second->setCodecPrivate(track->codecPrivate.data(), track->codecPrivateSize()))
             modes->second.reset();
     }
     return modes->second.get();
@@ -914,7 +908,7 @@ const VorbisStreamReader* MatroskaDemuxer::vorbisModes(const MatroskaTrack* trac
 // one whose frames are compressed or stripped.
 int64_t MatroskaDemuxer::pcmSoundNs(const MatroskaTrack* track, const int64_t bytes)
 {
-    const int frame = track->encodingAlgo < 0 ? pcmFrameBytes(track) : 0;
+    const int frame = track->packing < 0 ? pcmFrameBytes(track) : 0;
     const int64_t rate = frame > 0 ? static_cast<const MkvTrack*>(track)->outputRate : 0;
     return rate > 0 && bytes > 0 ? bytes / frame * INT64_C(1000000000) / rate : 0;
 }
@@ -930,16 +924,16 @@ int64_t MatroskaDemuxer::pcmSoundNs(const MatroskaTrack* track, const int64_t by
 int64_t MatroskaDemuxer::soundLenNs(const MatroskaTrack* track, const uint8_t* data, const int* laceSize,
                                     const int laces, const int size)
 {
-    if (track->type != IOContextTrackType::AUDIO || track->codec_id == nullptr)
+    if (track->kind != IOContextTrackType::AUDIO || !track->codecId)
         return 0;
     if (const int64_t pcmNs = pcmSoundNs(track, size); pcmNs > 0)
         return pcmNs;
-    if (strcmp(track->codec_id, kCodecA_VORBIS) == 0 && track->encodingAlgo < 0)
+    if (track->codecId == kCodecA_VORBIS && track->packing < 0)
     {
         const VorbisStreamReader* modes = vorbisModes(track);
         if (modes == nullptr || modes->sampleRate() <= 0)
             return 0;
-        int& prev = m_vorbisPrevBlock[track->num];
+        int& prev = m_vorbisPrevBlock[track->number];
         int64_t samples = 0;
         int left = size;
         for (int i = 0; i < laces && laceSize[i] >= 0 && laceSize[i] <= left; i++)
@@ -1013,11 +1007,9 @@ void MatroskaDemuxer::videoMark(const int pid, const int64_t at, const int64_t n
 {
     // the blocks of a Video for Windows track hold the decoding times of their pictures (MatroskaMuxer writes them so):
     // their times are the decoding times, with nothing to take off
-    const char* codec =
-        m_gapVideoTrack >= 0 && m_gapVideoTrack < num_tracks ? tracks[m_gapVideoTrack]->codec_id : nullptr;
-    const int64_t decoding = codec != nullptr && strcmp(codec, kCodecV_MS_VFW_FOURCC) == 0
-                                 ? MPEGStreamReader::LOSS_MARK_DECODE_TIME
-                                 : 0;
+    const bool decodeTimed = m_gapVideoTrack >= 0 && m_gapVideoTrack < num_tracks &&
+                             tracks[m_gapVideoTrack]->codecId == kCodecV_MS_VFW_FOURCC;
+    const int64_t decoding = decodeTimed ? MPEGStreamReader::LOSS_MARK_DECODE_TIME : 0;
     // the decoding time as the presentation time less it, in 90 kHz ticks, 0 to 10 s
     const int64_t ticks =
         decoding != 0 ? 0 : (std::min)((std::max)(leadNs * 9 / 100000, int64_t{0}), int64_t{10 * 90000});
@@ -1146,9 +1138,9 @@ int64_t MatroskaDemuxer::fileStartNs() const
 {
     int64_t start = INT64_MAX;
     for (int i = 0; i < num_tracks; ++i)
-        if (const auto first = m_firstTimecode.find(tracks[i]->num); first != m_firstTimecode.end())
+        if (const auto first = m_firstTimecode.find(tracks[i]->number); first != m_firstTimecode.end())
         {
-            if (tracks[i]->type == IOContextTrackType::VIDEO)
+            if (tracks[i]->kind == IOContextTrackType::VIDEO)
                 return first->second * static_cast<int64_t>(m_timestampScale);
             start = (std::min)(start, first->second * static_cast<int64_t>(m_timestampScale));
         }
@@ -1197,7 +1189,7 @@ SoundTimes::Answer MatroskaDemuxer::soundAround(const HoleAsked& hole, const PID
     if (part > m_joinPart)
         return part < soundFiles() ? SoundTimes::Answer::Unknown : SoundTimes::Answer::None;
     for (int i = 0; i < num_tracks && !noMore; ++i)
-        if (tracks[i]->type == IOContextTrackType::AUDIO && taken.count(i + 1) != 0 && !m_soundTimes.seen(i + 1))
+        if (tracks[i]->kind == IOContextTrackType::AUDIO && taken.count(i + 1) != 0 && !m_soundTimes.seen(i + 1))
             return SoundTimes::Answer::Unknown;
     const int64_t start = partStartNs();
     if (start == INT64_MIN)
@@ -1215,7 +1207,7 @@ SoundTimes::Answer MatroskaDemuxer::soundAhead(const PictureHoles<HoleBlock>::Fo
         return SoundTimes::Answer::Unknown;
     PIDSet sound;
     for (int i = 0; i < num_tracks; ++i)
-        if (tracks[i]->type == IOContextTrackType::AUDIO && (m_takenPids.empty() || m_takenPids.count(i + 1) != 0))
+        if (tracks[i]->kind == IOContextTrackType::AUDIO && (m_takenPids.empty() || m_takenPids.count(i + 1) != 0))
             sound.insert(i + 1);
     if (sound.empty())
         return SoundTimes::Answer::Unknown;
@@ -1291,7 +1283,7 @@ bool MatroskaDemuxer::soundAtHole(const PictureHoles<HoleBlock>::Found& found, c
         m_soundTimes.noMoreSteps(m_clockSteps.inFile, taken);
     bool toCome = false;
     for (int i = 0; i < num_tracks; ++i)
-        toCome = toCome || (tracks[i]->type == IOContextTrackType::AUDIO && taken(i + 1) && !m_soundTimes.seen(i + 1));
+        toCome = toCome || (tracks[i]->kind == IOContextTrackType::AUDIO && taken(i + 1) && !m_soundTimes.seen(i + 1));
     // ** A TRACK BEHIND IS NOT ENDED. ** Where the sound lies later in the file than the picture, the first block
     // of the sound read made a hole far after it look as if the sound had ended there, and it was told "no sound"
     // at once: the picture of a file with its sound last ran 4.4 s ahead of it. While more of the file comes, a
@@ -1405,13 +1397,9 @@ void MatroskaDemuxer::handOnHoles(const bool ended)
 // transport stream.
 bool MatroskaDemuxer::takesLossMarks(const MatroskaTrack* track)
 {
-    return track->codec_id != nullptr &&
-           (strcmp(track->codec_id, "V_MPEG4/ISO/AVC") == 0 || strcmp(track->codec_id, "V_MPEGH/ISO/HEVC") == 0 ||
-            strcmp(track->codec_id, "V_MPEG2") == 0 || strcmp(track->codec_id, "V_MPEG1") == 0 ||
-            strcmp(track->codec_id, kCodecV_MPEGI_ISO_VVC) == 0 ||
-            strcmp(track->codec_id, kCodecV_AV1) == 0 ||
-            strcmp(track->codec_id, kCodecV_MS_VFW_FOURCC) == 0 ||
-            strcmp(track->codec_id, kCodecV_VC1) == 0);
+    return track->codecId == "V_MPEG4/ISO/AVC" || track->codecId == "V_MPEGH/ISO/HEVC" || track->codecId == "V_MPEG2" ||
+           track->codecId == "V_MPEG1" || track->codecId == kCodecV_MPEGI_ISO_VVC || track->codecId == kCodecV_AV1 ||
+           track->codecId == kCodecV_MS_VFW_FOURCC || track->codecId == kCodecV_VC1;
 }
 
 // The first video's block at ns, for soundPause: a jump of the picture's own time, forwards or back, is a
@@ -1565,12 +1553,12 @@ void MatroskaDemuxer::noteStrayBlock(const int track, const int64_t trackNumber,
         noteSkip(stray ? "a block of track " + std::to_string(trackNumber) + ", which the file does not have,"
                        : std::string("a block too short for its header"),
                  stray ? -1 : trackNumber,
-                 size >= 2 ? blockTicksOf(clusterTicks, static_cast<int16_t>(AV_RB16(data))) : -1, clusterTicks);
+                 size >= 2 ? blockTicksOf(clusterTicks, static_cast<int16_t>(loadBE16(data))) : -1, clusterTicks);
 }
 
 void MatroskaDemuxer::noteBadLaceSizes(const int track, const int16_t blockTime, const int64_t clusterTicks)
 {
-    noteSkip("a block whose frame sizes do not fit it", tracks[track]->num, blockTicksOf(clusterTicks, blockTime),
+    noteSkip("a block whose frame sizes do not fit it", tracks[track]->number, blockTicksOf(clusterTicks, blockTime),
              clusterTicks);
 }
 
@@ -1586,7 +1574,7 @@ bool MatroskaDemuxer::blockOfOtherCodec(const int track, const uint8_t* data, co
          !blockFitsTrack(tracks[track], data + laceSize[0], (std::min)(laceSize[1], size - laceSize[0]), blockTicks,
                          true)))
     {
-        noteSkip("a block of track " + std::to_string(tracks[track]->num) + " that is not of that track's codec",
+        noteSkip("a block of track " + std::to_string(tracks[track]->number) + " that is not of that track's codec",
                  lostBlockTrack(tracks[track], data, (std::min)(laceSize[0], size)), blockTicks, clusterTicks);
         return true;
     }
@@ -1596,8 +1584,8 @@ bool MatroskaDemuxer::blockOfOtherCodec(const int track, const uint8_t* data, co
 // A block time in the file's ticks, times the track's TrackTimestampScale where it has one other than 1
 int64_t MatroskaDemuxer::trackScaledTime(const MatroskaTrack* track, const int64_t timecode)
 {
-    if (timecode != TIME_UNSET && track->timestampScale > 0 && track->timestampScale != 1.0)
-        return llround(static_cast<double>(timecode) * track->timestampScale);
+    if (timecode != TIME_UNSET && track->timeFactor > 0 && track->timeFactor != 1.0)
+        return llround(static_cast<double>(timecode) * track->timeFactor);
     return timecode;
 }
 
@@ -1615,7 +1603,7 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
     // container, the subtitles.
     const bool timeline = m_joinPart < m_joinRanges.size() && m_joinRanges[m_joinPart].startNs >= 0;
     const int64_t blockNs = timecode == TIME_UNSET ? TIME_UNSET : timecode * static_cast<int64_t>(m_timestampScale);
-    const bool isVideo = tracks[track]->type == IOContextTrackType::VIDEO;
+    const bool isVideo = tracks[track]->kind == IOContextTrackType::VIDEO;
     if (blockNs != TIME_UNSET && (m_partFirstBlockNs == INT64_MIN || blockNs < m_partFirstBlockNs))
         m_partFirstBlockNs = blockNs;
     if (blockNs != TIME_UNSET && isVideo && (m_partFirstVideoNs == INT64_MIN || blockNs < m_partFirstVideoNs))
@@ -1625,8 +1613,8 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
         noteSourceTime(track + 1, blockNs, static_cast<int64_t>(m_timestampScale), m_joinPart);
     const int64_t timelineShiftNs =
         timeline ? m_joinRanges[m_joinPart].offsetNs - m_joinRanges[m_joinPart].startNs : m_joinShiftNs;
-    if (!timeline && timecode != TIME_UNSET && m_firstTimecode.find(tracks[track]->num) == m_firstTimecode.end())
-        m_firstTimecode[tracks[track]->num] = timecode;
+    if (!timeline && timecode != TIME_UNSET && m_firstTimecode.find(tracks[track]->number) == m_firstTimecode.end())
+        m_firstTimecode[tracks[track]->number] = timecode;
     // A plain join: each frame of the sound on the timeline of the join, to start the sound of each later part against
     // its own picture (keepJoinSound). The codecs whose blocks are timed as they sound, AAC and Opus, which have a
     // codec delay: their first block is timed before the start (CodecDelay), and their last one is cut short
@@ -1634,18 +1622,18 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
     const bool delayCodec = isJoinDelayCodec(tracks[track]);
     const bool varCodec = isJoinVarCodec(tracks[track]);
     const bool joinSound = !timeline && m_joinFiles.size() > 1 && m_joinShiftKnown && blockNs != TIME_UNSET &&
-                           tracks[track]->type == IOContextTrackType::AUDIO &&
+                           tracks[track]->kind == IOContextTrackType::AUDIO &&
                            (isJoinTimedCodec(tracks[track]) || delayCodec || varCodec);
     // the length of the block for the pause and hole tests below, once a block (soundLenNs)
     const int64_t soundNs =
-        tracks[track]->type == IOContextTrackType::AUDIO && (isJoinTimedCodec(tracks[track]) || delayCodec || varCodec)
+        tracks[track]->kind == IOContextTrackType::AUDIO && (isJoinTimedCodec(tracks[track]) || delayCodec || varCodec)
             ? soundLenNs(tracks[track], data, laceSize, laces, size)
             : 0;
     if (blockNs != TIME_UNSET)
         m_lastBlockNs = blockNs;
     if (!timeline && blockNs != TIME_UNSET)
     {
-        if (tracks[track]->type == IOContextTrackType::AUDIO)
+        if (tracks[track]->kind == IOContextTrackType::AUDIO)
         {
             // (after a loss the sound goes on at its own time but where the picture's jumped, noteSoundGap)
             const auto gap = m_soundGap.find(track + 1);
@@ -1669,13 +1657,13 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
         // A pause of the sound of one file (noteSoundGap), for AC-3, E-AC-3, DTS, TrueHD, PCM, MPEG audio, AAC, Opus,
         // Vorbis and FLAC. In one file Opus, Vorbis and FLAC, whose frames differ in length, have the gap where the
         // bytes of the block after the pause begin.
-        else if (tracks[track]->type == IOContextTrackType::AUDIO &&
+        else if (tracks[track]->kind == IOContextTrackType::AUDIO &&
                  (isJoinTimedCodec(tracks[track]) || delayCodec || varCodec) && m_joinFiles.size() <= 1)
         {
             // A block of PCM that begins later than the samples in front of it end lies behind a hole. Its time is
             // closed or given as a gap; the byte where it begins is told as well (HOLE_MARK), so that coded sound
             // packed in the samples is not read across the hole.
-            if (strncmp(tracks[track]->codec_id, "A_PCM/", 6) == 0)
+            if (tracks[track]->codecIdBegins("A_PCM/"))
                 if (const SoundGap& before = m_soundGap[track + 1];
                     before.origin != -1 && before.prevLen > 0 && blockNs > before.prev &&
                     blockNs - (before.prev + before.prevLen) > INT64_C(1000000))
@@ -1683,14 +1671,14 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
                     m_placedGaps[track + 1].push_back(
                         PlacedGap{m_queuedPackets, 0, blockNs - before.origin, HOLE_MARK});
             noteSoundGap(track + 1, blockNs, soundNs,
-                         tracks[track]->default_duration > 0 ? static_cast<int64_t>(tracks[track]->default_duration)
-                         : soundNs > 0                       ? soundNs / laces
-                                                             : 0,
-                         delayCodec ? strcmp(tracks[track]->codec_id, "A_OPUS") == 0 : varCodec);
+                         tracks[track]->frameNs > 0 ? static_cast<int64_t>(tracks[track]->frameNs)
+                         : soundNs > 0              ? soundNs / laces
+                                                    : 0,
+                         delayCodec ? tracks[track]->codecId == "A_OPUS" : varCodec);
         }
         // A pause inside a part of a join, on the part's own clock: put where the sound before it ends on the timeline
         // of the join (keepJoinSound)
-        else if (tracks[track]->type == IOContextTrackType::AUDIO &&
+        else if (tracks[track]->kind == IOContextTrackType::AUDIO &&
                  (isJoinTimedCodec(tracks[track]) || delayCodec || varCodec))
         {
             if (const int64_t pause = soundPause(track + 1, blockNs, soundNs); pause > 0 && joinSound)
@@ -1704,8 +1692,7 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
                                   "Mux the files of the join one by one.")
         }
     }
-    const int64_t laceLenNs = tracks[track]->default_duration > 0
-                                  ? static_cast<int64_t>(tracks[track]->default_duration)
+    const int64_t laceLenNs = tracks[track]->frameNs > 0 ? static_cast<int64_t>(tracks[track]->frameNs)
                               : duration != TIME_UNSET && duration > 0 && laces > 0 && (!delayCodec || laces > 1)
                                   ? duration * static_cast<int64_t>(m_timestampScale) / laces
                                   : 0;
@@ -1714,14 +1701,14 @@ MatroskaDemuxer::BlockTiming MatroskaDemuxer::planBlock(const int track, const i
     // plays them, the encoder's start-up in the first and the padding in the last included; the first samples of Opus
     // are not sound (the pre-skip of its OpusHead), which its reader leaves out itself.
     int64_t leadNs = 0;
-    const bool opus = delayCodec && strcmp(tracks[track]->codec_id, "A_OPUS") == 0;
-    if (opus && tracks[track]->codec_priv_size >= 12 && tracks[track]->codec_priv)
-        leadNs = (tracks[track]->codec_priv[10] | tracks[track]->codec_priv[11] << 8) * INT64_C(1000000000) / 48000;
-    const int64_t joinNs = blockNs + m_joinShiftNs - (delayCodec || varCodec ? tracks[track]->codecDelayNs : 0);
+    const bool opus = delayCodec && tracks[track]->codecId == "A_OPUS";
+    if (opus && tracks[track]->codecPrivateSize() >= 12)
+        leadNs = (tracks[track]->codecPrivate[10] | tracks[track]->codecPrivate[11] << 8) * INT64_C(1000000000) / 48000;
+    const int64_t joinNs = blockNs + m_joinShiftNs - (delayCodec || varCodec ? tracks[track]->delayNs : 0);
     // Vorbis and FLAC: each frame as long as its reader counts it, a FLAC frame by its header, a Vorbis packet by the
     // modes of its setup header (else by the BlockDuration of its block and the DiscardPadding of the last one, or as
     // long as the packet before it); the frames of a laced block follow on by their lengths.
-    const bool flac = varCodec && strcmp(tracks[track]->codec_id, kCodecA_FLAC) == 0;
+    const bool flac = varCodec && tracks[track]->codecId == kCodecA_FLAC;
     const int flacRate = flac && joinSound ? flacSampleRate(tracks[track]) : 0;
 
     BlockTiming bt;
@@ -1778,7 +1765,7 @@ bool MatroskaDemuxer::keepLace(BlockTiming& bt, const int track, const int n, co
         int64_t ownLenNs = 0;  // how long the frame is in its own file
         if (flac)
         {
-            const int samples = flacRate > 0 && tracks[track]->encodingAlgo < 0 ? flacFrameSamples(data, laceSize) : 0;
+            const int samples = flacRate > 0 && tracks[track]->packing < 0 ? flacFrameSamples(data, laceSize) : 0;
             exactLen = samples > 0;
             if (exactLen)
                 ownLenNs = frameLenNs = samples * INT64_C(1000000000) / flacRate;
@@ -1810,14 +1797,13 @@ bool MatroskaDemuxer::keepLace(BlockTiming& bt, const int track, const int n, co
         frameLenNs = pcmNs;
     if (timeline)
     {
-        const int64_t laceNs = blockNs == TIME_UNSET
-                                   ? TIME_UNSET
-                                   : blockNs + n * static_cast<int64_t>(tracks[track]->default_duration);
+        const int64_t laceNs =
+            blockNs == TIME_UNSET ? TIME_UNSET : blockNs + n * static_cast<int64_t>(tracks[track]->frameNs);
         if (isVideo ? !keepVideo : !keepBlock(tracks[track], laceNs, false))
             return false;
-        if (timecode != TIME_UNSET && m_firstTimecode.find(tracks[track]->num) == m_firstTimecode.end())
-            m_firstTimecode[tracks[track]->num] = timecode;
-        if (laceNs != TIME_UNSET && tracks[track]->type == IOContextTrackType::AUDIO &&
+        if (timecode != TIME_UNSET && m_firstTimecode.find(tracks[track]->number) == m_firstTimecode.end())
+            m_firstTimecode[tracks[track]->number] = timecode;
+        if (laceNs != TIME_UNSET && tracks[track]->kind == IOContextTrackType::AUDIO &&
             (delayCodec || varCodec))  // the track's first frame on the timeline (noteTimelinePause)
             m_timelineSoundStart.emplace(track + 1, laceNs + timelineShiftNs);
         // A pause of more than 10 seconds in a file read as its ordered edition stops the job: the sound of its parts
@@ -1825,7 +1811,7 @@ bool MatroskaDemuxer::keepLace(BlockTiming& bt, const int track, const int n, co
         // comes cannot be told there.
         if (n == 0 && laceNs != TIME_UNSET && isVideo && (m_gapVideoTrack == -1 || m_gapVideoTrack == track))
             noteGapVideo(track, laceNs);
-        else if (n == 0 && laceNs != TIME_UNSET && tracks[track]->type == IOContextTrackType::AUDIO &&
+        else if (n == 0 && laceNs != TIME_UNSET && tracks[track]->kind == IOContextTrackType::AUDIO &&
                  isJoinTimedCodec(tracks[track]))
         {
             if (const int64_t pause = soundPause(track + 1, laceNs, soundNs); pause > 0)
@@ -1837,14 +1823,13 @@ bool MatroskaDemuxer::keepLace(BlockTiming& bt, const int track, const int n, co
                                          "files only. Mux the file to Matroska with --keep-editions, which reads it "
                                          "as it is stored and keeps its edition.")
         }
-        else if (n == 0 && laceNs != TIME_UNSET && tracks[track]->type == IOContextTrackType::AUDIO &&
+        else if (n == 0 && laceNs != TIME_UNSET && tracks[track]->kind == IOContextTrackType::AUDIO &&
                  (delayCodec || varCodec))
             noteTimelinePause(track + 1, laceNs, laceNs + timelineShiftNs, soundNs,
-                              delayCodec ? strcmp(tracks[track]->codec_id, "A_OPUS") == 0 : varCodec);
+                              delayCodec ? tracks[track]->codecId == "A_OPUS" : varCodec);
     }
-    else if (joinSound &&
-             !keepJoinSound(track + 1, frameNs, frameLenNs, leadNs, opus && n == laces - 1 ? discardNs : 0, opus,
-                            (delayCodec && tracks[track]->default_duration > 0) || exactLen, varCodec))
+    else if (joinSound && !keepJoinSound(track + 1, frameNs, frameLenNs, leadNs, opus && n == laces - 1 ? discardNs : 0,
+                                         opus, (delayCodec && tracks[track]->frameNs > 0) || exactLen, varCodec))
         return false;
     if (vorbisBlock > 0)
         m_joinSound[track + 1].vorbisHandedPrev = vorbisBlock;
@@ -1887,7 +1872,7 @@ int64_t MatroskaDemuxer::blockPacketPts(const int64_t timecode, const int64_t sh
 // The BlockDuration of a block on the packets' clock, in the track's TrackTimestampScale; TIME_UNSET stays as it is
 int64_t MatroskaDemuxer::blockPacketDuration(const MatroskaTrack* track, const int64_t duration) const
 {
-    const double trackScale = track->timestampScale > 0 ? track->timestampScale : 1.0;
+    const double trackScale = track->timeFactor > 0 ? track->timeFactor : 1.0;
     return duration == TIME_UNSET
                ? TIME_UNSET
                : toInternalTime(trackScale == 1.0 ? duration : llround(static_cast<double>(duration) * trackScale));
@@ -1904,7 +1889,7 @@ bool MatroskaDemuxer::prependStrippedBytes(const MatroskaTrack* track, const int
         LTRACE(LT_ERROR, 0, "invalid slice size");
         return false;
     }
-    m_tmpBuffer.append(track->encodingAlgoPriv.data(), offset);
+    m_tmpBuffer.append(track->packingData.data(), offset);
     m_tmpBuffer.append(curPtr, sliceSize);
     curPtr = m_tmpBuffer.data();
     curSize = static_cast<int>(m_tmpBuffer.size());
@@ -1950,11 +1935,11 @@ void MatroskaDemuxer::noteBlockSideData(const int track, const int n, const int 
 {
     if (n == 0 && !m_pendingAdditions.empty() && m_keepAdditionPids.count(track + 1))
         m_blockAddLog[track + 1][pts] = m_pendingAdditions;
-    if (laces == 1 && duration != TIME_UNSET && duration > 0 && timecode != TIME_UNSET &&
-        pts != TIME_UNSET && !timeline && m_joinFiles.size() <= 1 && m_clusterPos >= 0 &&
-        dynamic_cast<ParsedSRTTrackData*>(tracks[track]->parsed_priv_data))
+    if (laces == 1 && duration != TIME_UNSET && duration > 0 && timecode != TIME_UNSET && pts != TIME_UNSET &&
+        !timeline && m_joinFiles.size() <= 1 && m_clusterPos >= 0 &&
+        dynamic_cast<ParsedSRTTrackData*>(tracks[track]->converter.get()))
     {
-        const int64_t next = nextBlockAt(tracks[track]->num, timecode);
+        const int64_t next = nextBlockAt(tracks[track]->number, timecode);
         const auto toMs = [](const int64_t internal)
         {
             return internal / INTERNAL_PTS_FREQ * 1000 +
@@ -1973,10 +1958,10 @@ void MatroskaDemuxer::noteBlockSideData(const int track, const int n, const int 
 void MatroskaDemuxer::passBlockExtras(const int track, const int n, const int laces, const int64_t discardNs)
 {
     if (n == 0 && !m_pendingAdditions.empty())
-        tracks[track]->parsed_priv_data->setBlockAdditions(m_pendingAdditions.data(),
-                                                           static_cast<int>(m_pendingAdditions.size()));
+        tracks[track]->converter->setBlockAdditions(m_pendingAdditions.data(),
+                                                    static_cast<int>(m_pendingAdditions.size()));
     if (n == laces - 1 && discardNs > 0 && m_joinFiles.size() <= 1)
-        if (auto* opusData = dynamic_cast<ParsedOpusTrackData*>(tracks[track]->parsed_priv_data))
+        if (auto* opusData = dynamic_cast<ParsedOpusTrackData*>(tracks[track]->converter.get()))
             opusData->setEndPadding(discardNs);
 }
 
@@ -2031,7 +2016,7 @@ int MatroskaDemuxer::noteCutOffBlock(uint8_t** binary, const int got, const int6
         uint64_t number = (*binary)[0] & ((0x80 >> (n - 1)) - 1);
         for (int k = 1; k < n; ++k) number = number << 8 | (*binary)[k];
         for (int i = 0; i < num_tracks; ++i)
-            if (tracks[i]->num == number)
+            if (tracks[i]->number == number)
                 track = static_cast<unsigned>(i + 1);
         const auto relative = static_cast<int16_t>(static_cast<uint16_t>((*binary)[n] << 8 | (*binary)[n + 1]));
         from = static_cast<double>(clusterTime + relative) * static_cast<double>(m_timestampScale) / 1e9;
@@ -2145,117 +2130,116 @@ void MatroskaDemuxer::clearTrackFacts()
 // The data converter of a track, by its CodecID
 void MatroskaDemuxer::makeTrackConverter(MatroskaTrack* track)
 {
-    if (!strcmp(track->codec_id, kCodecV_MPEG4_ISO_AVC) && (track->codec_priv != nullptr))
+    if (track->codecId == kCodecV_MPEG4_ISO_AVC && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedH264TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedH264TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecV_MPEGH_ISO_HEVC) && (track->codec_priv != nullptr))
+    else if (track->codecId == kCodecV_MPEGH_ISO_HEVC && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedH265TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedH265TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecV_MPEGI_ISO_VVC) && (track->codec_priv != nullptr))
+    else if (track->codecId == kCodecV_MPEGI_ISO_VVC && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedH266TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedH266TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecV_AV1) && (track->codec_priv != nullptr))
+    else if (track->codecId == kCodecV_AV1 && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedAV1TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedAV1TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecV_MS_VFW_FOURCC) && (track->codec_priv != nullptr))
+    else if (track->codecId == kCodecV_MS_VFW_FOURCC && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedVC1TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedVC1TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecV_VC1) && (track->codec_priv != nullptr))
+    else if (track->codecId == kCodecV_VC1 && track->codecPrivateGiven)
     {
-        track->parsed_priv_data = new ParsedVC1TrackData(track->codec_priv, track->codec_priv_size, true);
+        track->converter =
+            std::make_unique<ParsedVC1TrackData>(track->codecPrivate.data(), track->codecPrivateSize(), true);
     }
-    else if (!strcmp(track->codec_id, kCodecA_AC3))
+    else if (track->codecId == kCodecA_AC3)
     {
-        track->parsed_priv_data = new ParsedAC3TrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedAC3TrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecA_AAC))
+    else if (track->codecId == kCodecA_AAC)
     {
         // the track's own fields, for a track without CodecPrivate; SamplingFrequency is the rate of the core
         const auto* audio = static_cast<const MkvTrack*>(track);
-        const bool isAudio = track->type == IOContextTrackType::AUDIO;
+        const bool isAudio = track->kind == IOContextTrackType::AUDIO;
         const int rate = !isAudio ? 48000 : audio->coreRate > 0 ? audio->coreRate : audio->outputRate;
-        track->parsed_priv_data =
-            new ParsedAACTrackData(track->codec_priv, track->codec_priv_size, rate, isAudio ? audio->channels : 2);
+        track->converter = std::make_unique<ParsedAACTrackData>(track->codecPrivate.data(), track->codecPrivateSize(),
+                                                                rate, isAudio ? audio->channels : 2);
     }
-    else if (!strcmp(track->codec_id, kCodecA_PCM_INT_BIG) ||
-             !strcmp(track->codec_id, kCodecA_PCM_INT_LIT) ||
-             !strcmp(track->codec_id, kCodecA_PCM_FLOAT_IEEE) ||
-             !strcmp(track->codec_id, kCodecA_MS_ACM))
+    else if (track->codecId == kCodecA_PCM_INT_BIG || track->codecId == kCodecA_PCM_INT_LIT ||
+             track->codecId == kCodecA_PCM_FLOAT_IEEE || track->codecId == kCodecA_MS_ACM)
     {
-        track->parsed_priv_data = new ParsedLPCMTrackData(track);
+        track->converter = std::make_unique<ParsedLPCMTrackData>(track);
     }
-    else if (!strcmp(track->codec_id, kCodecA_FLAC))
+    else if (track->codecId == kCodecA_FLAC)
     {
-        track->parsed_priv_data = new ParsedFLACTrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedFLACTrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecA_OPUS))
+    else if (track->codecId == kCodecA_OPUS)
     {
-        track->parsed_priv_data = new ParsedOpusTrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedOpusTrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecA_VORBIS))
+    else if (track->codecId == kCodecA_VORBIS)
     {
-        track->parsed_priv_data = new ParsedMarkedTrackData("VORBISCP", track->codec_priv, track->codec_priv_size);
+        track->converter =
+            std::make_unique<ParsedMarkedTrackData>("VORBISCP", track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecA_ALAC))
+    else if (track->codecId == kCodecA_ALAC)
     {
-        track->parsed_priv_data = new ParsedMarkedTrackData("ALACCPRV", track->codec_priv, track->codec_priv_size);
+        track->converter =
+            std::make_unique<ParsedMarkedTrackData>("ALACCPRV", track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecA_WAVPACK4) && track->type == IOContextTrackType::AUDIO)
+    else if (track->codecId == kCodecA_WAVPACK4 && track->kind == IOContextTrackType::AUDIO)
     {
         // the 2 byte version, then what the frames do not all say: sample rate, channels, bits per sample
         const auto* audio = static_cast<const MkvTrack*>(track);
         uint8_t priv[8] = {};
-        if (track->codec_priv && track->codec_priv_size >= 2)
-            memcpy(priv, track->codec_priv, 2);
+        if (track->codecPrivateSize() >= 2)
+            memcpy(priv, track->codecPrivate.data(), 2);
         const auto rate = static_cast<uint32_t>(audio->outputRate);
         for (int b = 0; b < 4; ++b) priv[2 + b] = static_cast<uint8_t>(rate >> (8 * b));
         priv[6] = static_cast<uint8_t>(audio->channels);
         priv[7] = static_cast<uint8_t>(audio->bitsPerSample);
-        track->parsed_priv_data = new ParsedMarkedTrackData("WVPKCPRV", priv, sizeof(priv));
+        track->converter = std::make_unique<ParsedMarkedTrackData>("WVPKCPRV", priv, static_cast<int>(sizeof(priv)));
     }
-    else if (!strcmp(track->codec_id, kCodecV_VP8) || !strcmp(track->codec_id, kCodecV_VP9))
+    else if (track->codecId == kCodecV_VP8 || track->codecId == kCodecV_VP9)
     {
-        track->parsed_priv_data = new ParsedVpxTrackData();
+        track->converter = std::make_unique<ParsedVpxTrackData>();
     }
-    else if (!strcmp(track->codec_id, kCodecS_TEXT_UTF8) || !strcmp(track->codec_id, kCodecS_TEXT_ASCII))
+    else if (track->codecId == kCodecS_TEXT_UTF8 || track->codecId == kCodecS_TEXT_ASCII)
     {
-        track->parsed_priv_data = new ParsedSRTTrackData(track->codec_priv, track->codec_priv_size);
+        track->converter = std::make_unique<ParsedSRTTrackData>(track->codecPrivate.data(), track->codecPrivateSize());
     }
-    else if (!strcmp(track->codec_id, kCodecS_TEXT_ASS) ||
-             !strcmp(track->codec_id, kCodecS_TEXT_SSA))
+    else if (track->codecId == kCodecS_TEXT_ASS || track->codecId == kCodecS_TEXT_SSA)
     {
-        track->parsed_priv_data =
-            new ParsedSRTTrackData(track->codec_priv, track->codec_priv_size, ParsedSRTTrackData::Form::Ass);
+        track->converter = std::make_unique<ParsedSRTTrackData>(track->codecPrivate.data(), track->codecPrivateSize(),
+                                                                ParsedSRTTrackData::Form::Ass);
     }
-    else if (!strcmp(track->codec_id, kCodecS_TEXT_WEBVTT) || isWebmVttText(track->codec_id))
+    else if (track->codecId == kCodecS_TEXT_WEBVTT || isWebmVttText(*track->codecId))
     {
-        track->parsed_priv_data = new ParsedSRTTrackData(
-            track->codec_priv, track->codec_priv_size,
-            isWebmVttText(track->codec_id) ? ParsedSRTTrackData::Form::WebmVtt : ParsedSRTTrackData::Form::WebVtt);
+        track->converter = std::make_unique<ParsedSRTTrackData>(
+            track->codecPrivate.data(), track->codecPrivateSize(),
+            isWebmVttText(*track->codecId) ? ParsedSRTTrackData::Form::WebmVtt : ParsedSRTTrackData::Form::WebVtt);
     }
-    else if (!strcmp(track->codec_id, kCodecS_HDMV_PGS))
+    else if (track->codecId == kCodecS_HDMV_PGS)
     {
-        track->parsed_priv_data = new ParsedPGTrackData();
+        track->converter = std::make_unique<ParsedPGTrackData>();
     }
-    else if (!strcmp(track->codec_id, kCodecS_VOBSUB) ||
-             !strcmp(track->codec_id, kCodecS_DVBSUB))
+    else if (track->codecId == kCodecS_VOBSUB || track->codecId == kCodecS_DVBSUB)
     {
         // DVD and DVB subtitle pictures become PGS, timed to the frame rate of the file's first video track
         double videoFps = 0;
         for (int j = 0; j < num_tracks && videoFps == 0; j++)
-            if (tracks[j]->type == IOContextTrackType::VIDEO && tracks[j]->default_duration > 0)
-                videoFps = 1e9 / static_cast<double>(tracks[j]->default_duration);
-        if (!strcmp(track->codec_id, kCodecS_VOBSUB))
-            track->parsed_priv_data =
-                new ParsedBitmapSubTrackData(new VobSubDecoder(track->codec_priv, track->codec_priv_size, videoFps));
+            if (tracks[j]->kind == IOContextTrackType::VIDEO && tracks[j]->frameNs > 0)
+                videoFps = 1e9 / static_cast<double>(tracks[j]->frameNs);
+        if (track->codecId == kCodecS_VOBSUB)
+            track->converter = std::make_unique<ParsedBitmapSubTrackData>(
+                new VobSubDecoder(track->codecPrivate.data(), track->codecPrivateSize(), videoFps));
         else
-            track->parsed_priv_data =
-                new ParsedBitmapSubTrackData(new DvbSubDecoder(track->codec_priv, track->codec_priv_size, videoFps));
+            track->converter = std::make_unique<ParsedBitmapSubTrackData>(
+                new DvbSubDecoder(track->codecPrivate.data(), track->codecPrivateSize(), videoFps));
     }
 }
 
@@ -2278,17 +2262,19 @@ void MatroskaDemuxer::finishTrackSetup()
     applyAssDrawing();
 }
 
-// A track's LanguageBCP47 (text, freed here); one too long for the track's field is left out, said once per file and
-// tag (the file is opened for the track list and again for the mux)
-void MatroskaDemuxer::takeLanguageBcp47(MatroskaTrack* track, char* text)
+// A track's LanguageBCP47; one that is too long is left out, said once per file and tag (the file is opened for the
+// track list and again for the mux)
+void MatroskaDemuxer::takeLanguageBcp47(MatroskaTrack* track, const std::string& text)
 {
-    const size_t len = strlen(text);
+    static constexpr size_t LONGEST = 255;
     static std::set<std::string> reportedTooLong;
-    if (len > 0 && len < sizeof(track->languageBCP47))
-        memcpy(track->languageBCP47, text, len + 1);
-    else if (len > 0 && !traceWarnings::quiet() && reportedTooLong.insert(m_sourceName + '\n' + text).second)
-        LTRACE(LT_WARN, 2, "Warning: a track's LanguageBCP47 of " << len << " characters is too long and is left out.");
-    delete[] text;
+    if (text.empty())
+        return;
+    if (text.size() <= LONGEST)
+        track->languageTag = text;
+    else if (!traceWarnings::quiet() && reportedTooLong.insert(m_sourceName + '\n' + text).second)
+        LTRACE(LT_WARN, 2,
+               "Warning: a track's LanguageBCP47 of " << text.size() << " characters is too long and is left out.");
 }
 
 // A BlockAdditionMapping of a track (bodySize bytes at body, which this frees), kept as it stands for a track copied as
@@ -2305,12 +2291,12 @@ void MatroskaDemuxer::keepAdditionMapping(const MatroskaTrack* track, uint8_t* b
 // same language keeps its own spelling.
 void MatroskaDemuxer::applyLanguageBcp47(MatroskaTrack* track)
 {
-    if (track->languageBCP47[0])
+    if (!track->languageTag.empty())
     {
-        const std::string fromTag = iso639FromBcp47(track->languageBCP47);
-        if (!fromTag.empty() && !(getLangCodeStyle() == LangCodeStyle::Source && track->hasLanguageElement &&
+        const std::string fromTag = iso639FromBcp47(track->languageTag);
+        if (!fromTag.empty() && !(getLangCodeStyle() == LangCodeStyle::Source && track->languageGiven &&
                                   toIso639_2T(track->language) == fromTag))
-            memcpy(track->language, fromTag.c_str(), 4);
+            track->language = fromTag;
     }
 }
 
@@ -2321,14 +2307,14 @@ bool MatroskaDemuxer::queueFinalPackets()
     bool queued = false;
     for (int i = 0; i < num_tracks; i++)
     {
-        if (tracks[i]->parsed_priv_data == nullptr || tracks[i]->stream_index < 0)
+        if (tracks[i]->converter == nullptr || tracks[i]->blocksDropped)
             continue;
         MediaPacket pkt;
         pkt.presentTime = TIME_UNSET;
         pkt.decodeTime = TIME_UNSET;
         pkt.shownDuration = TIME_UNSET;
         pkt.trackNo = i + 1;
-        if (tracks[i]->parsed_priv_data->finish(&pkt) && pkt.payloadSize > 0)
+        if (tracks[i]->converter->finish(&pkt) && pkt.payloadSize > 0)
         {
             queuePacket(pkt);
             queued = true;
@@ -2341,13 +2327,11 @@ bool MatroskaDemuxer::queueFinalPackets()
 
 bool MatroskaDemuxer::getCopySource(const int pid, CopySource& out) const
 {
-    if (pid < 1 || pid > num_tracks || tracks[pid - 1] == nullptr || tracks[pid - 1]->codec_id == nullptr)
+    if (pid < 1 || pid > num_tracks || tracks[pid - 1] == nullptr || !tracks[pid - 1]->codecId)
         return false;
     const MatroskaTrack* track = tracks[pid - 1];
-    out.codecId = track->codec_id;
-    out.codecPrivate.clear();
-    if (track->codec_priv && track->codec_priv_size > 0)
-        out.codecPrivate.assign(track->codec_priv, track->codec_priv + track->codec_priv_size);
+    out.codecId = *track->codecId;
+    out.codecPrivate = track->codecPrivate;
     out.addMappings.clear();
     if (const auto it = m_addMappings.find(pid); it != m_addMappings.end())
         out.addMappings = it->second;
@@ -2406,18 +2390,15 @@ void MatroskaDemuxer::applyTrackCopy()
         if (pid < 1 || pid > num_tracks || tracks[pid - 1] == nullptr)
             continue;
         MatroskaTrack* track = tracks[pid - 1];
-        if (dynamic_cast<ParsedCopyTrackData*>(track->parsed_priv_data))
+        if (dynamic_cast<ParsedCopyTrackData*>(track->converter.get()))
             continue;
-        delete track->parsed_priv_data;
-        track->parsed_priv_data = new ParsedCopyTrackData();
+        track->converter = std::make_unique<ParsedCopyTrackData>();
         // The header of the track (CodecPrivate: the styles of ASS and SSA, the palette of VobSub) is written once,
         // from the first file. A later file of a join with another header had its subtitles kept with the first
         // file's without a word: the Default style of the second file, red in its own file, became the first file's
         // white one.
-        std::vector<uint8_t> priv;
-        if (track->codec_priv && track->codec_priv_size > 0)
-            priv.assign(track->codec_priv, track->codec_priv + track->codec_priv_size);
-        if (const auto [first, isNew] = m_copyPrivates.try_emplace(pid, priv); !isNew && first->second != priv)
+        if (const auto [first, isNew] = m_copyPrivates.try_emplace(pid, track->codecPrivate);
+            !isNew && first->second != track->codecPrivate)
             LTRACE(LT_WARN, 2,
                    "Warning: track " << pid
                                      << ": a later file of the join has another header (CodecPrivate, which holds the "
@@ -2444,7 +2425,7 @@ void MatroskaDemuxer::applyAssDrawing()
         if (pid < 1 || pid > num_tracks || tracks[pid - 1] == nullptr)
             continue;
         MatroskaTrack* track = tracks[pid - 1];
-        if (dynamic_cast<ParsedBitmapSubTrackData*>(track->parsed_priv_data))
+        if (dynamic_cast<ParsedBitmapSubTrackData*>(track->converter.get()))
             continue;
         // the fonts attached to the file, read once for all its ASS tracks
         if (!fontsRead)
@@ -2460,9 +2441,8 @@ void MatroskaDemuxer::applyAssDrawing()
                        << fonts.size() << " font(s) attached to the file" << (fontsDirUsed ? ", the fonts in " : "")
                        << (fontsDirUsed ? drawing.fontsDir : "") << " and the system's fonts.");
         }
-        delete track->parsed_priv_data;
-        track->parsed_priv_data =
-            new ParsedBitmapSubTrackData(new AssDecoder(track->codec_priv, track->codec_priv_size, drawing, fonts));
+        track->converter = std::make_unique<ParsedBitmapSubTrackData>(
+            new AssDecoder(track->codecPrivate.data(), track->codecPrivateSize(), drawing, fonts));
     }
 }
 
@@ -2879,10 +2859,10 @@ int64_t MatroskaDemuxer::nextBlockAt(const int64_t trackNumber, const int64_t af
 
 MatroskaDemuxer::TrackStart& MatroskaDemuxer::trackStart(const MatroskaTrack* track)
 {
-    const auto found = m_trackStart.find(track->num);
+    const auto found = m_trackStart.find(track->number);
     if (found != m_trackStart.end())
         return found->second;
-    TrackStart& start = m_trackStart[track->num];
+    TrackStart& start = m_trackStart[track->number];
     start.at = m_clusterPos;
     return start;
 }
@@ -2936,15 +2916,15 @@ std::vector<MatroskaDemuxer::AheadBlock> MatroskaDemuxer::blocksAhead(const Matr
     int64_t fileSize = 0;
     if (!fileAt(start.at, name, from) || !file.open(name.c_str(), File::ofRead) || !file.size(&fileSize))
         return blocks;
-    const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->parsed_priv_data);
-    const bool vorbis = track->codec_id != nullptr && strcmp(track->codec_id, kCodecA_VORBIS) == 0;
+    const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->converter.get());
+    const bool vorbis = track->codecId == kCodecA_VORBIS;
     int64_t budget = AHEAD_BYTES;
     // an Opus packet holds at most 48 frames of 1275 bytes a stream, with their lengths; padding may make it longer:
     // such a block is taken as none of the track here, which at most keeps the zone from leaving out a block before it
     // (a block that does not fit after the run makes no zone)
-    const auto* opus = dynamic_cast<const ParsedOpusTrackData*>(track->parsed_priv_data);
-    const int64_t largestOpus = INT64_C(62000) * (track->codec_priv_size >= 21 && track->codec_priv[18] != 0
-                                                      ? (std::max)(1, static_cast<int>(track->codec_priv[19]))
+    const auto* opus = dynamic_cast<const ParsedOpusTrackData*>(track->converter.get());
+    const int64_t largestOpus = INT64_C(62000) * (track->codecPrivateSize() >= 21 && track->codecPrivate[18] != 0
+                                                      ? (std::max)(1, static_cast<int>(track->codecPrivate[19]))
                                                       : 1);
     // the zone needs LEAD_BLOCKS verdicts; only an AAC track's evidence looks further
     const size_t wanted = aac != nullptr ? count : (std::min)(count, static_cast<size_t>(LEAD_BLOCKS));
@@ -2952,7 +2932,7 @@ std::vector<MatroskaDemuxer::AheadBlock> MatroskaDemuxer::blocksAhead(const Matr
     std::vector<uint8_t> frame;
     bool readable = true;
     EbmlScan scan(file);
-    walkTrackBlocks(scan, from, fileSize, AHEAD_CLUSTERS, track->num,
+    walkTrackBlocks(scan, from, fileSize, AHEAD_CLUSTERS, track->number,
                     [&](const int64_t blockTime, int64_t, bool, const int laces, int64_t, int64_t)
                     {
                         // the first frame: after the lace header of a laced block
@@ -3115,8 +3095,8 @@ int MatroskaDemuxer::leadingBlocks(const MatroskaTrack* track, TrackStart& start
 // hardly ever follow each other by the time of an AAC frame.
 bool MatroskaDemuxer::holdsAacFrames(const MatroskaTrack* track, const TrackStart& start)
 {
-    const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->parsed_priv_data);
-    const double tickNs = static_cast<double>(m_timestampScale) * (track->timestampScale > 0 ? track->timestampScale : 1.0);
+    const auto* aac = dynamic_cast<const ParsedAACTrackData*>(track->converter.get());
+    const double tickNs = static_cast<double>(m_timestampScale) * (track->timeFactor > 0 ? track->timeFactor : 1.0);
     if (aac == nullptr || aac->frameNs() <= 0 || tickNs <= 0)
         return false;
     // a writer that rounds the times to the millisecond (or to its own clock) puts a frame up to that far off
@@ -4160,11 +4140,12 @@ static bool vfwVc1FirstShown(EbmlScan& scan, const int64_t from, const int64_t s
 {
     static constexpr int PICTURES = 16;
     Vc1SequenceHeader sequence;
-    uint8_t* priv = video->codec_priv;
-    if (!priv || video->codec_priv_size < 8)
+    std::vector<uint8_t> privateData = video->codecPrivate;  // the search below takes bytes it could write to
+    if (privateData.size() < 8)
         return false;
+    uint8_t* priv = privateData.data();
     // The sequence header after the bitmap header, whose height and plane count can read as a start code too.
-    uint8_t* privEnd = priv + video->codec_priv_size;
+    uint8_t* privEnd = priv + privateData.size();
     uint8_t* seq = Vc1Unit::findNextStartCode(priv, privEnd);
     while (seq + 4 < privEnd && seq[3] != static_cast<uint8_t>(Vc1Code::SEQHDR))
         seq = Vc1Unit::findNextStartCode(seq + 3, privEnd);
@@ -4182,7 +4163,7 @@ static bool vfwVc1FirstShown(EbmlScan& scan, const int64_t from, const int64_t s
     };
     std::vector<Picture> pictures;
     bool ok = true;
-    walkTrackBlocks(scan, from, segmentEnd, 64, video->num,
+    walkTrackBlocks(scan, from, segmentEnd, 64, video->number,
                     [&](const int64_t t, int64_t, bool, const int laces)
                     {
                         // The block's data follows its 2 byte timestamp and its flags, from where the walk stands.
@@ -4268,15 +4249,15 @@ struct FieldCheck
 static FieldCheck fieldCheckOf(const MatroskaTrack* t)
 {
     FieldCheck check;
-    if (t->type != MatroskaTrackType::VIDEO || !t->codec_id)
+    if (t->kind != MatroskaTrackType::VIDEO || !t->codecId)
         return check;
-    if (!strcmp(t->codec_id, kCodecV_MPEG2))
+    if (t->codecId == kCodecV_MPEG2)
     {
         check.codec = FieldCheck::Codec::MPEG2;
         // A progressive sequence (progressive_sequence in the sequence extension the CodecPrivate holds) has no
         // field pictures, and a DefaultDuration of half its frames is not that of a field (getTrackFps)
-        const uint8_t* p = t->codec_priv;
-        for (int i = 0; p && i + 5 < t->codec_priv_size; i++)
+        const uint8_t* p = t->codecPrivate.data();
+        for (int i = 0; i + 5 < t->codecPrivateSize(); i++)
             if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1 && p[i + 3] == 0xB5 && p[i + 4] >> 4 == 1)
             {
                 if (p[i + 5] >> 3 & 1)
@@ -4287,12 +4268,11 @@ static FieldCheck fieldCheckOf(const MatroskaTrack* t)
     }
     // avcC: version, profile, compatibility, level, 6 bits + the NAL length less 1, 3 bits + the number of SPS, then
     // the length of the first SPS and the SPS
-    const uint8_t* avcc = t->codec_priv;
-    if (strcmp(t->codec_id, kCodecV_MPEG4_ISO_AVC) != 0 || !avcc || t->codec_priv_size < 9 ||
-        (avcc[5] & 0x1f) == 0)
+    const uint8_t* avcc = t->codecPrivate.data();
+    if (t->codecId != kCodecV_MPEG4_ISO_AVC || t->codecPrivateSize() < 9 || (avcc[5] & 0x1f) == 0)
         return check;
     const int spsSize = avcc[6] << 8 | avcc[7];
-    if (spsSize < 4 || 8 + spsSize > t->codec_priv_size)
+    if (spsSize < 4 || 8 + spsSize > t->codecPrivateSize())
         return check;
     SPSUnit sps;
     sps.decodeBuffer(avcc + 8, avcc + 8 + spsSize);
@@ -4372,13 +4352,13 @@ static double unitFpsOf(const uint8_t* unit, const int size)
 static double streamFpsOf(const MatroskaTrack* t, bool& interlaced)
 {
     interlaced = false;
-    const uint8_t* p = t->codec_priv;
-    const int size = t->codec_priv_size;
-    if (t->type != MatroskaTrackType::VIDEO || !t->codec_id || !p)
+    const uint8_t* p = t->codecPrivate.data();
+    const int size = t->codecPrivateSize();
+    if (t->kind != MatroskaTrackType::VIDEO || !t->codecId || t->codecPrivate.empty())
         return 0.0;
-    if (!strcmp(t->codec_id, kCodecV_MPEG2))
+    if (t->codecId == kCodecV_MPEG2)
         return mpeg2RateIn(p, size, interlaced);
-    if (!strcmp(t->codec_id, kCodecV_MPEGH_ISO_HEVC))
+    if (t->codecId == kCodecV_MPEGH_ISO_HEVC)
     {
         for (const auto& [unit, length] : hvccUnitsOf(p, size, static_cast<int>(HevcUnit::NalType::VPS)))
             if (const double fps = unitFpsOf<HevcVpsUnit>(unit, length); fps > 0.0)
@@ -4386,7 +4366,7 @@ static double streamFpsOf(const MatroskaTrack* t, bool& interlaced)
         const auto sps = hvccUnitsOf(p, size, static_cast<int>(HevcUnit::NalType::SPS));
         return sps.empty() ? 0.0 : unitFpsOf<HevcSpsUnit>(sps.front().first, sps.front().second);
     }
-    if (!strcmp(t->codec_id, kCodecV_MPEGI_ISO_VVC))
+    if (t->codecId == kCodecV_MPEGI_ISO_VVC)
     {
         uint8_t nalSize = 0;
         const auto units = vvc_extract_priv_data(p, size, &nalSize);
@@ -4399,7 +4379,7 @@ static double streamFpsOf(const MatroskaTrack* t, bool& interlaced)
                                       { return typeOf(u) == static_cast<int>(VvcUnit::NalType::SPS); });
         return sps == units.end() ? 0.0 : unitFpsOf<VvcSpsUnit>(sps->data(), static_cast<int>(sps->size()));
     }
-    if (!strcmp(t->codec_id, kCodecV_AV1))
+    if (t->codecId == kCodecV_AV1)
     {
         // the configuration OBUs as the reader reads them (a start code before each), the sequence header's payload
         // without the zero bytes at its end, as AV1StreamReader takes it
@@ -4418,8 +4398,8 @@ static double streamFpsOf(const MatroskaTrack* t, bool& interlaced)
         }
         return 0.0;
     }
-    const bool vfw = !strcmp(t->codec_id, kCodecV_MS_VFW_FOURCC);
-    if (vfw || !strcmp(t->codec_id, kCodecV_VC1))
+    const bool vfw = t->codecId == kCodecV_MS_VFW_FOURCC;
+    if (vfw || t->codecId == kCodecV_VC1)
     {
         // the sequence header after the bitmap header (V_MS/VFW/FOURCC) or in the VC1DecSpecStruc (V_VC1), from its
         // start code to the next one
@@ -4439,7 +4419,7 @@ static double streamFpsOf(const MatroskaTrack* t, bool& interlaced)
         return 0.0;
     }
     // avcC, as fieldCheckOf reads it
-    if (strcmp(t->codec_id, kCodecV_MPEG4_ISO_AVC) != 0 || size < 9 || (p[5] & 0x1f) == 0)
+    if (t->codecId != kCodecV_MPEG4_ISO_AVC || size < 9 || (p[5] & 0x1f) == 0)
         return 0.0;
     const int spsSize = p[6] << 8 | p[7];
     if (spsSize < 4 || 8 + spsSize > size)
@@ -4554,8 +4534,7 @@ static constexpr int START_CLUSTERS = 64;
 // An MPEG-1 or MPEG-2 video track, whose start is that of mpegFirstShown
 static bool mpegVideo(const MatroskaTrack* t)
 {
-    return t->type == MatroskaTrackType::VIDEO && t->codec_id &&
-           (!strcmp(t->codec_id, kCodecV_MPEG2) || !strcmp(t->codec_id, kCodecV_MPEG1));
+    return t->kind == MatroskaTrackType::VIDEO && (t->codecId == kCodecV_MPEG2 || t->codecId == kCodecV_MPEG1);
 }
 
 // The time of the picture an MPEG-1 or MPEG-2 track shows first: the earliest block from where its reader starts, up
@@ -4983,8 +4962,8 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
     // a block, and every late track takes its first block from that walk: the same block its own walk found.
     std::set<int64_t> lateWanted;
     for (int i = 0; i < num_tracks; i++)
-        if (tracks[i] && (tracks[i]->type == MatroskaTrackType::VIDEO || tracks[i]->type == MatroskaTrackType::AUDIO))
-            lateWanted.insert(tracks[i]->num);
+        if (tracks[i] && (tracks[i]->kind == MatroskaTrackType::VIDEO || tracks[i]->kind == MatroskaTrackType::AUDIO))
+            lateWanted.insert(tracks[i]->number);
     std::map<int64_t, int64_t> lateFirst;
     bool lateWalked = false;
     const auto firstBlock = [&](const int64_t number, int64_t& time)
@@ -5013,23 +4992,22 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
     };
     const MatroskaTrack* video = nullptr;
     for (int i = 0; i < num_tracks && !video; i++)
-        if (tracks[i] && tracks[i]->type == MatroskaTrackType::VIDEO)
+        if (tracks[i] && tracks[i]->kind == MatroskaTrackType::VIDEO)
             video = tracks[i];
     // A Video for Windows track (V_MS/VFW/FOURCC) has no reordered frames in its mapping, and is often stamped with
     // decode times: its first block can be a frame before its first picture is shown, and VC-1 written so started
     // the sound a frame late. VC-1 is measured from the picture it shows first (vfwVc1FirstShown); the start of any
     // other such track is not known from its blocks, so its file is left as it was.
-    const auto vfw = [](const MatroskaTrack* t)
-    { return t->codec_id && !strcmp(t->codec_id, kCodecV_MS_VFW_FOURCC); };
+    const auto vfw = [](const MatroskaTrack* t) { return t->codecId == kCodecV_MS_VFW_FOURCC; };
     int64_t videoTime = 0;
-    if (!video || !firstBlock(video->num, videoTime))
+    if (!video || !firstBlock(video->number, videoTime))
         return;
     if (vfw(video))
     {
         int64_t shown = 0;
         if (!vfwVc1FirstShown(scan, facts.firstCluster, facts.segmentEnd, video, shown))
             return;
-        m_shownAfterFirstBlock[video->num] = shown;
+        m_shownAfterFirstBlock[video->number] = shown;
         videoTime += shown;
     }
     // MPEG-1 and MPEG-2 video start at the earliest picture of their first group, up to the next keyframe, not at
@@ -5058,9 +5036,9 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
     const auto firstShown = [&](const MatroskaTrack* t, const int64_t first)
     {
         int64_t earliest = first;
-        if (mpegFirstShown(scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, t->num, true, earliest) &&
+        if (mpegFirstShown(scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, t->number, true, earliest) &&
             earliest != first)
-            m_shownAfterFirstBlock[t->num] = earliest - first;
+            m_shownAfterFirstBlock[t->number] = earliest - first;
         return earliest;
     };
     // ** H.264 THAT BEGINS WITH A GROUP THAT IS NOT CLOSED. ** Such a stream stores its first I picture before the B
@@ -5074,18 +5052,17 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
     {
         int64_t earliest = first;
         bool startsWithKey = false;
-        if (mpegFirstShown(scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, t->num, false, earliest,
+        if (mpegFirstShown(scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, t->number, false, earliest,
                            &startsWithKey) &&
             startsWithKey && earliest < first)
         {
-            m_shownAfterFirstBlock[t->num] = earliest - first;
+            m_shownAfterFirstBlock[t->number] = earliest - first;
             return earliest;
         }
         return first;
     };
-    const auto h264Video = [](const MatroskaTrack* t) {
-        return t->type == MatroskaTrackType::VIDEO && t->codec_id && !strcmp(t->codec_id, kCodecV_MPEG4_ISO_AVC);
-    };
+    const auto h264Video = [](const MatroskaTrack* t)
+    { return t->kind == MatroskaTrackType::VIDEO && t->codecId == kCodecV_MPEG4_ISO_AVC; };
     if (mpegVideo(video))
         videoTime = firstShown(video, videoTime);
     else if (h264Video(video))
@@ -5094,18 +5071,18 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
     {
         int64_t time = 0;
         if (!tracks[i] || tracks[i] == video || vfw(tracks[i]) ||
-            (tracks[i]->type != MatroskaTrackType::VIDEO && tracks[i]->type != MatroskaTrackType::AUDIO) ||
-            !firstBlock(tracks[i]->num, time))
+            (tracks[i]->kind != MatroskaTrackType::VIDEO && tracks[i]->kind != MatroskaTrackType::AUDIO) ||
+            !firstBlock(tracks[i]->number, time))
             continue;
         if (mpegVideo(tracks[i]))
             time = firstShown(tracks[i], time);
         else if (h264Video(tracks[i]))
             time = h264FirstShown(tracks[i], time);
         // measured, also where it is the video's: a demux then names the sound file with its delay of 0 (#259)
-        if (tracks[i]->type == MatroskaTrackType::AUDIO)
-            m_trackExtras[tracks[i]->num]["srcstartknown"] = "1";
+        if (tracks[i]->kind == MatroskaTrackType::AUDIO)
+            m_trackExtras[tracks[i]->number]["srcstartknown"] = "1";
         if (time != videoTime)
-            m_trackExtras[tracks[i]->num]["srcstartdelay"] =
+            m_trackExtras[tracks[i]->number]["srcstartdelay"] =
                 std::to_string((time - videoTime) * static_cast<int64_t>(facts.timestampScale));
     }
 }
@@ -5316,7 +5293,7 @@ std::map<uint64_t, int64_t> MatroskaDemuxer::getTrackBytes()
         if (found == bytes.end() || found->second < 0 || found->second > (1LL << 50))
             return {};
         sum += found->second;
-        if (tracks[i]->encodingAlgo < 0)
+        if (tracks[i]->packing < 0)
             stored += found->second;
     }
     if (stored > fileSize || sum < fileSize / 5 * 4)
@@ -5746,7 +5723,7 @@ bool MatroskaDemuxer::getVideoSpanNano(int64_t& startNano, int64_t& endNano)
 
     const MatroskaTrack* video = nullptr;
     for (int i = 0; i < num_tracks && video == nullptr; i++)
-        if (tracks[i]->type == MatroskaTrackType::VIDEO)
+        if (tracks[i]->kind == MatroskaTrackType::VIDEO)
             video = tracks[i];
     File f;
     if (video == nullptr || m_sourceName.empty() || !f.open(m_sourceName.c_str(), File::ofRead))
@@ -5816,14 +5793,14 @@ bool MatroskaDemuxer::getVideoSpanNano(int64_t& startNano, int64_t& endNano)
     if (mpegVideo(video))
     {
         int64_t time = 0;
-        if (mpegFirstShown(scan, firstCluster, segmentEnd, FIRST_GROUP_CLUSTERS, video->num, false, time))
+        if (mpegFirstShown(scan, firstCluster, segmentEnd, FIRST_GROUP_CLUSTERS, video->number, false, time))
         {
             start = time * scale;
             blocks = 1;
         }
     }
     else
-        walkTrackBlocks(scan, firstCluster, segmentEnd, FIRST_GROUP_CLUSTERS, video->num,
+        walkTrackBlocks(scan, firstCluster, segmentEnd, FIRST_GROUP_CLUSTERS, video->number,
                         [&](const int64_t time, int64_t, const bool key, int)
                         {
                             if (key && ++keyframes == 2)
@@ -5872,7 +5849,7 @@ bool MatroskaDemuxer::getVideoSpanNano(int64_t& startNano, int64_t& endNano)
                     cluster = static_cast<int64_t>(positions.uintBody(fieldSize));
                 positions.p += fieldSize;
             }
-            if (track == video->num && cluster > lastKeyCluster)
+            if (track == video->number && cluster > lastKeyCluster)
                 lastKeyCluster = cluster;
         }
     }
@@ -5882,14 +5859,14 @@ bool MatroskaDemuxer::getVideoSpanNano(int64_t& startNano, int64_t& endNano)
     // The end: from that cluster on, the latest time a picture is still shown. A block without a BlockDuration lasts
     // the track's DefaultDuration; where there is neither, the shortest step between two pictures stands in.
     std::vector<std::pair<int64_t, int64_t>> pictures;  // timestamp and duration in nanoseconds, -1 when not known
-    walkTrackBlocks(scan, segmentData + lastKeyCluster, segmentEnd, INT_MAX, video->num,
+    walkTrackBlocks(scan, segmentData + lastKeyCluster, segmentEnd, INT_MAX, video->number,
                     [&](const int64_t time, const int64_t duration, bool, const int laces)
                     {
                         int64_t lasts = -1;
                         if (duration >= 0)
                             lasts = duration * scale;
-                        else if (video->default_duration > 0)
-                            lasts = static_cast<int64_t>(video->default_duration) * laces;
+                        else if (video->frameNs > 0)
+                            lasts = static_cast<int64_t>(video->frameNs) * laces;
                         pictures.emplace_back(time * scale, lasts);
                         return true;
                     });
@@ -5923,11 +5900,11 @@ int MatroskaDemuxer::getStreamPlace(const int pid) const
     {
         const auto type = m_rawTrackType.find(i);
         const int64_t t = type == m_rawTrackType.end() ? 0 : type->second;
-        if (!(t == 1 || t == 2 || t == 0x11 || t == 0x21) || !tracks[i] || !tracks[i]->codec_id)
+        if (!(t == 1 || t == 2 || t == 0x11 || t == 0x21) || !tracks[i] || !tracks[i]->codecId)
             return false;
         // ffmpeg leaves out an entry whose CodecID does not fit its type: A_ for sound, V_ for video, S_ or D_
         // for subtitles and metadata (an empty CodecID fits none)
-        const char letter = tracks[i]->codec_id[0];
+        const char letter = (*tracks[i]->codecId)[0];
         return t == 1 ? letter == 'V' : t == 2 ? letter == 'A' : letter == 'S' || letter == 'D';
     };
     if (pid < 1 || pid > num_tracks || !kept(pid - 1))
@@ -6073,40 +6050,41 @@ void MatroskaDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
 {
     for (int i = 0; i < num_tracks; i++)
     {
-        trackList[i + 1] = TrackInfo(getTrackType(tracks[i]), tracks[i]->language, 0, 0,
-                                     (tracks[i]->flags & kTrackFlagDefault) ? 1 : 0);
-        trackList[i + 1].m_langBCP47 = tracks[i]->languageBCP47;
-        if (const auto extras = m_trackExtras.find(tracks[i]->num); extras != m_trackExtras.end())
+        trackList[i + 1] =
+            TrackInfo(getTrackType(tracks[i]), tracks[i]->language.c_str(), 0, 0, tracks[i]->isDefault ? 1 : 0);
+        trackList[i + 1].m_langBCP47 = tracks[i]->languageTag;
+        if (const auto extras = m_trackExtras.find(tracks[i]->number); extras != m_trackExtras.end())
             trackList[i + 1].m_srcParams = extras->second;
-        if (tracks[i]->name && tracks[i]->name[0])
-            trackList[i + 1].m_srcParams["srcname"] = tracks[i]->name;
-        if (tracks[i]->codec_id && tracks[i]->codec_id[0])
-            trackList[i + 1].m_srcParams["srccodecid"] = tracks[i]->codec_id;
-        if (tracks[i]->codec_id && !strcmp(tracks[i]->codec_id, kCodecV_AV1))
+        if (!tracks[i]->title.empty())
+            trackList[i + 1].m_srcParams["srcname"] = tracks[i]->title;
+        if (tracks[i]->codecId && !tracks[i]->codecId->empty())
+            trackList[i + 1].m_srcParams["srccodecid"] = *tracks[i]->codecId;
+        if (tracks[i]->codecId == kCodecV_AV1)
             trackList[i + 1].m_av1Declared = true;
         // A VP9 track's CodecPrivate (profile, level, bit depth, chroma subsampling), which the stream says only in
         // part, for a Matroska output to keep (srcvpxprivate, in hex).
-        if (tracks[i]->codec_id && !strcmp(tracks[i]->codec_id, kCodecV_VP9) && tracks[i]->codec_priv &&
-            tracks[i]->codec_priv_size > 0)
+        if (tracks[i]->codecId == kCodecV_VP9 && !tracks[i]->codecPrivate.empty())
         {
             static const char* HEX = "0123456789abcdef";
             std::string hex;
-            for (int k = 0; k < tracks[i]->codec_priv_size; ++k)
+            for (const uint8_t byte : tracks[i]->codecPrivate)
             {
-                hex += HEX[tracks[i]->codec_priv[k] >> 4];
-                hex += HEX[tracks[i]->codec_priv[k] & 15];
+                hex += HEX[byte >> 4];
+                hex += HEX[byte & 15];
             }
             trackList[i + 1].m_srcParams["srcvpxprivate"] = hex;
         }
         // HE-AAC that the CodecPrivate names (srcaacsbr), for a Matroska output to keep
-        if (tracks[i]->codec_id && !strcmp(tracks[i]->codec_id, kCodecA_AAC))
-            if (const std::string sbr = AACCodec::sbrParam(tracks[i]->codec_priv, tracks[i]->codec_priv_size);
+        if (tracks[i]->codecId == kCodecA_AAC)
+            if (const std::string sbr =
+                    AACCodec::sbrParam(tracks[i]->codecPrivate.data(), tracks[i]->codecPrivateSize());
                 !sbr.empty())
                 trackList[i + 1].m_srcParams["srcaacsbr"] = sbr;
         // and AAC that an ADTS header cannot describe is refused on a meta line (srcleftout), as it would be written
         // as another kind; the listing keeps it, so that it can be converted
-        if (tracks[i]->codec_id && !strcmp(tracks[i]->codec_id, kCodecA_AAC))
-            if (const std::string why = AACCodec::adtsProblem(tracks[i]->codec_priv, tracks[i]->codec_priv_size);
+        if (tracks[i]->codecId == kCodecA_AAC)
+            if (const std::string why =
+                    AACCodec::adtsProblem(tracks[i]->codecPrivate.data(), tracks[i]->codecPrivateSize());
                 !why.empty())
                 trackList[i + 1].m_srcParams["srcleftout"] = why + AACCodec::ADTS_WAY_OUT;
         // The encoder's start-up samples at the start of an AAC track, which CodecDelay says a player drops: its first
@@ -6118,12 +6096,12 @@ void MatroskaDemuxer::getTrackList(std::map<int32_t, TrackInfo>& trackList)
         // writes a CodecDelay for AC-3 and E-AC-3 (256 samples, 5 ms), MP2 (481), MP3 (1105, 23 ms), and a DTS-HD file
         // remuxed to Matroska keeps its encoder delay as one (21 ms). Not for Opus, whose reader leaves out the
         // pre-skip that its CodecDelay is, nor Vorbis.
-        if (tracks[i]->type == IOContextTrackType::AUDIO && tracks[i]->codec_id && tracks[i]->codecDelayNs > 0 &&
-            strcmp(tracks[i]->codec_id, "A_OPUS") != 0 && strcmp(tracks[i]->codec_id, "A_VORBIS") != 0)
-            trackList[i + 1].m_srcParams["srccodecdelay"] = std::to_string(tracks[i]->codecDelayNs);
+        if (tracks[i]->kind == IOContextTrackType::AUDIO && tracks[i]->codecId && tracks[i]->delayNs > 0 &&
+            tracks[i]->codecId != "A_OPUS" && tracks[i]->codecId != "A_VORBIS")
+            trackList[i + 1].m_srcParams["srccodecdelay"] = std::to_string(tracks[i]->delayNs);
         // DVD or DVB subtitles in a file without video: the frame rate their display sets carry is a guess, which
         // fps= replaces rather than converts from.
-        if (const auto* bitmapSub = dynamic_cast<ParsedBitmapSubTrackData*>(tracks[i]->parsed_priv_data);
+        if (const auto* bitmapSub = dynamic_cast<ParsedBitmapSubTrackData*>(tracks[i]->converter.get());
             bitmapSub && bitmapSub->rateGuessed())
             trackList[i + 1].m_srcParams["srcpgsrate"] = "guessed";
     }
@@ -6175,13 +6153,13 @@ int64_t MatroskaDemuxer::readerRateNs(const int track)
         containerNs = std::llround(1e9 / fps->second);
         given = correctFps(fps->second);
     }
-    else if (t->default_duration > 0)
+    else if (t->frameNs > 0)
     {
-        containerNs = static_cast<int64_t>(t->default_duration);
-        given = correctFps(1e9 / static_cast<double>(t->default_duration));
+        containerNs = static_cast<int64_t>(t->frameNs);
+        given = correctFps(1e9 / static_cast<double>(t->frameNs));
     }
     bool interlaced = false;
-    const bool mpeg2 = t->codec_id && !strcmp(t->codec_id, kCodecV_MPEG2);
+    const bool mpeg2 = t->codecId == kCodecV_MPEG2;
     double streamFps = streamFpsOf(t, interlaced);
     if (streamFps == 0.0 && mpeg2)
         streamFps = mpeg2BlockFps(t, interlaced);  // (a CodecPrivate without a sequence header, or none)
@@ -6221,9 +6199,9 @@ double MatroskaDemuxer::getTrackFps(const uint32_t trackId)
     // they step by a frame of twice the DefaultDuration (a block of one field stepping by half a frame), the rate is
     // that of the frames. Only for the codecs whose blocks can be read as fields (fieldCheckOf: MPEG-2, H.264 that is
     // not frames only); a stream that gives its own rate is also checked against it (MPEGStreamReader::updateFPS).
-    if (track->default_duration > 0)
+    if (track->frameNs > 0)
     {
-        const double declared = 1000000000.0 / static_cast<double>(track->default_duration);
+        const double declared = 1000000000.0 / static_cast<double>(track->frameNs);
         if (fieldCheckOf(track).codec == FieldCheck::Codec::NONE || m_sourceName.empty())
             return declared;
         if (const auto known = m_estimatedFps.find(trackId); known != m_estimatedFps.end())
@@ -6236,13 +6214,13 @@ double MatroskaDemuxer::getTrackFps(const uint32_t trackId)
         if (measureBlockTimes(track, fields, spacingNs, count, &progressive) && !progressive)
         {
             const double frameNs = spacingNs * (fields ? 2 : 1);
-            const double twice = 2.0 * static_cast<double>(track->default_duration);
+            const double twice = 2.0 * static_cast<double>(track->frameNs);
             if (std::fabs(frameNs - twice) < twice * 0.01)
             {
                 fps = standardFps(declared / 2);
                 LTRACE(LT_INFO, 2,
                        "Track " << trackId << " gives the duration of a field as its DefaultDuration ("
-                                << static_cast<double>(track->default_duration) / 1e6 << " ms), and its blocks "
+                                << static_cast<double>(track->frameNs) / 1e6 << " ms), and its blocks "
                                 << (fields ? "hold a field each" : "hold frames") << ": taken as " << fps
                                 << " fps, the rate of its frames. fps= on the track's line sets another.");
             }
@@ -6255,7 +6233,7 @@ double MatroskaDemuxer::getTrackFps(const uint32_t trackId)
     // picture retimed to it. The mean spacing of its first pictures says it instead: their times sorted, since pictures
     // are stored in decoding order, and taken from first to last, so that times rounded to the millisecond cancel out.
     // A track whose rate varies gets its mean rate.
-    if (track->type != MatroskaTrackType::VIDEO || m_sourceName.empty())
+    if (track->kind != MatroskaTrackType::VIDEO || m_sourceName.empty())
         return 0.0;
     if (const auto known = m_estimatedFps.find(trackId); known != m_estimatedFps.end())
         return known->second;
@@ -6318,7 +6296,7 @@ bool MatroskaDemuxer::measureBlockTimes(const MatroskaTrack* track, bool& fields
     const FieldCheck check = fieldCheckOf(track);
     size_t fieldBlocks = 0;
     walkTrackBlocks(
-        scan, facts.firstCluster, facts.segmentEnd, 256, track->num,
+        scan, facts.firstCluster, facts.segmentEnd, 256, track->number,
         [&](const int64_t time, int64_t, bool, int, const int64_t frameAt, const int64_t frameSize)
         {
             if (check.codec != FieldCheck::Codec::NONE && times.size() < FIELD_BLOCKS && fieldBlocks == times.size() &&
@@ -6494,9 +6472,9 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
     if (trackId == 0 || static_cast<int>(trackId) > num_tracks || m_sourceName.empty())
         return false;
     const MatroskaTrack* track = tracks[trackId - 1];
-    if (track->type != IOContextTrackType::VIDEO || track->default_duration == 0)
+    if (track->kind != IOContextTrackType::VIDEO || track->frameNs == 0)
         return false;
-    const auto duration = static_cast<int64_t>(track->default_duration);
+    const auto duration = static_cast<int64_t>(track->frameNs);
     const double fps = getTrackFps(trackId);
     if (fps <= 0 || std::fabs(fps * static_cast<double>(duration) - 1e9) > 1e9 * 1e-6)
         return false;
@@ -6543,7 +6521,7 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
         const size_t pictures = part == 0 ? PICTURES : PART_PICTURES;
         const auto reorder = static_cast<std::ptrdiff_t>(part == 0 ? REORDER_BLOCKS : PART_REORDER_BLOCKS);
         std::vector<int64_t> times;
-        walkTrackBlocks(scan, from, facts.segmentEnd, 64, track->num,
+        walkTrackBlocks(scan, from, facts.segmentEnd, 64, track->number,
                         [&](const int64_t time, int64_t, bool, int, int64_t, int64_t)
                         {
                             times.push_back(time);
@@ -6576,7 +6554,7 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
         std::vector<uint8_t> cues(static_cast<size_t>(size));
         scan.f.seek(body);
         return scan.f.read(cues.data(), static_cast<uint32_t>(size)) == static_cast<int>(size) &&
-               readCuePoints(cues, track->num, points);
+               readCuePoints(cues, track->number, points);
     };
     bool haveCues = findTopLevelElement(scan, f.size(), kIdCues, cuesBody, cuesSize);
     if (!haveCues)
@@ -6661,7 +6639,7 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
         if (id == kIdCluster)
         {
             int64_t first = -1;
-            walkTrackBlocks(scan, pos, facts.segmentEnd, 1, track->num,
+            walkTrackBlocks(scan, pos, facts.segmentEnd, 1, track->number,
                             [&](const int64_t time, int64_t, bool, int, int64_t, int64_t)
                             {
                                 first = time;
@@ -6698,7 +6676,7 @@ double MatroskaDemuxer::mpeg2BlockFps(const MatroskaTrack* track, bool& interlac
     double fps = 0.0;
     size_t blocks = 0;
     walkTrackBlocks(
-        scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, track->num,
+        scan, facts.firstCluster, facts.segmentEnd, START_CLUSTERS, track->number,
         [&](int64_t, int64_t, bool, int, const int64_t frameAt, const int64_t frameSize)
         {
             if (frameAt >= 0 && frameSize >= 12)
@@ -6724,50 +6702,47 @@ const uint8_t* MatroskaDemuxer::getTrackCodecPrivate(const int32_t pid, int& siz
         return nullptr;
     }
     const MatroskaTrack* track = tracks[pid - 1];
-    size = track->codec_priv_size;
-    return track->codec_priv;
+    size = track->codecPrivateSize();
+    return track->codecPrivate.data();
 }
 
 int MatroskaDemuxer::getTrackType(const MatroskaTrack* track)
 {
-    if (track->codec_id == nullptr)
+    if (!track->codecId)
         return 0;
 
-    if (!strcmp(track->codec_id, kCodecS_TEXT_UTF8) || !strcmp(track->codec_id, kCodecS_TEXT_ASCII) ||
-        !strcmp(track->codec_id, kCodecS_TEXT_ASS) || !strcmp(track->codec_id, kCodecS_TEXT_SSA) ||
-        !strcmp(track->codec_id, kCodecS_TEXT_WEBVTT) || isWebmVttText(track->codec_id))
+    if (track->codecId == kCodecS_TEXT_UTF8 || track->codecId == kCodecS_TEXT_ASCII ||
+        track->codecId == kCodecS_TEXT_ASS || track->codecId == kCodecS_TEXT_SSA ||
+        track->codecId == kCodecS_TEXT_WEBVTT || isWebmVttText(*track->codecId))
         return TRACKTYPE_SRT;
-    if (!strcmp(track->codec_id, kCodecA_PCM_INT_BIG))
+    if (track->codecId == kCodecA_PCM_INT_BIG)
         return TRACKTYPE_WAV;
-    if (!strcmp(track->codec_id, kCodecA_PCM_INT_LIT) ||
-        !strcmp(track->codec_id, kCodecA_PCM_FLOAT_IEEE))
+    if (track->codecId == kCodecA_PCM_INT_LIT || track->codecId == kCodecA_PCM_FLOAT_IEEE)
         return TRACKTYPE_WAV;
-    if (!strcmp(track->codec_id, kCodecA_MS_ACM))
+    if (track->codecId == kCodecA_MS_ACM)
         return TRACKTYPE_WAV;
-    if (!strcmp(track->codec_id, kCodecS_HDMV_PGS) ||
-        !strcmp(track->codec_id, kCodecS_VOBSUB) ||
-        !strcmp(track->codec_id, kCodecS_DVBSUB))
+    if (track->codecId == kCodecS_HDMV_PGS || track->codecId == kCodecS_VOBSUB || track->codecId == kCodecS_DVBSUB)
         return TRACKTYPE_PGS;
 
     // The video codecs are named as well, so that detection asks that reader first: MPEG-2 video from a DVD was taken
     // for FLAC (#27). Detection still checks the data, so a wrong name changes nothing.
-    if (!strcmp(track->codec_id, kCodecV_MPEG2))
+    if (track->codecId == kCodecV_MPEG2)
         return static_cast<int>(StreamType::VIDEO_MPEG2);
-    if (!strcmp(track->codec_id, kCodecV_MPEG4_ISO_AVC))
+    if (track->codecId == kCodecV_MPEG4_ISO_AVC)
         return static_cast<int>(StreamType::VIDEO_H264);
-    if (!strcmp(track->codec_id, kCodecV_MPEGH_ISO_HEVC))
+    if (track->codecId == kCodecV_MPEGH_ISO_HEVC)
         return static_cast<int>(StreamType::VIDEO_H265);
-    if (!strcmp(track->codec_id, kCodecV_MPEGI_ISO_VVC))
+    if (track->codecId == kCodecV_MPEGI_ISO_VVC)
         return static_cast<int>(StreamType::VIDEO_H266);
-    if (!strcmp(track->codec_id, kCodecV_VP8))
+    if (track->codecId == kCodecV_VP8)
         return TRACKTYPE_VP8;
-    if (!strcmp(track->codec_id, kCodecV_VP9))
+    if (track->codecId == kCodecV_VP9)
         return TRACKTYPE_VP9;
-    if (!strcmp(track->codec_id, kCodecA_VORBIS))
+    if (track->codecId == kCodecA_VORBIS)
         return TRACKTYPE_VORBIS;
-    if (!strcmp(track->codec_id, kCodecA_ALAC))
+    if (track->codecId == kCodecA_ALAC)
         return TRACKTYPE_ALAC;
-    if (!strcmp(track->codec_id, kCodecA_WAVPACK4))
+    if (track->codecId == kCodecA_WAVPACK4)
         return TRACKTYPE_WAVPACK;
 
     return 0;

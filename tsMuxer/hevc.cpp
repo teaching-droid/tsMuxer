@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include "byteOrder.h"
 #include "tsMuxer.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -1145,7 +1146,7 @@ vector<vector<uint8_t>> hevc_extract_priv_data(const uint8_t* buff, int size, ui
             break;
         }
         src++;  // type
-        int cnt = AV_RB16(src);
+        int cnt = loadBE16(src);
         src += 2;
 
         if (cnt < 0 || cnt > 256)

@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 
+#include "byteOrder.h"
 #include "fs/systemlog.h"
 #include "matroskaParser.h"
 #include "utf8Converter.h"
@@ -278,16 +279,16 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
         m_charSize = 4;
         prefixLen = 4;
         m_splitterOfs = 3;
-        m_long_N = my_htonl(0x0000000a);
-        m_long_R = my_htonl(0x0000000d);
+        m_long_N = 0x0000000a;
+        m_long_R = 0x0000000d;
     }
     else if (dataStart[0] == 0xFF && dataStart[1] == 0xFE && dataStart[2] == 0 && dataStart[3] == 0)
     {
         m_srcFormat = UtfConverter::SourceFormat::sfUTF32le;
         m_charSize = 4;
         prefixLen = 4;
-        m_long_N = my_htonl(0x0a000000);
-        m_long_R = my_htonl(0x0d000000);
+        m_long_N = 0x0a000000;
+        m_long_R = 0x0d000000;
     }
     else if (dataStart[0] == 0xFE && dataStart[1] == 0xFF)
     {
@@ -295,16 +296,16 @@ bool SRTStreamReader::detectSrcFormat(const uint8_t* dataStart, const size_t len
         m_charSize = 2;
         prefixLen = 2;
         m_splitterOfs = 1;
-        m_short_N = my_htons(0x000a);
-        m_short_R = my_htons(0x000d);
+        m_short_N = 0x000a;
+        m_short_R = 0x000d;
     }
     else if (dataStart[0] == 0xFF && dataStart[1] == 0xFE)
     {
         m_srcFormat = UtfConverter::SourceFormat::sfUTF16le;
         m_charSize = 2;
         prefixLen = 2;
-        m_short_N = my_htons(0x0a00);
-        m_short_R = my_htons(0x0d00);
+        m_short_N = 0x0a00;
+        m_short_R = 0x0d00;
     }
     else
     {
@@ -336,9 +337,9 @@ int SRTStreamReader::parseText(uint8_t* dataStart, const size_t len)
     const auto isChar = [this](const uint8_t* p, const bool lineFeed)
     {
         if (m_charSize == 2)
-            return loadUnaligned<uint16_t>(p) == (lineFeed ? m_short_N : m_short_R);
+            return loadBE16(p) == (lineFeed ? m_short_N : m_short_R);
         if (m_charSize == 4)
-            return loadUnaligned<uint32_t>(p) == (lineFeed ? m_long_N : m_long_R);
+            return loadBE32(p) == (lineFeed ? m_long_N : m_long_R);
         return *p == (lineFeed ? '\n' : '\r');
     };
     // A line ends with an LF, a CR LF, or a CR alone, which is how files from the classic Mac OS end their lines: such
@@ -1315,9 +1316,9 @@ uint8_t* SRTStreamReader::drawNext(uint32_t& renderedLen)
 static int64_t setDecodedBy(uint8_t* data, const uint32_t from, const uint32_t to, const int64_t dts)
 {
     int32_t after = 0;  // how long after dts, on the 32 bits of the data's time stamps
-    for (uint32_t pos = from; pos + 13 <= to; pos += 13 + AV_RB16(data + pos + 11))
+    for (uint32_t pos = from; pos + 13 <= to; pos += 13 + loadBE16(data + pos + 11))
     {
-        const uint32_t t = AV_RB32(data + pos + 6) != 0 ? AV_RB32(data + pos + 6) : AV_RB32(data + pos + 2);
+        const uint32_t t = loadBE32(data + pos + 6) != 0 ? loadBE32(data + pos + 6) : loadBE32(data + pos + 2);
         after = (std::max)(after, static_cast<int32_t>(t - static_cast<uint32_t>(dts)));
     }
     return dts + after;

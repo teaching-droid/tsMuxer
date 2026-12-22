@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 
+#include "byteOrder.h"
 #include "textSubtitles.h"
 #include "vod_common.h"
 
@@ -288,15 +289,15 @@ bool vobSubUnitForced(const uint8_t* spu, const size_t size)
 {
     if (spu == nullptr || size < 4)
         return false;
-    const size_t unitSize = (std::min)(static_cast<size_t>(AV_RB16(spu)), size);
-    size_t pos = AV_RB16(spu + 2);
+    const size_t unitSize = (std::min)(static_cast<size_t>(loadBE16(spu)), size);
+    size_t pos = loadBE16(spu + 2);
     if (pos < 4)
         return false;
     // the control sequences, as VobSubDecoder::decode reads them: a date, the place of the next one, and commands
     // until 0xFF
     for (int sequences = 0; sequences < 64 && pos + 4 <= unitSize; ++sequences)
     {
-        const size_t next = AV_RB16(spu + pos + 2);
+        const size_t next = loadBE16(spu + pos + 2);
         size_t p = pos + 4;
         bool end = false;
         while (!end && p < unitSize)
@@ -319,9 +320,9 @@ bool vobSubUnitForced(const uint8_t* spu, const size_t size)
                 p += 4;
                 break;
             case 0x07:  // colour and contrast changes: its size word counts itself
-                if (p + 2 > unitSize || AV_RB16(spu + p) < 2)
+                if (p + 2 > unitSize || loadBE16(spu + p) < 2)
                     return false;
-                p += AV_RB16(spu + p);
+                p += loadBE16(spu + p);
                 break;
             default:  // 0xFF ends the sequence, and an unknown command cannot be stepped over
                 end = true;
@@ -375,8 +376,8 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
     };
     if (size < 4)
         return bad();
-    const int unitSize = (std::min)(static_cast<int>(AV_RB16(spu)), size);
-    const int firstSequence = AV_RB16(spu + 2);
+    const int unitSize = (std::min)(static_cast<int>(loadBE16(spu)), size);
+    const int firstSequence = loadBE16(spu + 2);
     if (firstSequence < 4 || firstSequence + 4 > unitSize)
         return bad();
 
@@ -408,8 +409,8 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
     int pos = firstSequence;
     for (int sequences = 0; sequences < 64 && pos + 4 <= unitSize; ++sequences)
     {
-        const int date = AV_RB16(spu + pos);
-        const int next = AV_RB16(spu + pos + 2);
+        const int date = loadBE16(spu + pos);
+        const int next = loadBE16(spu + pos + 2);
         int p = pos + 4;
         bool end = false;
         while (!end && p < unitSize)
@@ -457,18 +458,18 @@ void VobSubDecoder::decode(const uint8_t* spu, const int size, const int64_t pts
             case 0x06:  // where the lines of the top and of the bottom field start
                 if (p + 4 > unitSize)
                     return bad();
-                fieldStart[0] = AV_RB16(spu + p);
-                fieldStart[1] = AV_RB16(spu + p + 2);
+                fieldStart[0] = loadBE16(spu + p);
+                fieldStart[1] = loadBE16(spu + p + 2);
                 p += 4;
                 break;
             case 0x07:  // colour and contrast changes within the area: its size word counts itself
             {
-                if (p + 2 > unitSize || AV_RB16(spu + p) < 2)
+                if (p + 2 > unitSize || loadBE16(spu + p) < 2)
                 {
                     end = true;
                     break;
                 }
-                const int stop = (std::min)(p + AV_RB16(spu + p), unitSize);
+                const int stop = (std::min)(p + loadBE16(spu + p), unitSize);
                 // line ranges of 4 bytes (first line, number of parts, last line, 12 + 4 + 12 bits after 4 zero bits),
                 // each followed by its parts of 6 bytes (column, the 4 colours, the 4 opacities); 0x0FFFFFFF ends them
                 std::vector<ColconLines> changes;
@@ -703,7 +704,7 @@ bool lengthFits(const int type, const uint8_t* s, const int len)
             return false;
         if ((s[2] >> 2 & 3) != 0)
             return true;
-        return len >= 7 && static_cast<unsigned>(len - 7 - AV_RB16(s + 3) - AV_RB16(s + 5)) <= 1;
+        return len >= 7 && static_cast<unsigned>(len - 7 - loadBE16(s + 3) - loadBE16(s + 5)) <= 1;
     case 0x14:
         return len >= (len >= 1 && s[0] & 0x08 ? 13 : 5);
     case 0x80:
@@ -719,7 +720,7 @@ bool segmentsFollow(const uint8_t* p, const uint8_t* end, size_t& work)
     {
         if (end - p < 6 || p[0] != 0x0F)
             return false;
-        const int len = AV_RB16(p + 4);
+        const int len = loadBE16(p + 4);
         if (len > end - (p + 6))
             return false;
         work += 6 + static_cast<size_t>(len);  // what lengthFits may walk
@@ -740,8 +741,8 @@ DvbSubDecoder::DvbSubDecoder(const uint8_t* priv, const int privSize, const doub
     // composition_page_id, ancillary_page_id, subtitling_type (Matroska codec mapping, S_DVBSUB)
     if (priv && privSize >= 4)
     {
-        m_compositionPage = AV_RB16(priv);
-        m_ancillaryPage = AV_RB16(priv + 2);
+        m_compositionPage = loadBE16(priv);
+        m_ancillaryPage = loadBE16(priv + 2);
     }
 }
 
@@ -818,19 +819,19 @@ void DvbSubDecoder::displayDefinition(const uint8_t* seg, const int len)
     if (len < 5)
         return;
     const bool window = seg[0] >> 3 & 1;
-    int width = AV_RB16(seg + 1) + 1;
-    int height = AV_RB16(seg + 3) + 1;
+    int width = loadBE16(seg + 1) + 1;
+    int height = loadBE16(seg + 3) + 1;
     int windowX = 0, windowY = 0;
     if (window && len >= 13)
     {
-        windowX = AV_RB16(seg + 5);
-        windowY = AV_RB16(seg + 9);
+        windowX = loadBE16(seg + 5);
+        windowY = loadBE16(seg + 9);
         // ** A DISPLAY LARGER THAN 1920x1080 IS DRAWN IN ITS WINDOW. ** The display of a UHD service may be 3840x2160
         // with the subtitles in a window of at most 1920x1080, and its regions are placed in that window. Such a
         // display was left out, the subtitles were drawn at 720x576, where the regions near the foot of the window lay
         // outside the picture, and nothing was shown. The window is now the picture they are drawn in.
-        const int windowWidth = AV_RB16(seg + 7) - windowX + 1;
-        const int windowHeight = AV_RB16(seg + 11) - windowY + 1;
+        const int windowWidth = loadBE16(seg + 7) - windowX + 1;
+        const int windowHeight = loadBE16(seg + 11) - windowY + 1;
         if ((width > 1920 || height > 1080) && windowWidth > 0 && windowHeight > 0 && windowWidth <= 1920 &&
             windowHeight <= 1080)
         {
@@ -897,7 +898,7 @@ void DvbSubDecoder::pageComposition(const uint8_t* seg, const int len)
             continue;
         }
         placed[seg[p]] = true;
-        m_page.push_back({seg[p], AV_RB16(seg + p + 2), AV_RB16(seg + p + 4)});
+        m_page.push_back({seg[p], loadBE16(seg + p + 2), loadBE16(seg + p + 4)});
     }
 }
 
@@ -907,8 +908,8 @@ void DvbSubDecoder::regionComposition(const uint8_t* seg, const int len)
         return;
     Region& region = m_regions[seg[0]];
     const bool fill = seg[1] >> 3 & 1;
-    const int width = AV_RB16(seg + 2);
-    const int height = AV_RB16(seg + 4);
+    const int width = loadBE16(seg + 2);
+    const int height = loadBE16(seg + 4);
     const int depthCode = seg[6] >> 2 & 7;
     const int depth = depthCode == 1 ? 2 : depthCode == 2 ? 4 : depthCode == 3 ? 8 : 0;
     region.clutId = seg[7];
@@ -973,7 +974,7 @@ void DvbSubDecoder::regionComposition(const uint8_t* seg, const int len)
         }
         else if (type == 0 && provider == 0)  // a bitmap carried in the stream
             region.objects.push_back(
-                {AV_RB16(seg + p), (seg[p + 2] & 0x0F) << 8 | seg[p + 3], (seg[p + 4] & 0x0F) << 8 | seg[p + 5]});
+                {loadBE16(seg + p), (seg[p + 2] & 0x0F) << 8 | seg[p + 3], (seg[p + 4] & 0x0F) << 8 | seg[p + 5]});
         p += type == 1 || type == 2 ? 8 : 6;
     }
 }
@@ -1203,7 +1204,7 @@ void DvbSubDecoder::objectData(const uint8_t* seg, const int len, const int cut,
 {
     if (len < 3)
         return;
-    const uint16_t id = AV_RB16(seg);
+    const uint16_t id = loadBE16(seg);
     const int method = seg[2] >> 2 & 3;
     const bool nonModifying = seg[2] >> 1 & 1;
     if (method != 0)
@@ -1223,8 +1224,8 @@ void DvbSubDecoder::objectData(const uint8_t* seg, const int len, const int cut,
         lostObjectData(seg, len, cut, shift);
         return;
     }
-    const int topLength = AV_RB16(seg + 3);
-    const int bottomLength = AV_RB16(seg + 5);
+    const int topLength = loadBE16(seg + 3);
+    const int bottomLength = loadBE16(seg + 5);
     if (7 + topLength + bottomLength > len)
     {
         if (!m_warnedDamage)
@@ -1262,10 +1263,10 @@ void DvbSubDecoder::objectData(const uint8_t* seg, const int len, const int cut,
 // shift: how many, where the next segment shows it, else -1.
 void DvbSubDecoder::lostObjectData(const uint8_t* seg, const int len, const int cut, const int shift)
 {
-    const uint16_t id = AV_RB16(seg);
+    const uint16_t id = loadBE16(seg);
     const bool nonModifying = seg[2] >> 1 & 1;
-    const int topLength = AV_RB16(seg + 3);
-    const int bottomLength = AV_RB16(seg + 5);
+    const int topLength = loadBE16(seg + 3);
+    const int bottomLength = loadBE16(seg + 5);
     const uint8_t* top = seg + 7;
     using Lines = std::vector<std::pair<int, int>>;  // where each whole line ends in its field, and its width
     Lines topLines, bottomLines;
@@ -1396,8 +1397,8 @@ void DvbSubDecoder::decode(const uint8_t* data, const int size, const int64_t pt
     while (end - p >= 6 && p[0] == 0x0F)
     {
         const int type = p[1];
-        const int pageId = AV_RB16(p + 2);
-        const int len = AV_RB16(p + 4);
+        const int pageId = loadBE16(p + 2);
+        const int len = loadBE16(p + 4);
         const uint8_t* seg = p + 6;
         // ** A SEGMENT ENDS WHERE THE NEXT ONE BEGINS. ** The segments of a display set follow one another by their
         // lengths, each followed by the sync byte of the next or by the end marker of the data. After a segment that
@@ -1414,7 +1415,7 @@ void DvbSubDecoder::decode(const uint8_t* data, const int size, const int64_t pt
         {
             if (end - q < 6 || q[0] != 0x0F || !((q[1] >= 0x10 && q[1] <= 0x16) || q[1] == 0x80))
                 return false;
-            const int at = AV_RB16(q + 2);
+            const int at = loadBE16(q + 2);
             return m_compositionPage < 0 || at == m_compositionPage || at == m_ancillaryPage;
         };
         // ** THE LOOKING AHEAD IS HELD TO A FEW TIMES THE DATA. ** In data made of nothing but damaged lengths, the

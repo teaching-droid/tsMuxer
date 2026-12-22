@@ -62,6 +62,7 @@ add_executable (tsmuxer
   iso_writer.cpp
   latm.cpp
   lpcmStreamReader.cpp
+  macLanguage.cpp
   main.cpp
   matroskaDemuxer.cpp
   matroskaMuxer.cpp
@@ -73,6 +74,7 @@ add_executable (tsmuxer
   trueHDAC3MergeReader.cpp
   movDemuxer.cpp
   mp3Codec.cpp
+  mp4Esds.cpp
   h264PictureEnd.cpp
   hevcPictureEnd.cpp
   mpeg2PictureEnd.cpp

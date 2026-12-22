@@ -5,6 +5,7 @@
 #ifdef _WIN32
 // #include <winerror.h>
 
+#include "byteOrder.h"
 #include "osdep/textSubtitlesRenderWin32.h"
 #ifdef WIN32_DEBUG_FREETYPE
 #include "osdep/textSubtitlesRenderFT.h"
@@ -484,8 +485,8 @@ int64_t TextToPGSConverter::firstDecodingTime(uint8_t* data, const uint32_t len)
 {
     if (len < 10)
         return 0;
-    const uint32_t dts = AV_RB32(data + 6);
-    return dts != 0 ? dts : AV_RB32(data + 2);
+    const uint32_t dts = loadBE32(data + 6);
+    return dts != 0 ? dts : loadBE32(data + 2);
 }
 
 void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, const int64_t latestDts)
@@ -493,11 +494,11 @@ void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, con
     const auto latest = static_cast<uint32_t>(latestDts);
     uint32_t from = 0;  // the decoding time of the display set the segment belongs to
     uint32_t to = 0;
-    for (uint32_t pos = 0; pos + 13 <= len; pos += 13 + AV_RB16(data + pos + 11))
+    for (uint32_t pos = 0; pos + 13 <= len; pos += 13 + loadBE16(data + pos + 11))
     {
         uint8_t* seg = data + pos;
-        const uint32_t pts = AV_RB32(seg + 2);
-        const uint32_t dts = AV_RB32(seg + 6) != 0 ? AV_RB32(seg + 6) : pts;
+        const uint32_t pts = loadBE32(seg + 2);
+        const uint32_t dts = loadBE32(seg + 6) != 0 ? loadBE32(seg + 6) : pts;
         if (seg[10] == PCS_DEF_SEGMENT)
         {
             from = dts;
@@ -507,8 +508,8 @@ void TextToPGSConverter::capDecodingTimes(uint8_t* data, const uint32_t len, con
             continue;
         const uint32_t newPts = pts == from ? to : pts;
         const uint32_t newDts = dts == from ? to : dts;
-        AV_WB32(seg + 2, newPts);
-        AV_WB32(seg + 6, newDts != newPts ? newDts : 0);
+        storeBE32(seg + 2, newPts);
+        storeBE32(seg + 6, newDts != newPts ? newDts : 0);
     }
 }
 
@@ -794,13 +795,13 @@ long TextToPGSConverter::composePresentationSegment(uint8_t* buff, const Composi
             *curPos++ = 0x40;  // object_cropped_flag = false, forced_on_flag = true
         else
             *curPos++ = 0;  // object_cropped_flag = false, forced_on_flag = false
-        AV_WB16(curPos, left);
+        storeBE16(curPos, left);
         curPos += 2;  // object horizontal position
-        AV_WB16(curPos, top);
+        storeBE16(curPos, top);
         curPos += 2;  // object vertical position
     }
 
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -828,12 +829,12 @@ long TextToPGSConverter::composePresentationSegment(uint8_t* buff, const Composi
         *curPos++ = static_cast<uint8_t>(i);
         *curPos++ = static_cast<uint8_t>(i);          // windowID ref
         *curPos++ = objects[i].forced ? 0x40 : 0x00;  // object_cropped_flag = false, forced_on_flag
-        AV_WB16(curPos, objects[i].left);
+        storeBE16(curPos, objects[i].left);
         curPos += 2;  // object horizontal position
-        AV_WB16(curPos, objects[i].top);
+        storeBE16(curPos, objects[i].top);
         curPos += 2;  // object vertical position
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -854,7 +855,7 @@ long TextToPGSConverter::composeWindowDefinition(uint8_t* buff, const int64_t pt
         *curPos = static_cast<uint8_t>(i);  // window ID
         curPos += len;
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -868,9 +869,9 @@ void TextToPGSConverter::givePacked(const std::vector<uint8_t>& packed, const ui
 long TextToPGSConverter::composeVideoDescriptor(uint8_t* buff) const
 {
     uint8_t* curPos = buff;
-    AV_WB16(curPos, m_videoWidth);
+    storeBE16(curPos, m_videoWidth);
     curPos += 2;
-    AV_WB16(curPos, m_videoHeight);
+    storeBE16(curPos, m_videoHeight);
     curPos += 2;
     *curPos++ = static_cast<uint8_t>(PGSStreamReader::calcFpsIndex(m_videoFps) << 4);
     return static_cast<long>(curPos - buff);
@@ -888,14 +889,14 @@ long TextToPGSConverter::composeWindowDefinition(uint8_t* buff, const int64_t pt
     uint8_t* startPos = curPos;
     *curPos++ = 1;  // number of windows
     curPos += composeWindow(curPos, left, top, width, height);
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
 long TextToPGSConverter::composeCompositionDescriptor(uint8_t* buff, const uint16_t number, const uint8_t state)
 {
     uint8_t* curPos = buff;
-    AV_WB16(curPos, number);
+    storeBE16(curPos, number);
     curPos += 2;
     *curPos++ = static_cast<uint8_t>(state << 6);
     return static_cast<long>(curPos - buff);
@@ -906,13 +907,13 @@ long TextToPGSConverter::composeWindow(uint8_t* buff, const uint16_t left, const
 {
     uint8_t* curPos = buff;
     *curPos++ = 0;  // window ID
-    AV_WB16(curPos, left);
+    storeBE16(curPos, left);
     curPos += 2;
-    AV_WB16(curPos, top);
+    storeBE16(curPos, top);
     curPos += 2;
-    AV_WB16(curPos, width);
+    storeBE16(curPos, width);
     curPos += 2;
-    AV_WB16(curPos, height);
+    storeBE16(curPos, height);
     curPos += 2;
     return static_cast<long>(curPos - buff);
 }
@@ -936,7 +937,7 @@ long TextToPGSConverter::composePaletteDefinition(const Palette& palette, uint8_
         *curPos++ = snd.Cb;
         *curPos++ = snd.alpha;
     }
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));  // correct length field
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));  // correct length field
     return static_cast<long>(curPos - buff);
 }
 
@@ -969,9 +970,9 @@ long TextToPGSConverter::composeObjectDefinition(uint8_t* buff, const int64_t pt
             sizePos = curPos;
             // object data header
             curPos += 3;  // skip total size
-            AV_WB16(curPos, m_objectWidth);
+            storeBE16(curPos, m_objectWidth);
             curPos += 2;
-            AV_WB16(curPos, static_cast<uint16_t>(lastLine - firstLine + 1));
+            storeBE16(curPos, static_cast<uint16_t>(lastLine - firstLine + 1));
             curPos += 2;
         }
 
@@ -983,10 +984,10 @@ long TextToPGSConverter::composeObjectDefinition(uint8_t* buff, const int64_t pt
         srcProcessed += size;
         curPos += size;
 
-        AV_WB16(fragmentStart - 2, static_cast<uint16_t>(curPos - fragmentStart));  // correct length field
+        storeBE16(fragmentStart - 2, static_cast<uint16_t>(curPos - fragmentStart));  // correct length field
         blocks++;
     } while (srcProcessed < m_rleLen);
-    AV_WB24(sizePos, m_rleLen + 4);  // object len
+    storeBE24(sizePos, m_rleLen + 4);  // object len
     if (!seqPos.empty())
     {
         *(seqPos[0]) |= 0x80;
@@ -1004,7 +1005,7 @@ long TextToPGSConverter::composeEnd(uint8_t* buff, const int64_t pts, const int6
     *curPos++ = END_DEF_SEGMENT;
     curPos += 2;  // skip length field
     uint8_t* startPos = curPos;
-    AV_WB16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
+    storeBE16(startPos - 2, static_cast<uint16_t>(curPos - startPos));
     return static_cast<long>(curPos - buff);
 }
 
@@ -1014,11 +1015,7 @@ long TextToPGSConverter::writePGHeader(uint8_t* buff, const int64_t pts, int64_t
         dts = pts;
     *buff++ = 'P';
     *buff++ = 'G';
-    auto data = UnalignedPtr<uint32_t>(buff);
-    *data++ = my_htonl(static_cast<uint32_t>(pts));
-    if (dts != pts)
-        *data = my_htonl(static_cast<uint32_t>(dts));
-    else
-        *data = 0;
+    storeBE32(buff, static_cast<uint32_t>(pts));
+    storeBE32(buff + 4, dts != pts ? static_cast<uint32_t>(dts) : 0);
     return 10;
 }

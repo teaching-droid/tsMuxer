@@ -9,6 +9,7 @@
 
 #include "avCodecs.h"
 #include "bitmapSubtitles.h"
+#include "byteOrder.h"
 #include "ioContextDemuxer.h"
 #include "tsMuxer.h"
 #include "vodCoreException.h"
@@ -265,7 +266,7 @@ void PGSStreamReader::readObjectDef(const uint8_t* pos, const uint8_t* end)
 {
     if (end - pos < 4)
         return;
-    const uint16_t objectId = AV_RB16(pos);
+    const uint16_t objectId = loadBE16(pos);
     const uint8_t sequence = pos[3];
     pos += 4;  // object ID, version number and sequence flags
     PgsObject& object = m_objects[objectId];
@@ -276,13 +277,13 @@ void PGSStreamReader::readObjectDef(const uint8_t* pos, const uint8_t* end)
         if (end - pos < 7)
             return;
         object = PgsObject();
-        object.width = AV_RB16(pos + 3);
-        object.height = AV_RB16(pos + 5);
+        object.width = loadBE16(pos + 3);
+        object.height = loadBE16(pos + 5);
         // ** AN OBJECT TAKES THE ROOM OF ITS DATA, NOT OF ITS CLAIM. ** Not the 16 MB an object can claim: 1 MB was
         // taken for each object that claimed it, but there are 65536 ids, and a file of 1.5 MB with a short segment
         // for each asked for 64 GB. Room is now taken for no more than the segment brings; an object of several
         // segments makes its own room as the rest comes.
-        object.rle.reserve((std::min)(static_cast<size_t>(AV_RB24(pos)), static_cast<size_t>(end - (pos + 7))));
+        object.rle.reserve((std::min)(static_cast<size_t>(loadBE24(pos)), static_cast<size_t>(end - (pos + 7))));
         pos += 7;  // object data length, width and height
     }
     object.rle.insert(object.rle.end(), pos, end);
@@ -665,7 +666,7 @@ void PGSStreamReader::addObjectBlocks(const int64_t pts, const int64_t dts, cons
     {
         int segment = left;
         if (left >= header + 3)
-            segment = smallerOf(left, header + 3 + AV_RB16(data + header + 1));
+            segment = smallerOf(left, header + 3 + loadBE16(data + header + 1));
         m_renderedBlocks.emplace_back(pts, dts, segment, data);
         data += segment;
         left -= segment;
@@ -882,7 +883,7 @@ void PGSStreamReader::renderTextHide(int64_t outTime)
 
 int64_t getTimeValueNano(uint8_t* pos)
 {
-    const auto pts = static_cast<int64_t>(AV_RB32(pos));
+    const auto pts = static_cast<int64_t>(loadBE32(pos));
     if (pts > 0xff000000)
         return ptsToInternalClock(pts - 0x100000000);
     return ptsToInternalClock(pts);
@@ -907,7 +908,7 @@ static uint8_t* supMarkerIn(uint8_t* from, const uint8_t* end)
         if (type != PALETTE_DEF_SEGMENT && type != OBJECT_DEF_SEGMENT && type != PCS_DEF_SEGMENT &&
             type != WINDOWS_DEF_SEGMENT && type != 0x80)
             continue;
-        const uint8_t* next = p + 13 + AV_RB16(p + 11);
+        const uint8_t* next = p + 13 + loadBE16(p + 11);
         if (next + 2 > end || (next[0] == 'P' && next[1] == 'G'))
             return p;
     }
@@ -944,7 +945,7 @@ bool PGSStreamReader::plausibleAfterSegment(const uint8_t* p, const int depth) c
         return true;
     if (!knownSegmentType(p[0]))
         return false;
-    return depth > 0 || plausibleAfterSegment(p + 3 + AV_RB16(p + 1), depth + 1);
+    return depth > 0 || plausibleAfterSegment(p + 3 + loadBE16(p + 1), depth + 1);
 }
 
 // The next PES header of a PGS stream in [from, to): private stream 1, the marker bits of its header, a time (each
@@ -1040,9 +1041,9 @@ int PGSStreamReader::readPacket(MediaPacket& avPacket)
             m_forcedInDts = internalClockToPts(in.decodeTime);
         }
         m_forcedIn.insert(m_forcedIn.end(), in.payload, in.payload + in.payloadSize);
-        if (m_forcedIn.size() >= 3 && m_forcedIn.size() >= 3u + AV_RB16(m_forcedIn.data() + 1))
+        if (m_forcedIn.size() >= 3 && m_forcedIn.size() >= 3u + loadBE16(m_forcedIn.data() + 1))
         {
-            m_forcedFilter.push(m_forcedIn.data(), 3u + AV_RB16(m_forcedIn.data() + 1), m_forcedInPts, m_forcedInDts,
+            m_forcedFilter.push(m_forcedIn.data(), 3u + loadBE16(m_forcedIn.data() + 1), m_forcedInPts, m_forcedInDts,
                                 m_forcedOut);
             m_forcedIn.clear();
         }
@@ -1429,7 +1430,7 @@ int PGSStreamReader::readSourcePacket(MediaPacket& avPacket)
         return NEED_MORE_DATA;
     }
     const uint8_t segment_type = *m_curPos;
-    const auto segment_len = AV_RB16(m_curPos + 1);
+    const auto segment_len = loadBE16(m_curPos + 1);
     // ** A SEGMENT OF A TRANSPORT STREAM THAT LOST DATA IS LEFT OUT. ** After a lost TS packet inside a segment, its
     // length ran on into the PES after it, and the reader went on in the middle of the data: one lost packet stopped
     // the mux of a whole M2TS ("A packet of 77380 bytes ... does not fit in one PES packet"), and a demux to .sup ended
@@ -1729,8 +1730,8 @@ uint8_t* PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len, con
                 p[8] < 5)
                 continue;
             uint8_t* segment = p + 9 + p[8];
-            if (bufEnd - segment < 8 || segment[0] != PCS_DEF_SEGMENT || AV_RB16(segment + 1) < 5 ||
-                bufEnd - segment < 3ll + AV_RB16(segment + 1))
+            if (bufEnd - segment < 8 || segment[0] != PCS_DEF_SEGMENT || loadBE16(segment + 1) < 5 ||
+                bufEnd - segment < 3ll + loadBE16(segment + 1))
                 continue;
             BitStreamReader bitReader{};
             bitReader.setBuffer(segment + 3, bufEnd);
@@ -1756,7 +1757,7 @@ uint8_t* PGSStreamReader::intDecodeStream(uint8_t* buffer, const size_t len, con
         if (bufEnd - curPos < 3)
             return byPesHeader();
         const uint8_t segment_type = *curPos;
-        const auto segment_len = AV_RB16(curPos + 1);
+        const auto segment_len = loadBE16(curPos + 1);
         if (!knownSegmentType(segment_type))
             if (uint8_t* pes = byPesHeader())
                 return pes;
@@ -1787,7 +1788,6 @@ int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Medi
     {
         *dstBuffer++ = 'P';
         *dstBuffer++ = 'G';
-        auto data = UnalignedPtr<uint32_t>(dstBuffer);
         // A display set at the start was written with a decoding time below 0, which a .sup cannot hold: it came out
         // as a time near 13 hours 15 minutes. The set is written that much later, so that it is decoded from the first
         // tick (a decoding time of 0 stands for the presentation time) and shown as soon as it can be decoded; every
@@ -1795,8 +1795,8 @@ int PGSStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Medi
         // a packet of the forced pictures alone has the times the filter gave it, not those of the segment read last
         const int64_t pts = m_forcedPacket ? avPacket.presentTime : m_lastPTS + m_demuxDtsShift;
         const int64_t dts = m_forcedPacket ? avPacket.decodeTime : m_lastDTS + m_demuxDtsShift;
-        *data++ = my_htonl(static_cast<uint32_t>(internalClockToPts(pts)));
-        *data = my_htonl(static_cast<uint32_t>(internalClockToPts(dts)));
+        storeBE32(dstBuffer, static_cast<uint32_t>(internalClockToPts(pts)));
+        storeBE32(dstBuffer + 4, static_cast<uint32_t>(internalClockToPts(dts)));
         return 10;
     }
     return 0;

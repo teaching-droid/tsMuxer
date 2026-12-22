@@ -4,6 +4,7 @@
 
 #include <cstring>
 
+#include "byteOrder.h"
 #include "vodCoreException.h"
 
 namespace wave_format
@@ -86,10 +87,7 @@ void toLittleEndian(uint8_t* dstData, uint8_t* srcData, const int size, const in
     if (bitdepth == 16)
     {
         const int whole = size / 2 * 2;
-        auto dst = UnalignedPtr<uint16_t>(dstData);
-        auto src = UnalignedPtr<uint16_t>(srcData);
-        const auto srcEnd = UnalignedPtr<uint16_t>(srcData + whole);
-        while (src < srcEnd) *dst++ = my_ntohs(*src++);
+        for (int i = 0; i < whole; i += 2) storeLE16(dstData + i, loadBE16(srcData + i));
         if (whole < size)
             memmove(dstData + whole, srcData + whole, static_cast<size_t>(size - whole));
     }

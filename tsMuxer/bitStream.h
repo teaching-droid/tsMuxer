@@ -7,6 +7,8 @@
 #include <limits.h>
 #include <types/types.h>
 
+#include "byteOrder.h"
+
 static constexpr unsigned INT_BIT = CHAR_BIT * sizeof(unsigned);
 
 class BitStreamException final : public std::exception
@@ -170,7 +172,7 @@ class BitStreamReader : public BitStream
     {
         const auto tmpBuf = reinterpret_cast<uint8_t*>(buff);
         if (m_totalBits - m_bitLeft >= 32)
-            return my_ntohl(loadUnaligned<uint32_t>(buff));
+            return loadBE32(tmpBuf);
         if (m_totalBits - m_bitLeft >= 24)
             return (tmpBuf[0] << 24) + (tmpBuf[1] << 16) + (tmpBuf[2] << 8);
         if (m_totalBits - m_bitLeft >= 16)
@@ -221,7 +223,7 @@ class BitStreamWriter : public BitStream
             }
             m_bitWrited += num - INT_BIT;
             m_curVal += value >> m_bitWrited;
-            storeUnaligned<uint32_t>(m_buffer++, my_htonl(m_curVal));
+            storeBE32(reinterpret_cast<uint8_t*>(m_buffer++), m_curVal);
             m_curVal = value & m_masks[m_bitWrited];
         }
         m_totalBits -= num;
@@ -235,10 +237,11 @@ class BitStreamWriter : public BitStream
         {
             m_curVal <<= (INT_BIT - m_bitWrited);
         }
-        unsigned prevVal = my_ntohl(loadUnaligned<uint32_t>(m_buffer));
+        const auto last = reinterpret_cast<uint8_t*>(m_buffer);
+        unsigned prevVal = loadBE32(last);
         prevVal &= m_masks[INT_BIT - m_bitWrited];
         prevVal |= m_curVal;
-        storeUnaligned<uint32_t>(m_buffer, my_htonl(prevVal));
+        storeBE32(last, prevVal);
     }
 
     [[nodiscard]] int getBitsCount() const

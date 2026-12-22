@@ -9,6 +9,7 @@
 
 #include <fs/systemlog.h>
 
+#include "byteOrder.h"
 #include "ioContextDemuxer.h"
 #include "tsMuxer.h"  // V3_flags
 #include "tsPacket.h"
@@ -20,7 +21,8 @@ namespace
 {
 uint32_t FOUR_CC(const char a, const char b, const char c, const char d)
 {
-    return my_ntohl(static_cast<uint32_t>(a) << 24 | b << 16 | c << 8 | d);
+    const char letters[4] = {a, b, c, d};
+    return loadUnaligned<uint32_t>(letters);
 }
 
 // Sony Wave64. Every four character chunk id becomes a 16 byte GUID whose first four bytes are
@@ -93,7 +95,7 @@ static bool sameHeader(const uint8_t* a, const uint8_t* b)
 static bool headerOfTheFormat(const uint8_t* p)
 {
     static constexpr int CHANNELS[16] = {0, 1, 0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 0};
-    const int size = AV_RB16(p);
+    const int size = loadBE16(p);
     const int channels = CHANNELS[p[2] >> 4];
     const int sampleBytes = (p[3] >> 6) == 0 ? 0 : (p[3] >> 6) == 1 ? 2 : 3;
     // an odd number of channels is stored with one more
@@ -106,13 +108,13 @@ static bool headerOfTheFormat(const uint8_t* p)
 // channels, a rate and a sample size
 static bool plausibleHeader(const uint8_t* p)
 {
-    const int size = AV_RB16(p);
+    const int size = loadBE16(p);
     return size > 0 && size + 4 <= MAX_AV_PACKET_SIZE && (p[2] >> 4) <= 11 && m2tsFreqs[p[2] & 0x0f] != 0 &&
            (p[3] >> 6) != 0;
 }
 
 // the header and the samples of the frame whose header is at p
-static int64_t frameLength(const uint8_t* p) { return 4 + static_cast<int64_t>(AV_RB16(p)); }
+static int64_t frameLength(const uint8_t* p) { return 4 + static_cast<int64_t>(loadBE16(p)); }
 
 // ** A RUN OF ONE VALUE IS NO FRAME. ** Samples of one value held for a while, as 01 40 01 40, look like a header
 // whose frame is followed by the same header once more, again and again: behind damage they were taken for frames of
@@ -314,7 +316,7 @@ static bool framesByTheirHeaders(const uint8_t* buffer, const uint8_t* end, bool
     const uint8_t* p = buffer;
     while (end - p >= 4)
     {
-        const int size = AV_RB16(p);
+        const int size = loadBE16(p);
         if (!headerOfTheFormat(p))
             return false;
         if (headers > 0 && (p[2] != buffer[2] || (p[3] & 0xc0) != (buffer[3] & 0xc0)))
@@ -351,7 +353,7 @@ static bool framesBehindDamage(const uint8_t* buffer, const uint8_t* end)
         int run = 1;
         for (; run < 4; ++run)
         {
-            const uint8_t* const next = p + 4 + AV_RB16(p);
+            const uint8_t* const next = p + 4 + loadBE16(p);
             if (end - next < 4 || !sameHeader(next, p))
                 break;
             p = next;
@@ -409,7 +411,7 @@ int LPCMStreamReader::getTSDescriptor(uint8_t* dstBuff, bool blurayMode, bool hd
 
 int LPCMStreamReader::decodeLPCMHeader(const uint8_t* buff)
 {
-    const int audio_data_payload_size = AV_RB16(buff);
+    const int audio_data_payload_size = loadBE16(buff);
     const int channelsIndex = buff[2] >> 4;
     m_lfeExists = false;
     m_backCentre = false;
@@ -669,8 +671,7 @@ int LPCMStreamReader::convertWavToPCM(uint8_t* start, uint8_t* end)
     // 1. convert byte order to little endian
     if (m_bitsPerSample == 16)
     {
-        for (auto curPos = UnalignedPtr<uint16_t>(start); curPos < UnalignedPtr<uint16_t>(end); ++curPos)
-            *curPos = my_htons(*curPos);
+        for (uint8_t* curPos = start; curPos < end; curPos += 2) storeBE16(curPos, loadLE16(curPos));
     }
     else if (m_bitsPerSample > 16)
     {
@@ -826,8 +827,7 @@ int LPCMStreamReader::convertLPCMToWAV(uint8_t* start, uint8_t* end)
         // 1. convert byte order to little endian
         if (m_bitsPerSample == 16)
         {
-            for (auto curPos = UnalignedPtr<uint16_t>(start); curPos < UnalignedPtr<uint16_t>(end); ++curPos)
-                *curPos = my_ntohs(*curPos);
+            for (uint8_t* curPos = start; curPos < end; curPos += 2) storeLE16(curPos, loadBE16(curPos));
         }
         else if (m_bitsPerSample > 16)
         {
@@ -1709,7 +1709,7 @@ bool LPCMStreamReader::detectLPCMType(uint8_t* buffer, const int64_t len)
     // data is now as a frame cut off by it: the frames in front of it decide.
     while (discSizes && end - curPos >= 2)
     {
-        const uint16_t frameLen = AV_RB16(curPos);
+        const uint16_t frameLen = loadBE16(curPos);
         switch (frameLen)
         {
         case 960:

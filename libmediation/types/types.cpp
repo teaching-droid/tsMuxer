@@ -41,26 +41,6 @@ const std::regex& invalidChars()
 
 using namespace std;
 
-uint64_t my_ntohll(const uint64_t& original)
-{
-#ifdef SPARC_V9  // big endian
-    return original;
-#else  // little endian
-    return (static_cast<uint64_t>(my_ntohl(static_cast<uint32_t>(original))) << 32) |
-           static_cast<uint64_t>(my_ntohl(static_cast<uint32_t>(original >> 32)));
-#endif
-}
-
-uint64_t my_htonll(const uint64_t& original)
-{
-#ifdef SPARC_V9  // big endian
-    return original;
-#else  // little endian
-    return (static_cast<uint64_t>(my_ntohl(static_cast<uint32_t>(original))) << 32) |
-           static_cast<uint64_t>(my_ntohl(static_cast<uint32_t>(original >> 32)));
-#endif
-}
-
 // Simple types conversion
 int64_t strToInt64(const char* const str)
 {
@@ -481,18 +461,6 @@ string strToLowerCase(const string& src)
     transform(res.begin(), res.end(), res.begin(), CaseChanger<string>(CaseType::ctLower));
 
     return res;
-}
-
-uint32_t my_ntohl(uint32_t val)
-{
-    const auto* tmp = reinterpret_cast<uint8_t*>(&val);
-    return tmp[3] + (tmp[2] << 8) + (tmp[1] << 16) + (tmp[0] << 24);
-}
-
-uint16_t my_ntohs(uint16_t val)
-{
-    const auto* tmp = reinterpret_cast<uint8_t*>(&val);
-    return static_cast<uint16_t>(tmp[1] | tmp[0] << 8);
 }
 
 char* strnstr(char* s1, const char* s2, const size_t len)

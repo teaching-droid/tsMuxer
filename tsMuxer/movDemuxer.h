@@ -107,15 +107,17 @@ class MovDemuxer final : public IOContextDemuxer
 
    private:
     // A box: its type (the four letters, the first in the lowest byte), where its payload starts and how long the
-    // payload is (negative where its header reaches past the end of its parent)
+    // payload is (negative for the file itself: its boxes run to the end of the data)
     struct BoxHeader
     {
         uint32_t type = 0;
-        int64_t offset = 0;
-        int64_t size = 0;
+        int64_t start = 0;   // of its header
+        int64_t offset = 0;  // of its contents
+        int64_t size = 0;    // of its contents
         BoxHeader() = default;
-        BoxHeader(const uint32_t boxType, const int64_t payloadAt, const int64_t payloadSize)
-            : type(boxType), offset(payloadAt), size(payloadSize)
+        BoxHeader(const uint32_t boxType, const int64_t payloadAt, const int64_t payloadSize,
+                  const int64_t headerSize = 8)
+            : type(boxType), start(payloadAt - headerSize), offset(payloadAt), size(payloadSize)
         {
         }
     };
@@ -456,6 +458,7 @@ class MovDemuxer final : public IOContextDemuxer
     bool m_walkStopped = false;  // the header walk has read what it needs
     int64_t m_boxLimit = 0;      // the end of the data the boxes are read from (the file, or an unpacked header)
     void skipBoxRest(int64_t end);
+    void warnShortBox(const BoxHeader& box);
     void stepBackTo(const BoxHeader& box, int64_t end);
     [[nodiscard]] bool headerWalkDone(int64_t boxEnd) const;
     int readBox(const BoxHeader& box);

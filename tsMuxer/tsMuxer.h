@@ -12,6 +12,7 @@
 
 #include "abstractMuxer.h"
 #include "avPacket.h"
+#include "byteOrder.h"
 #include "hevc.h"
 #include "limits.h"
 
@@ -198,8 +199,7 @@ class TSMuxer final : public AbstractMuxer
     void writeBlockToOwner(uint8_t* data, int len);
     static void writeM2TSHeader(uint8_t* buffer, const int64_t m2tsPCR)
     {
-        const auto cur = UnalignedPtr<uint32_t>(buffer);
-        *cur = my_htonl(m2tsPCR & 0x3fffffff);
+        storeBE32(buffer, static_cast<uint32_t>(m2tsPCR & 0x3fffffff));
     }
     void writePATPMT(int64_t pcr, bool force = false);
     void writePCR(int64_t newPCR);

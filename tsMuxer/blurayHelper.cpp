@@ -12,6 +12,7 @@
 #include <fs/systemlog.h>
 #include <array>
 
+#include "byteOrder.h"
 #include "discMeta.h"
 #include "iso_writer.h"
 #include "muxerManager.h"
@@ -117,6 +118,18 @@ void push_back_raw(std::vector<std::uint8_t>& byteVector, const PODType& value, 
     const auto finish = start + sizeof(value);
     std::copy(start, finish, std::back_inserter(byteVector));
 }
+void pushBE16(std::vector<std::uint8_t>& bytes, const std::uint16_t value)
+{
+    std::array<std::uint8_t, 2> number;
+    storeBE16(number.data(), value);
+    bytes.insert(bytes.end(), number.begin(), number.end());
+}
+void pushBE32(std::vector<std::uint8_t>& bytes, const std::uint32_t value)
+{
+    std::array<std::uint8_t, 4> number;
+    storeBE32(number.data(), value);
+    bytes.insert(bytes.end(), number.begin(), number.end());
+}
 template <typename T>
 void push_back_raw(std::vector<std::uint8_t>& byteVector, const T& value)
 {
@@ -143,8 +156,8 @@ struct MovieObject
         std::vector<std::uint8_t> rv;
         rv.reserve(serializedSize());
 
-        push_back_raw(rv, my_htons(flags));
-        push_back_raw(rv, my_htons(numOfNavCommands));
+        pushBE16(rv, flags);
+        pushBE16(rv, numOfNavCommands);
         for (auto&& navCmd : navigationCommands)
         {
             std::copy(std::begin(navCmd), std::end(navCmd), std::back_inserter(rv));
@@ -203,11 +216,11 @@ std::vector<std::uint8_t> makeBdMovieObjectData(const BDMV_VersionNumber version
     rv.reserve(header_size + payload_length);
     push_back_raw(rv, type_indicator);
     push_back_raw(rv, version_number);
-    push_back_raw(rv, my_htonl(extension_data_start_addr));
+    pushBE32(rv, extension_data_start_addr);
     rv.resize(rv.size() + header_reserved_bytes, 0);
-    push_back_raw(rv, my_htonl(payload_length));
-    push_back_raw(rv, my_htonl(reserved_after_length));
-    push_back_raw(rv, my_htons(num_movie_objects));
+    pushBE32(rv, payload_length);
+    pushBE32(rv, reserved_after_length);
+    pushBE16(rv, num_movie_objects);
     for (auto&& movieObj : movieObjects)
     {
         push_back_raw(rv, movieObj.serialize());
@@ -216,19 +229,17 @@ std::vector<std::uint8_t> makeBdMovieObjectData(const BDMV_VersionNumber version
     return rv;
 }
 
-NavigationCommand makeBlankPLCommand(std::uint32_t blankPlNum)
+NavigationCommand makeBlankPLCommand(const std::uint32_t blankPlNum)
 {
     NavigationCommand cmd = {0x42, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a};
-    blankPlNum = my_htonl(blankPlNum);
-    memcpy(cmd.data() + 4, &blankPlNum, sizeof(blankPlNum));
+    storeBE32(cmd.data() + 4, blankPlNum);
     return cmd;
 }
 
-NavigationCommand makeMplsCommand(std::uint32_t mplsNum)
+NavigationCommand makeMplsCommand(const std::uint32_t mplsNum)
 {
     NavigationCommand cmd = {0x42, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A};
-    mplsNum = my_htonl(mplsNum);
-    memcpy(cmd.data() + 4, &mplsNum, sizeof(mplsNum));
+    storeBE32(cmd.data() + 4, mplsNum);
     return cmd;
 }
 
@@ -244,16 +255,14 @@ NavigationCommand makeDefaultTrackCommand(int audioTrackIdx, int subTrackIdx,
     if (audioTrackIdx >= 0)
     {
         ++audioTrackIdx;  // stream indices in this command are 1-based.
-        audioTrackIdx = my_ntohs(static_cast<std::uint16_t>(audioTrackIdx));
-        memcpy(cmd.data() + 4, &audioTrackIdx, sizeof(audioTrackIdx));
+        storeBE16(cmd.data() + 4, static_cast<std::uint16_t>(audioTrackIdx));
         cmd[4] &= 0x0f;
         cmd[4] |= 0x80;
     }
     if (subTrackIdx >= 0)
     {
         ++subTrackIdx;
-        subTrackIdx = my_ntohs(static_cast<std::uint16_t>(subTrackIdx));
-        memcpy(cmd.data() + 6, &subTrackIdx, sizeof(subTrackIdx));
+        storeBE16(cmd.data() + 6, static_cast<std::uint16_t>(subTrackIdx));
         cmd[6] &= 0x0f;
         cmd[6] |= 0x80;
         // Shown from the start, rather than only its forced captions. Only with a subtitle track to show: without

@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include <fs/systemlog.h>
+#include "byteOrder.h"
 #include "fs/file.h"
 #include "vodCoreException.h"
 #include "vod_common.h"
@@ -29,7 +30,7 @@ bool igSegmentType(const uint8_t type)
 }
 
 // a time of a record, in 90 kHz ticks
-int64_t recordTicks(const uint8_t* pos) { return static_cast<int64_t>(AV_RB16(pos)) << 16 | AV_RB16(pos + 2); }
+int64_t recordTicks(const uint8_t* pos) { return static_cast<int64_t>(loadBE16(pos)) << 16 | loadBE16(pos + 2); }
 
 int64_t recordTime(const uint8_t* pos) { return ptsToInternalClock(recordTicks(pos)); }
 
@@ -88,7 +89,7 @@ int IGStreamReader::readPacket(MediaPacket& avPacket)
         return needMore();
     if (m_curPos[0] != 'I' || m_curPos[1] != 'G' || !igSegmentType(m_curPos[RECORD_HEADER]))
         THROW(ERR_COMMON, "Stream " << m_streamName << ": record missing at byte " << m_processedSize)
-    const int segmentLen = SEGMENT_HEADER + AV_RB16(m_curPos + RECORD_HEADER + 1);
+    const int segmentLen = SEGMENT_HEADER + loadBE16(m_curPos + RECORD_HEADER + 1);
     if (m_bufEnd - m_curPos < RECORD_HEADER + segmentLen)
         return needMore();
 
@@ -152,7 +153,7 @@ CheckStreamRez IGStreamReader::checkStream(const uint8_t* buffer, const int len)
     if (buffer != nullptr && len >= RECORD_HEADER + SEGMENT_HEADER && buffer[0] == 'I' && buffer[1] == 'G' &&
         igSegmentType(buffer[RECORD_HEADER]) && recordTicks(buffer + 6) <= recordTicks(buffer + 2))
     {
-        const int next = RECORD_HEADER + SEGMENT_HEADER + AV_RB16(buffer + RECORD_HEADER + 1);
+        const int next = RECORD_HEADER + SEGMENT_HEADER + loadBE16(buffer + RECORD_HEADER + 1);
         if (len >= next + 2 && (buffer[next] != 'I' || buffer[next + 1] != 'G'))
             return rez;
         rez.codecInfo = igsCodecInfo;
@@ -202,7 +203,7 @@ IGStreamReader::FileTimes IGStreamReader::checkFile(const std::string& fileName)
             THROW(ERR_SOURCE, fileName << ": the decoding time of the record at byte " << at
                                        << " is before that of the record in front of it (" << dts << ", " << lastDts
                                        << "). Nothing was written.")
-        const int size = AV_RB16(head + RECORD_HEADER + 1);
+        const int size = loadBE16(head + RECORD_HEADER + 1);
         if (const int most = dts == pts ? MAX_DATA_ONE_TIME : MAX_DATA_TWO_TIMES; size > most)
             THROW(ERR_SOURCE, fileName << ": the segment at byte " << at << " is too long for one PES packet (" << size
                                        << " bytes, at most " << most << "). Nothing was written.")

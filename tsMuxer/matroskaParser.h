@@ -37,6 +37,9 @@ class ParsedH264TrackData : public ParsedTrackPrivData
     [[nodiscard]] bool firstUnitFits(const uint8_t* buff, int size) const;
 
    protected:
+    // For a codec whose private data has another form, which its own class reads
+    ParsedH264TrackData() : m_nalSize(0), m_firstExtract(true) {}
+
     uint8_t m_nalSize;
     bool m_firstExtract;
 
@@ -296,9 +299,6 @@ class ParsedPGTrackData final : public ParsedTrackPrivData
    private:
     int64_t m_lastEnd = 0;  // the last decoding time given, in 90 kHz: the next display set does not go before it
 };
-
-// Track::flags of a Matroska track: the FlagDefault of its entry
-static constexpr int kTrackFlagDefault = 1;
 
 // A track of a Matroska file. The fields are those of the Audio element, 0 in a track that has none.
 struct MkvTrack final : MatroskaTrack

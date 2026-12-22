@@ -84,7 +84,6 @@ class Process
 // largerOf gives b and smallerOf gives a. Both operands are compared and returned with the usual conversions of ?:.
 #define largerOf(a, b) (((a) > (b)) ? (a) : (b))
 #define smallerOf(a, b) (((a) > (b)) ? (b) : (a))
-#define bswap_32(x) my_ntohl(x)
 
 static constexpr unsigned DETECT_STREAM_BUFFER_SIZE = 1024 * 1024 * 64;
 static constexpr unsigned TS_PID_NULL = 8191;
@@ -167,14 +166,6 @@ constexpr int64_t BD25_CAPACITY = 25025314816LL;    // BD-R  SL  (single layer, 
 constexpr int64_t BD50_CAPACITY = 50050629632LL;    // BD-R  DL  (dual layer,    "50 GB")
 constexpr int64_t BD100_CAPACITY = 100103356416LL;  // BD-R XL  (triple layer,  "100 GB")
 constexpr int64_t BD128_CAPACITY = 128001769472LL;  // BD-R XL  (quad layer,    "128 GB")
-
-uint16_t AV_RB16(const uint8_t* buffer);
-uint32_t AV_RB24(const uint8_t* buffer);
-uint32_t AV_RB32(uint8_t* buffer);
-void AV_WB16(uint8_t* buffer, uint16_t value);
-void AV_WB24(uint8_t* buffer, uint32_t value);
-void AV_WB32(uint8_t* buffer, uint32_t value);
-void AV_WB64(uint8_t* buffer, uint64_t value);
 
 std::string floatToTime(double time, char msSeparator = '.');
 double timeToFloat(const std::string& chapterStr);

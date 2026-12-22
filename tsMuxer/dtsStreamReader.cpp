@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <sstream>
 
+#include "byteOrder.h"
 #include "pgsStreamReader.h"
 #include "vodCoreException.h"
 
@@ -223,7 +224,7 @@ void DTSStreamReader::checkIfOnlyHDDataExists(uint8_t* buff, const uint8_t* end)
 {
     for (int i = 0; i < 2 && buff != nullptr && end - buff > 4; ++i)
     {
-        const bool isHDData = loadUnaligned<uint32_t>(buff) == my_htonl(DTS_HD_PREFIX);
+        const bool isHDData = loadBE32(buff) == DTS_HD_PREFIX;
         if (!isHDData)
             return;
         if (end - buff < 10)
@@ -257,9 +258,8 @@ uint8_t* DTSStreamReader::findFrame(uint8_t* buff, uint8_t* end)
     // check for DTS-HD headers
     while (end - buff >= 16)
     {
-        const auto ptr = UnalignedPtr<int64_t>(buff);
-        const uint64_t hdrType = my_ntohll(ptr[0]);
-        const uint64_t hdrSize = my_ntohll(ptr[1]) + 16;
+        const uint64_t hdrType = loadBE64(buff);
+        const uint64_t hdrSize = loadBE64(buff + 8) + 16;
 
         if (hdrSize > static_cast<uint64_t>(1) << 61)
             break;
@@ -338,8 +338,7 @@ int DTSStreamReader::decodeHdInfo(uint8_t* buff, const uint8_t* end)
         {
             if (buff + headerSize + 4 > end)
                 return NOT_ENOUGH_BUFFER;
-            const auto hdAudioData = UnalignedPtr<uint32_t>(buff + headerSize);
-            switch (my_ntohl(*hdAudioData))
+            switch (loadBE32(buff + headerSize))
             {
             case 0x41A29547:  // XLL
                 m_hdType = DTSHD_SUBTYPE::DTS_SUBTYPE_MASTER_AUDIO;
@@ -1002,7 +1001,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
     if (m_isCoreExists)
     {
         skipBeforeBytes = skipBytes = 0;
-        if (m_state == DTSDecodeState::stDecodeHD && loadUnaligned<uint32_t>(buff) == my_htonl(DTS_HD_PREFIX))
+        if (m_state == DTSDecodeState::stDecodeHD && loadBE32(buff) == DTS_HD_PREFIX)
         {
             m_state = DTSDecodeState::stDecodeHD2;
             return m_hdFrameLen;
@@ -1059,7 +1058,7 @@ int DTSStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
         }
     }
 
-    if (end - afterFrameData >= 4 && loadUnaligned<uint32_t>(afterFrameData) == my_htonl(DTS_HD_PREFIX))
+    if (end - afterFrameData >= 4 && loadBE32(afterFrameData) == DTS_HD_PREFIX)
     {
         m_dts_hd_mode = true;
 
@@ -1203,11 +1202,11 @@ const uint8_t* DTSStreamReader::nextFrameInside(const uint8_t* frame, const uint
     if (end - next < 4)
         return nullptr;
     const auto isSync = [](const uint32_t word) { return word == 0x7ffe8001 || word == DTS_HD_PREFIX; };
-    const uint32_t behind = my_ntohl(loadUnaligned<uint32_t>(next));
+    const uint32_t behind = loadBE32(next);
     if (isSync(behind) || behind == 0xfe7f0180 || behind == 0x1fffe800 || behind == 0xff1f00e8)
         return nullptr;
     for (const uint8_t* p = frame + 4; p + 4 <= next; ++p)
-        if ((p[0] == 0x7f || p[0] == 0x64) && isSync(my_ntohl(loadUnaligned<uint32_t>(p))))
+        if ((p[0] == 0x7f || p[0] == 0x64) && isSync(loadBE32(p)))
             return p;
     return nullptr;
 }
