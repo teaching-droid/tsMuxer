@@ -50,7 +50,7 @@ jobs:
     - name: Rename zip with architecture
       run: |
         ver="${GITHUB_REF_NAME#v}"
-        ver="${ver//\//-}"  # a pull request is named as "12/merge"
+        ver="${ver//\//-}"  # the ref name of a pull request is as "12/merge"
         asset="tsMuxeR-${ver}-macos-${{ matrix.arch }}.zip"
         mv build/bin/mac.zip "build/bin/${asset}"
         echo "ASSET=${asset}" >> "$GITHUB_ENV"

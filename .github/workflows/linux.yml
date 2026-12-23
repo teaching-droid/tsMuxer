@@ -53,6 +53,7 @@ jobs:
     - name: Package
       run: |
         ver="${GITHUB_REF_NAME#v}"
+        ver="${ver//\//-}"  # a branch can have a "/" in its name
         asset="tsMuxeR-${ver}-linux-${{ matrix.arch }}.zip"
         echo "ASSET=${asset}" >> "$GITHUB_ENV"
         mkdir -p bin

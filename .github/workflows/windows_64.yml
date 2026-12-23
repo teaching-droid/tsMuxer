@@ -288,7 +288,7 @@ jobs:
 
     - name: Package Build
       run: |
-        $ver = $env:GITHUB_REF_NAME -replace '^v',''
+        $ver = $env:GITHUB_REF_NAME -replace '^v','' -replace '/','-'
         $asset = "tsMuxeR-$ver-windows-x64.zip"
         Add-Content -Path $env:GITHUB_ENV -Value "ASSET=$asset"
         cd bin
@@ -429,7 +429,7 @@ jobs:
         Write-Host "Stand-alone check passed: the two programs need no library of Qt, of the C runtime or of Windows 8."
         & "bin-standalone/tsMuxeR.exe" --help | Select-Object -First 1
         if ($LASTEXITCODE -ne 0) { throw "The stand-alone tsMuxeR.exe did not run." }
-        $ver = $env:GITHUB_REF_NAME -replace '^v',''
+        $ver = $env:GITHUB_REF_NAME -replace '^v','' -replace '/','-'
         $asset = "tsMuxeR-$ver-windows-x64-standalone.zip"
         Add-Content -Path $env:GITHUB_ENV -Value "ASSET_STANDALONE=$asset"
         cd bin-standalone

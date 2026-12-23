@@ -50,9 +50,9 @@ jobs:
 
     env:
       ARCH: ${{ matrix.arch }}
-      # "latest" is the newest full release: an update tool never offers a prerelease. The AppImage of a pre-release
-      # takes "latest-all", the newest release of either kind, or it would be offered the full release before it. Each
-      # AppImage looks for the update of its own platform.
+      # "latest" is the newest full release: with it, an update tool never offers a pre-release. The AppImage of a
+      # pre-release takes "latest-all", the newest release of either kind, or it would be offered the full release
+      # before it. Each AppImage looks for the update of its own platform.
       UPDATE_INFO: gh-releases-zsync|teaching-droid|tsMuxer|${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-') && 'latest-all' || 'latest' }}|tsMuxeR-*-${{ matrix.arch }}.AppImage.zsync
 
     steps:
