@@ -28,7 +28,7 @@ if(${TSMUXER_RELEASE})
 elseif(${GIT_REV_SHORT_RV} EQUAL 0)
   set(TSMUXER_VERSION "${VERSION_NUMBER} (git-${GIT_REV_SHORT})")
 elseif(TSMUXER_GIT_REV)
-  # a build of the source without .git (the Docker image): the commit as given
+  # a build of the source without .git: the commit as given
   set(TSMUXER_VERSION "${VERSION_NUMBER} (git-${TSMUXER_GIT_REV})")
 else()
   set(TSMUXER_VERSION "${VERSION_NUMBER}-dev")

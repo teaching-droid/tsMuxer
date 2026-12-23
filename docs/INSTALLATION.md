@@ -15,7 +15,6 @@ newest run of each build.
 | Windows, 32-bit, two stand-alone programs | `tsMuxeR-<version>-windows-x86-standalone.zip` |
 | Linux, any current distribution | `tsMuxeR-<version>-x86_64.AppImage` |
 | Linux, with Qt 6.7 or newer installed | `tsMuxeR-<version>-linux-x64.zip` |
-| Linux, x86-64, the command line in Docker | `ghcr.io/teaching-droid/tsmuxer:<version>` (see [DOCKER.md](DOCKER.md)) |
 | macOS, Apple silicon | `tsMuxeR-<version>-macos-arm64.zip` |
 | macOS, Intel | `tsMuxeR-<version>-macos-x86_64.zip` |
 
