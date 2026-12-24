@@ -3570,6 +3570,11 @@ Mantener la imagen en torno a 66 GB (las dos primeras capas, seleccionables como
         <translation>Acerca de</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="3355"/>
+        <source>Project page</source>
+        <translation>Página del proyecto</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>Salida</translation>

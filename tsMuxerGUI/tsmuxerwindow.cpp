@@ -1857,7 +1857,7 @@ TsMuxerWindow::TsMuxerWindow()
     // the same rule that maintains it afterwards rather than from a designer default.
     updateDvProfileVisible();
 
-    ui->label_Donate->installEventFilter(this);
+    ui->label_Project->installEventFilter(this);
     ui->trackLV->installEventFilter(this);
     ui->memoChapters->installEventFilter(this);  // checked when it is left
 
@@ -11304,7 +11304,7 @@ void TsMuxerWindow::updateMaxOffsets()
 
 bool TsMuxerWindow::eventFilter(QObject* obj, QEvent* event)
 {
-    if (obj == ui->label_Donate && event->type() == QEvent::MouseButtonPress)
+    if (obj == ui->label_Project && event->type() == QEvent::MouseButtonPress)
     {
         QDesktopServices::openUrl(QUrl("https://github.com/teaching-droid/tsMuxer"));
         return true;

@@ -3570,6 +3570,11 @@ Build the ISO anyway?</source>
         <translation>关于</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="3355"/>
+        <source>Project page</source>
+        <translation>项目主页</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>输出</translation>

@@ -4,6 +4,8 @@
 
 > **This repository is the only home of this tsMuxeR.** The source, the issues and the release packages are here, on GitHub, and nowhere else. No website is run by or for this project. `tsmuxer.net`, and any other site that offers tsMuxeR downloads, checksums or guides, is not connected to this repository or its author. What such a site offers may be out of date, and the files it links to can be changed at any time. Download tsMuxeR only from the [Releases page](https://github.com/teaching-droid/tsMuxer/releases) of this repository, and compare each package with the `.sha256` file published beside it.
 
+tsMuxeR is free software under the Apache License 2.0. It is provided "AS IS", WITHOUT WARRANTY OF ANY KIND. See [LICENSE](https://github.com/teaching-droid/tsMuxer/blob/master/LICENSE).
+
 ## Vision
 
 This project is for tsMuxer - a transport stream muxer for remuxing/muxing elementary streams. This is very useful for transcoding and this project is used in other products such as Universal Media Server.

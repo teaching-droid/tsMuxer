@@ -3570,6 +3570,11 @@ Build the ISO anyway?</source>
         <translation>バージョン情報</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="3355"/>
+        <source>Project page</source>
+        <translation>プロジェクトページ</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>出力</translation>

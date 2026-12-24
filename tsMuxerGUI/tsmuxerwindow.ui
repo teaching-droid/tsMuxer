@@ -2854,8 +2854,8 @@
          <number>5</number>
         </property>
         <item>
-         <widget class="QTextEdit" name="textEdit">
-          <property name="readOnly">
+         <widget class="QTextBrowser" name="textEdit">
+          <property name="openExternalLinks">
            <bool>true</bool>
           </property>
           <property name="html">
@@ -3338,7 +3338,7 @@ p, li { white-space: pre-wrap; }
       </spacer>
      </item>
      <item>
-      <widget class="QLabel" name="label_Donate">
+      <widget class="QLabel" name="label_Project">
        <property name="enabled">
         <bool>true</bool>
        </property>
@@ -3351,6 +3351,9 @@ p, li { white-space: pre-wrap; }
        <property name="cursor">
         <cursorShape>PointingHandCursor</cursorShape>
        </property>
+       <property name="toolTip">
+        <string>Project page</string>
+       </property>
        <property name="text">
         <string notr="true"/>
        </property>
@@ -3358,7 +3361,7 @@ p, li { white-space: pre-wrap; }
         <enum>Qt::RichText</enum>
        </property>
        <property name="pixmap">
-        <pixmap resource="images.qrc">:/images/btn_donate.png</pixmap>
+        <pixmap resource="images.qrc">:/images/btn_project.png</pixmap>
        </property>
        <property name="scaledContents">
         <bool>true</bool>

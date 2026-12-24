@@ -3570,6 +3570,11 @@ Créer l'ISO malgré tout ?</translation>
         <translation>À propos</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="3355"/>
+        <source>Project page</source>
+        <translation>Page du projet</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>Sortie</translation>

@@ -3570,6 +3570,11 @@ Build the ISO anyway?</source>
         <translation>על אודות</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="3355"/>
+        <source>Project page</source>
+        <translation>דף הפרויקט</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>
         <source>Output</source>
         <translation>תְפוּקָה</translation>
