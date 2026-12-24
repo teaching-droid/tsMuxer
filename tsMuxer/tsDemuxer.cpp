@@ -3653,8 +3653,8 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                 // frame, as some broadcast recordings carry it, has no frames here that can be told apart: the part of
                 // the cut frame is counted as sound, as before. Its reader fills the cut frame up with the first bytes
                 // of the next file, and would take it for that file's first frame, as it does where the frame is left
-                // out here: the sound of the next file would come a frame early. So it is told with the marks of that
-                // file (PES_MARK_CUT_COUNTED), and takes the frame the cut one ran into for a loss.
+                // out here: the sound of the next file would come up to a frame early. So it is told with the marks of
+                // that file (PES_MARK_CUT_COUNTED), and takes the frame the cut one ran into for a loss.
                 int64_t most = sound.step;
                 sound.cutCounted = sound.offFrame;
                 if (const int64_t size = sound.frameBytes;

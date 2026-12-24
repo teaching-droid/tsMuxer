@@ -1079,7 +1079,7 @@ CheckStreamRez AV1StreamReader::checkStream(uint8_t* buffer, const int len)
             str << "reserved (" << levelIdx << ')';
         str << "  Resolution: " << m_seqHdr.max_frame_width << "x" << m_seqHdr.max_frame_height;
         str << "  Bit depth: " << m_seqHdr.getBitDepth() << "bit";
-        // An AV1 sequence header seldom holds timing info, and those of IVF files mostly lack it, so
+        // An AV1 sequence header seldom holds timing info, and in IVF files that info is mostly missing, so
         // their listing said "Frame rate: not found" although the mux takes the rate from the IVF frame times (set
         // above: 23.976 for a 24000/1001 time base and also for an IVF copied through Matroska, whose time base is
         // 1/1000). The listing now gives that rate when the sequence header has none, as for VP8 and VP9 in IVF. A

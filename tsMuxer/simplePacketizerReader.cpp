@@ -1919,7 +1919,7 @@ void SimplePacketizerReader::applyTimeJumps()
     // ** NOT WHERE THE DEMUXER COUNTED THE PART OF THAT FRAME AS SOUND OF THE FILE BEFORE. ** (PES_MARK_CUT_COUNTED:
     // MPEG audio whose PES do not begin at a frame.) There the first PES kept of this file is due up to a frame later,
     // and the frame of this file that the cut one ran into is a loss, which the next marks close: with the clock
-    // measured at the start there too, the sound of the file would come a frame early.
+    // measured at the start there too, the sound of the file would come up to a frame early.
     if (mark && !cutCounted && newClockAt >= 0 && newClockAt < at && m_lastFrameEnd == at && !m_joinBytes.empty() &&
         m_joinBytes.front() < at)
     {

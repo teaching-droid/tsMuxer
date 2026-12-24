@@ -1450,7 +1450,7 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
             // A text track whose samples are all in fragments starts each sample at its decode time in its fragment
             // (its tfdt, ISO/IEC 14496-12, 8.8.12), from that of its first sample. The durations were added up instead,
             // so one that runs past the next fragment's tfdt moved every later cue: the subtitles of a DASH
-            // file, whose first empty sample lasts 6 s from 0.92 s, came 0.92 s late.
+            // file whose first empty sample lasts 6 s from 0.92 s came 0.92 s late.
             // A sample ends at its duration, or where the next sample starts if that is earlier, so that a cue never
             // runs into the next one; the time an empty sample hands on to the text after it is where that text
             // starts. A damaged tfdt can be any 64-bit value: a time before the first sample or beyond 2^40 units
@@ -2387,7 +2387,7 @@ void MovDemuxer::buildIndex()
                 {
                     // the bytes of its samples: from the sample table (ownChunkBytes), or one size times their number
                     // where one sample is one frame of a codec read frame by frame (AC-3, E-AC-3, the mp4a sound,
-                    // MovParsedAudioTrackData), as CBR AC-3 is written. QuickTime sound descriptions count other
+                    // MovParsedAudioTrackData), as CBR AC-3 can be written. QuickTime sound descriptions count other
                     // units (IMA4, MP3 in a MOV: a size of 1, or the bytes of a packet of many samples), and a whole
                     // file of that kind was taken for one cut off.
                     const bool frames = dynamic_cast<const MovParsedAudioTrackData*>(st->converter.get()) != nullptr;

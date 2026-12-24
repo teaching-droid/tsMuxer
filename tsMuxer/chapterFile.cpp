@@ -414,7 +414,7 @@ std::vector<AVChapter> readChapterFile(const std::string& fileName)
     std::string text = readWholeFile(fileName);
 
     // A chapter file can begin with a UTF-8 byte order mark, so the first character of a real Matroska XML file
-    // is not the one it appears to be. Without this the XML goes to the text parser and comes back
+    // may not be the one it appears to be. Without this the XML goes to the text parser and comes back
     // as "no chapters found", which is a confident wrong answer about a perfectly good file.
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF)

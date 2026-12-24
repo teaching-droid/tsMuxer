@@ -1644,12 +1644,22 @@ std::vector<int64_t> MuxerManager::placesInFile(const AbstractDemuxer::SourceTim
 // source's picture times (AbstractDemuxer::noteClosed). Where pictures are missing there, a reader that places its
 // pictures by their order count shows the next one at its own time: the sound alone closed the pause, the picture was
 // no shorter, and the lines of reportClosedPause said that both were. Gives the pauses of a track that its picture in
-// the output closed. shown: the times of the output's pictures; each picture of the source is the one at its place
-// among them, in the order they are shown. A pause is left out where the pictures around it are further apart in the
-// output than in the source without it, by half of it or more. Where the output has another number of pictures than
-// the source has times, or the clock of a file begins anew, that cannot be told, and every pause counts as closed.
-// cutEnd: the output ends at a cut. It then has the first pictures of the source only, as many as were read, and a
-// pause after them counts as closed.
+// the output closed. shown: the times that the mux loop read for the pictures of the track, in the order read,
+// neighbours at one time once, also those of pictures that a cut start leaves out. Each picture of the source is the
+// one at its place among them, in the order they are shown. A pause is left out where the pictures around it are
+// further apart in that list than in the source without it, by half of it or more. That cannot be told, and the pause
+// counts as closed: where no picture of its file is in the list before it or none after it; for every pause of a file
+// whose times, as far as they were read, hold one that lies more than 5 s under or more than 60 s over the highest
+// before it (a clock that begins anew, one stray time, or a pause of more than 60 s); and for every pause of the track
+// where the list, with a time that it holds twice counted once, has another number of times than the source has, but
+// for the cut end below.
+// A limit: the two distances are compared as they are. Where the output has another picture rate than the times of the
+// source (fps=), they are on different clocks, and a pause can be judged wrongly.
+// cutEnd: the output ends at a cut, so the list can be shorter than the times of the source. Where it then holds no
+// time twice, its entries are taken for the first pictures of the source, as many as were read, and a pause after them
+// counts as closed.
+// Where the pictures of a track were not gathered (a demux without a report), reportClosedPause does not call this, and
+// every noted pause counts as closed.
 static std::vector<AbstractDemuxer::SourceTimes::Closed> closedInOutput(const AbstractDemuxer::SourceTimes& source,
                                                                         std::vector<int64_t> shown, const bool cutEnd)
 {
