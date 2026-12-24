@@ -4433,6 +4433,10 @@ Créer l'ISO malgré tout ?</translation>
         <translation>%1 (type de flux 0x%2). Le multiplexage de ce type de flux n'est pas implémenté.</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (type de flux 0x%2). Le multiplexage n'est possible qu'à partir d'un fichier .mnu.</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation> (piste %1 dans le fichier)</translation>
     </message>

@@ -4433,6 +4433,10 @@ Build the ISO anyway?</source>
         <translation>%1（ストリームタイプ 0x%2）。このストリームタイプの多重化は実装されていません。</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1（ストリームタイプ 0x%2）。.mnu ファイルからのみ多重化できます。</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation>（ファイル内のトラック %1）</translation>
     </message>

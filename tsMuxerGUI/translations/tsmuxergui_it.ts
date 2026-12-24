@@ -4324,6 +4324,10 @@ Creare comunque l&apos;ISO?</translation>
         <source>%1 (stream type 0x%2). Muxing this stream type is not implemented.</source>
         <translation>%1 (tipo di flusso 0x%2). Il mux di questo tipo di flusso non è implementato.</translation>
     </message>
+    <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (tipo di flusso 0x%2). Il mux è possibile solo da un file .mnu.</translation>
+    </message>
 
     <message>
         <source>Hold the disc to the rate a player can read:</source>

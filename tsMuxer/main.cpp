@@ -1425,8 +1425,11 @@ void detectStreamReader(const char* fileName, MPLSParser* mplsParser, bool isSub
                 else if (!aribKnown.empty())
                     codes << ", data component 0x" << std::hex << std::setw(4) << std::setfill('0')
                           << streams[i].containerDataComponentId << std::dec << std::setfill(' ');
+                // Interactive Graphics has an input of its own, the .mnu file, and the line says so.
+                const bool menu = static_cast<StreamType>(streams[i].containerStreamType) == StreamType::SUB_IGS;
                 said << "Not supported: " << known << " (" << codes.str()
-                     << "). Muxing this stream type is not implemented, so the track is skipped.";
+                     << (menu ? "). It can be muxed only from an .mnu file, so the track is skipped."
+                              : "). Muxing this stream type is not implemented, so the track is skipped.");
             }
             else if (streams[i].containerStreamType)
                 said << "Can't detect stream type (the container declares stream type 0x" << std::hex

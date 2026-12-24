@@ -4324,6 +4324,10 @@ Build the ISO anyway?</source>
         <source>%1 (stream type 0x%2). Muxing this stream type is not implemented.</source>
         <translation>%1 (串流類型 0x%2)。尚未實作此串流類型的封裝。</translation>
     </message>
+    <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (串流類型 0x%2)。只能從 .mnu 檔案封裝。</translation>
+    </message>
 
     <message>
         <source>Hold the disc to the rate a player can read:</source>

@@ -4433,6 +4433,10 @@ Build the ISO anyway?</source>
         <translation>%1 (סוג מקטע 0x%2). מיזוג של סוג מקטע זה אינו ממומש.</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (סוג מקטע 0x%2). המיזוג אפשרי רק מקובץ ‎.mnu.</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation> (רצועה %1 בקובץ)</translation>
     </message>

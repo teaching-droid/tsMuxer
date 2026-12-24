@@ -4433,6 +4433,10 @@ Build the ISO anyway?</source>
         <translation>%1（流类型 0x%2）。尚未实现此流类型的混流。</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1（流类型 0x%2）。只能从 .mnu 文件混流。</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation>（文件中的音轨 %1）</translation>
     </message>

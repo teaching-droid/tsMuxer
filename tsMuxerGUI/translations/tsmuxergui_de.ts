@@ -4433,6 +4433,10 @@ ISO trotzdem erstellen?</translation>
         <translation>%1 (Streamtyp 0x%2). Das Muxen dieses Streamtyps ist nicht implementiert.</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (Streamtyp 0x%2). Es kann nur aus einer .mnu-Datei gemuxt werden.</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation> (Spur %1 in der Datei)</translation>
     </message>

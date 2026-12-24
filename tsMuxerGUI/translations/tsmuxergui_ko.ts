@@ -4324,6 +4324,10 @@ Build the ISO anyway?</source>
         <source>%1 (stream type 0x%2). Muxing this stream type is not implemented.</source>
         <translation>%1 (스트림 유형 0x%2). 이 스트림 유형의 먹싱은 구현되지 않았습니다.</translation>
     </message>
+    <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (스트림 유형 0x%2). .mnu 파일에서만 먹싱할 수 있습니다.</translation>
+    </message>
 
     <message>
         <source>Hold the disc to the rate a player can read:</source>

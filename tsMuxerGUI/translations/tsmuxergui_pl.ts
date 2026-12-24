@@ -4324,6 +4324,10 @@ Utworzyć mimo to ISO?</translation>
         <source>%1 (stream type 0x%2). Muxing this stream type is not implemented.</source>
         <translation>%1 (typ strumienia 0x%2). Muksowanie tego typu strumienia nie jest zaimplementowane.</translation>
     </message>
+    <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (typ strumienia 0x%2). Muksowanie jest możliwe tylko z pliku .mnu.</translation>
+    </message>
 
     <message>
         <source>Hold the disc to the rate a player can read:</source>

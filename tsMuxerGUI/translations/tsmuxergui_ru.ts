@@ -4434,6 +4434,10 @@ Build the ISO anyway?</source>
         <translation>%1 (тип потока 0x%2). Мультиплексирование этого типа не реализовано.</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (тип потока 0x%2). Мультиплексирование возможно только из файла .mnu.</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation> (дорожка %1 в файле)</translation>
     </message>

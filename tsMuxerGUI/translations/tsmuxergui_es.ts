@@ -4434,6 +4434,10 @@ Mantener la imagen en torno a 66 GB (las dos primeras capas) mejora las probabil
         <translation>%1 (tipo de flujo 0x%2). La multiplexación de este tipo no está implementada.</translation>
     </message>
     <message>
+        <source>%1 (stream type 0x%2). It can be muxed only from an .mnu file.</source>
+        <translation>%1 (tipo de flujo 0x%2). Solo se puede multiplexar desde un archivo .mnu.</translation>
+    </message>
+    <message>
         <source> (track %1 in the file)</source>
         <translation> (pista %1 en el archivo)</translation>
     </message>

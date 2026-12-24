@@ -3862,6 +3862,10 @@ void TsMuxerWindow::onTsMuxerCodecInfoReceived()
             }
             if (description.isEmpty())
                 description = what;  // unknown type: keep whatever the CLI said
+            else if (streamType == 0x91)
+                description = tr("%1 (stream type 0x%2). It can be muxed only from an .mnu file.")
+                                  .arg(description)
+                                  .arg(streamType, 0, 16);
             else
                 description = tr("%1 (stream type 0x%2). Muxing this stream type is not implemented.")
                                   .arg(description)

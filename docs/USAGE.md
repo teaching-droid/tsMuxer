@@ -497,6 +497,8 @@ Each segment goes into the output as it is, in the order of the file. A job has 
 `S_HDMV/IGS, "name.mnu", lang=eng`
 The line takes `lang=` and `timeshift=`. An IG track needs a video track beside it, except in a demux. It is muxed as a whole: a cut that would leave out a part of it is refused, and so is a split of the output.
 
+A pop-up menu that is muxed into the clip of the film can open by itself on some standalone players.
+
 Each track may have additional parameters. Track parameters do not have dashes. If a parameter's value consists of several words, it must be enclosed in quotes.
 
 Common additional parameters for any type of track:
