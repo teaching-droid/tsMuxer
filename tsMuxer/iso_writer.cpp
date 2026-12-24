@@ -1339,7 +1339,7 @@ void IsoWriter::close()
     m_tagLocationBaseAddr = m_partitionStartAddress;
     writeExtendedFileEntryDescriptor(false, 0, FileTypes::Metadata, m_metadataFileLen,
                                      m_metadataLBN - m_partitionStartAddress, 0);
-    m_tagLocationBaseAddr = m_metadataLBN;  // Don't know why. Doing just as scenarist does
+    m_tagLocationBaseAddr = m_metadataLBN;  // the tags of the metadata partition count from its start
     writeMetadata(m_metadataLBN);
 
     writeDescriptors();
@@ -1454,7 +1454,7 @@ void IsoWriter::writeDescriptors()
     m_file.seek(eofPos + ALLOC_BLOCK_SIZE - SECTOR_SIZE);
     // Per ECMA-167 / UDF 2.50 (section 2.2.3), the AVDP at sector (N - 256) is required for
     // rewritable media but optional for write-once media. We always write it here for maximum
-    // compatibility; omitting it for write-once media (as DVDFab and ImgBurn do) is acceptable.
+    // compatibility; omitting it for write-once media (as some writers do) is acceptable.
     writeAnchorVolumeDescriptor(m_partitionEndAddress + ALLOC_BLOCK_SIZE / SECTOR_SIZE);
 
     writePrimaryVolumeDescriptor();
@@ -2329,7 +2329,7 @@ void IsoWriter::guardZone(const size_t i, int64_t& zoneStart, int64_t& zoneEnd) 
 
 void IsoWriter::setLayerBreakGuard(const int afterSectors)
 {
-    // The BD-R/RE DL layer-1-start defect is ASYMMETRIC: real-hardware data (Verbatim BD-R DL, 2026-07-11)
+    // The BD-R/RE DL layer-1-start defect is ASYMMETRIC: real-hardware data
     // showed the first ~35 MB of layer 1 uncorrectable while the tail of layer 0 verified 100% clean. So put
     // the requested guard AFTER the break (layer 1, where the defect lives) and a proportional margin before
     // it (layer 0): one sixteenth of the after value, the 64:4 ratio of the original design, with a 4 MB

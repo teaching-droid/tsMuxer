@@ -2478,7 +2478,7 @@ int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Med
     {
         if (dstEnd - curPos < 7)
             THROW(ERR_SOURCE, "HEVC stream error: not enough buffer to write an access unit delimiter")
-        // ** ONE DELIMITER PER PICTURE. ** A Matroska key block can hold its parameter sets before its
+        // ** ONE DELIMITER PER PICTURE. ** A Matroska file can hold the parameter sets of a key block before its
         // own delimiter (VPS SPS PPS AUD CRA). A delimiter was written here as well, and every key picture had two: the
         // second began an access unit of the parameter sets alone. The delimiter stays here, first in the access unit
         // as a delimiter must be, and the stream's own after the parameter sets is left out (skipNal).

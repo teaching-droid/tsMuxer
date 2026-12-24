@@ -1388,7 +1388,7 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
         // delay in the listing, so nothing else moves it.
         // A later file of a join starts where the pictures of the files before it end: its cues came at their own
         // times, before that point, in the middle of the file before.
-        // In a file cut without re-encoding (ffmpeg -ss ... -c copy) the edit list of the text track skips the text
+        // In a file cut without re-encoding the edit list of the text track skips the text
         // before the cut, and the video keeps the pictures from the key picture before it: the cues came as if the file
         // were not cut, seconds late (#63). The text track starts as the sound does (textStartNs): less what its edit
         // list skips, plus the pictures the video keeps. In a file that is not cut both are 0.
@@ -1449,7 +1449,7 @@ class MovParsedSRTTrackData final : public ParsedTrackPrivData
             sampleSize = (std::min)(sampleSize, size - used);
             // A text track whose samples are all in fragments starts each sample at its decode time in its fragment
             // (its tfdt, ISO/IEC 14496-12, 8.8.12), from that of its first sample. The durations were added up instead,
-            // so one that runs past the next fragment's tfdt moved every later cue: the subtitles of an MP4Box DASH
+            // so one that runs past the next fragment's tfdt moved every later cue: the subtitles of a DASH
             // file, whose first empty sample lasts 6 s from 0.92 s, came 0.92 s late.
             // A sample ends at its duration, or where the next sample starts if that is earlier, so that a cue never
             // runs into the next one; the time an empty sample hands on to the text after it is where that text
@@ -2372,7 +2372,7 @@ void MovDemuxer::buildIndex()
                 // ** A FILE CUT OFF INSIDE ITS MDAT. ** An mdat that runs past the end of the file is read up to the
                 // end, so a chunk at or after the end, or one whose samples run past it, counted as inside it, and a
                 // download cut off in the middle was muxed with half its pictures and "Mux successful complete"
-                // (#64): ffmpeg puts all the samples of a short file in one chunk. A chunk that begins at the end or
+                // (#64): all the samples of a short file can lie in one chunk. A chunk that begins at the end or
                 // later holds nothing; a chunk whose samples run past the end is read as far as the file goes. Both
                 // end the job saying the file is cut off, from the first sample that is missing.
                 if (!m_moofFound && m_fileSize > 0 && j >= m_fileSize)
@@ -2387,7 +2387,7 @@ void MovDemuxer::buildIndex()
                 {
                     // the bytes of its samples: from the sample table (ownChunkBytes), or one size times their number
                     // where one sample is one frame of a codec read frame by frame (AC-3, E-AC-3, the mp4a sound,
-                    // MovParsedAudioTrackData), as ffmpeg writes CBR AC-3. QuickTime sound descriptions count other
+                    // MovParsedAudioTrackData), as CBR AC-3 is written. QuickTime sound descriptions count other
                     // units (IMA4, MP3 in a MOV: a size of 1, or the bytes of a packet of many samples), and a whole
                     // file of that kind was taken for one cut off.
                     const bool frames = dynamic_cast<const MovParsedAudioTrackData*>(st->converter.get()) != nullptr;

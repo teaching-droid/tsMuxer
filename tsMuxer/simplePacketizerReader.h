@@ -470,7 +470,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     // Counts the runs in [from, to) into m_padBytes and returns how many bytes of them it counted
     int64_t countPadding(const uint8_t* from, const uint8_t* to);
     // ** A TAG AT THE END IS FOUND FROM THE END. ** An APE tag that has only a footer (APEv1 always, APEv2 as Monkey's
-    // Audio writes it) begins with its items, so nothing marks its start for the forward reading: note 117 left it a
+    // Audio writes it) begins with its items, so nothing marks its start for the forward reading: it was a
     // stated limit, the bytes are held and never counted as lost. The frames-under-half rule then counted them as audio
     // that is not frames, and an MP3 of 320 KB with a 1.5 MB cover in such a tag was refused, where 2.20.0 muxed it
     // whole. The last bytes that arrived are kept so the chain of tags ending the data (ID3v1, APE footer, Lyrics3) can

@@ -6668,7 +6668,7 @@ std::vector<StreamDiscoveryData> METADemuxer::discoverStreams() const
 // A language may be written either way round: ISO 639-2 has a bibliographic code and a
 // terminological one for twenty-four languages, German being "ger" and "deu".
 //
-// Three pairs were wrong until 6 September 2026: "may" gave Persian and "per" gave Malay, the two
+// Three pairs were wrong in earlier versions: "may" gave Persian and "per" gave Malay, the two
 // being swapped, and "mol" gave "rom", which is Romany rather than Romanian.
 //
 // The last column says whether the pair is still current. Four of these codes are DEPRECATED and

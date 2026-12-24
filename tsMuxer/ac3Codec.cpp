@@ -652,7 +652,7 @@ bool AC3Codec::trueHDMajorSyncAhead(const uint8_t* p, const uint8_t* end)
 }
 
 // ** A TIMECODE BLOCK BETWEEN THE FRAMES. **
-// With their timecode option on, AC-3 encoders such as SurCode and the Dolby Media Encoder put 16 bytes in front of
+// With their timecode option on, some AC-3 encoders put 16 bytes in front of
 // every AC-3 frame, or in front of each AC-3 core and the E-AC-3 frame that follows it: 01 10, the time stamp of the
 // AC-3 standard's time stamp annex (hours, minutes, seconds and frames, the sample it refers to, a frame rate code),
 // and two more bytes. The audio is the same as without them, but the frames were expected back to back, so such a

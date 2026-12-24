@@ -4614,7 +4614,7 @@ void MatroskaMuxer::drainHeldFrames(MkvTrackInfo& track, const bool atEndOfStrea
     }
 }
 
-// The first frame of an MP3 written by LAME and its kind is a Xing or Info frame: no sound, but the stream's length
+// The first frame of an MP3 can be a Xing or Info frame: no sound, but the stream's length
 // and, in the LAME tag after it, the encoder delay and padding in samples (12 bits each). True when frame is one,
 // with delay and padding set, -1 for the delay when it has no LAME tag.
 static bool readMp3InfoFrame(const uint8_t* frame, const int size, int& delay, int& padding)

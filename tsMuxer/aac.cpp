@@ -371,7 +371,7 @@ std::string AACCodec::sbrParam(const uint8_t* config, const int size)
 
 // ** AAC THAT AN ADTS HEADER CANNOT DESCRIBE IS NOT MUXED AS IF IT COULD. ** The AAC of a Matroska or MP4 file is read
 // through ADTS headers made from its AudioSpecificConfig, and a config they cannot name was written as another one:
-// channel configuration 12, which ffmpeg writes for 7.1, as 7 (another order of the speakers), ER AAC LC as AAC Main,
+// channel configuration 12, which stands for 7.1, as 7 (another order of the speakers), ER AAC LC as AAC Main,
 // LD and ELD as SSR, frames of 960 samples timed as 1024, a rate off the table as another rate, all without a word,
 // and channel configuration 11 or 13 gave no frames at all. The LATM reader refuses the same configs (latm.cpp).
 std::string AACCodec::adtsProblem(const uint8_t* config, const int size)

@@ -17,11 +17,11 @@
 // The format is told apart by looking at the text rather than at the extension, because a .txt with
 // XML in it is a thing that happens.
 //
-//   the simple text format, which eac3to writes and MKVToolNix calls OGM:
+//   the simple text format, also known as OGM chapters:
 //       CHAPTER01=00:00:00.000
 //       CHAPTER01NAME=Opening
 //
-//   Matroska XML, which mkvextract chapters writes:
+//   Matroska XML:
 //       <Chapters><EditionEntry><ChapterAtom>
 //         <ChapterTimeStart>00:00:00.000000000</ChapterTimeStart>
 //         <ChapterDisplay><ChapterString>Opening</ChapterString>

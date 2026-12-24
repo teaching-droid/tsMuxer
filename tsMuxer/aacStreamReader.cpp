@@ -161,10 +161,10 @@ int AACStreamReader::decodeFrame(uint8_t* buff, uint8_t* end, int& skipBytes, in
 }
 
 // ** THE LAYOUT GOES INTO EVERY FRAME. ** With channel configuration 0 the layout is in a program config element, and
-// ffmpeg writes that in the first frame only. A cut, a later part of a split, and a player that starts in the middle
+// it is often in the first frame only. A cut, a later part of a split, and a player that starts in the middle
 // of the stream had no layout at all. A frame that lacks one gets the stream's (inBandPce) after its header, as a frame
 // from Matroska or MP4 always has; it ends on a byte, so what follows stays where it was against the byte. Only a
-// frame of one raw block without a CRC, which is what ffmpeg writes: the others name where their blocks begin, or are
+// frame of one raw block without a CRC, which is the common form: the others name where their blocks begin, or are
 // checked over their bytes. Not for Matroska, which keeps the layout in CodecPrivate.
 void AACStreamReader::adjustFrame(MediaPacket& avPacket)
 {
