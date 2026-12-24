@@ -7,5 +7,5 @@ This product includes software from the tsMuxeR project:
   jaminmc/tsMuxer (https://github.com/jaminmc/tsMuxer), the C++20 and Qt 6 modernisation.
 The contributors are listed in README.md.
 
-Files changed in this repository carry a line saying so. Third-party components and their licences are listed in
+Files changed in this repository carry a line saying so. Third-party components and their licenses are listed in
 THIRD-PARTY-NOTICES.txt and the licenses folder.

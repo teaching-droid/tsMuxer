@@ -197,7 +197,7 @@ jobs:
           --custom-apprun AppRun \
           --plugin qt
 
-    - name: Add the licence notices
+    - name: Add the license notices
       run: |
         # tsMuxeR's license, the notices of Qt, and for every other library linuxdeploy put in the AppImage the
         # copyright file of the Ubuntu package it came from, with the package and its version in PACKAGES.txt. A

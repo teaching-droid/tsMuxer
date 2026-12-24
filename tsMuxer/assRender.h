@@ -12,7 +12,7 @@
 
 class File;
 
-// ASS and SSA subtitles drawn with libass (https://github.com/libass/libass, ISC licence) into pictures, and those
+// ASS and SSA subtitles drawn with libass (https://github.com/libass/libass, ISC license) into pictures, and those
 // redrawn as PGS display sets as a DVD or DVB subtitle track is: styles, colours, positions, rotations and the
 // animations of the script, as libass draws them. libass is not built into tsMuxeR. It is loaded when an ASS or SSA
 // track is drawn, from a libass library beside tsmuxer.exe (Windows: libass.dll, with the libraries it needs) or

@@ -3463,8 +3463,8 @@
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3355"/>
-        <source>Project page</source>
-        <translation>Strona projektu</translation>
+        <source>Project website</source>
+        <translation>Strona internetowa projektu</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>

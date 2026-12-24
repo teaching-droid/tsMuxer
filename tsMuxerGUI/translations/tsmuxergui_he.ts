@@ -3571,8 +3571,8 @@ Build the ISO anyway?</source>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3355"/>
-        <source>Project page</source>
-        <translation>דף הפרויקט</translation>
+        <source>Project website</source>
+        <translation>אתר הפרויקט</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>

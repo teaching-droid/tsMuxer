@@ -3571,8 +3571,8 @@ ISO trotzdem erstellen?</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="3355"/>
-        <source>Project page</source>
-        <translation>Projektseite</translation>
+        <source>Project website</source>
+        <translation>Projekt-Website</translation>
     </message>
     <message>
         <location filename="../tsmuxerwindow.ui" line="2892"/>

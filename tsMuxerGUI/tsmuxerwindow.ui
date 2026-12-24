@@ -3352,7 +3352,7 @@ p, li { white-space: pre-wrap; }
         <cursorShape>PointingHandCursor</cursorShape>
        </property>
        <property name="toolTip">
-        <string>Project page</string>
+        <string>Project website</string>
        </property>
        <property name="text">
         <string notr="true"/>
