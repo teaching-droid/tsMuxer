@@ -1640,11 +1640,86 @@ std::vector<int64_t> MuxerManager::placesInFile(const AbstractDemuxer::SourceTim
     return places;
 }
 
+// ** A PAUSE THAT THE PICTURE KEPT IS NOT SAID AS CLOSED. ** A pause is noted as closed where the sound pauses with the
+// source's picture times (AbstractDemuxer::noteClosed). Where pictures are missing there, a reader that places its
+// pictures by their order count shows the next one at its own time: the sound alone closed the pause, the picture was
+// no shorter, and the lines of reportClosedPause said that both were. Gives the pauses of a track that its picture in
+// the output closed. shown: the times of the output's pictures; each picture of the source is the one at its place
+// among them, in the order they are shown. A pause is left out where the pictures around it are further apart in the
+// output than in the source without it, by half of it or more. Where the output has another number of pictures than
+// the source has times, or the clock of a file begins anew, that cannot be told, and every pause counts as closed.
+// cutEnd: the output ends at a cut. It then has the first pictures of the source only, as many as were read, and a
+// pause after them counts as closed.
+static std::vector<AbstractDemuxer::SourceTimes::Closed> closedInOutput(const AbstractDemuxer::SourceTimes& source,
+                                                                        std::vector<int64_t> shown, const bool cutEnd)
+{
+    constexpr int64_t SECOND = 1000000000;
+    constexpr int64_t NEW_FILE = AbstractDemuxer::SourceTimes::NEW_FILE;
+    constexpr int64_t ROUNDING = AbstractDemuxer::SourceTimes::ROUNDING;
+    const size_t all = shown.size();
+    std::sort(shown.begin(), shown.end());
+    shown.erase(std::unique(shown.begin(), shown.end()), shown.end());
+    const auto files = static_cast<size_t>(std::count(source.times.begin(), source.times.end(), NEW_FILE));
+    const bool firstOnly = cutEnd && shown.size() == all && shown.size() + files < source.times.size();
+    if (shown.size() + files != source.times.size() && !firstOnly)
+        return source.closed;
+    const std::vector<int64_t> played = source.withoutClosed();
+    std::vector<AbstractDemuxer::SourceTimes::Closed> result;
+    std::vector<std::pair<int64_t, int64_t>> inOrder;  // the pictures of a file as they are shown: (time, played)
+    size_t before = 0;                                 // the pictures of the files before it
+    for (size_t begin = 0; begin < source.times.size();)
+    {
+        const auto isEnd =
+            std::find(source.times.begin() + static_cast<std::ptrdiff_t>(begin), source.times.end(), NEW_FILE);
+        const auto end = static_cast<size_t>(isEnd - source.times.begin());
+        // (the pictures of this file that the output has: all of them, but for a cut end)
+        const size_t read = (std::min)(end - begin, shown.size() - (std::min)(before, shown.size()));
+        inOrder.clear();
+        bool oneClock = true;
+        int64_t latest = source.times[begin];
+        for (size_t i = begin; i < begin + read; ++i)
+        {
+            const int64_t time = source.times[i];
+            oneClock = oneClock && time >= latest - 5 * SECOND && time <= latest + 60 * SECOND;
+            latest = (std::max)(latest, time);
+            inOrder.emplace_back(time, played[i]);
+        }
+        std::sort(inOrder.begin(), inOrder.end());
+        const auto placeOf = [&inOrder](const int64_t time)
+        {
+            const auto place = std::lower_bound(inOrder.begin(), inOrder.end(), std::pair{time, INT64_MIN});
+            return static_cast<size_t>(place - inOrder.begin());
+        };
+        for (const auto& pause : source.closed)
+        {
+            if (pause.noted < begin || pause.noted > end)
+                continue;
+            // the first picture shown after it, and the last one shown before it
+            const size_t after = placeOf(pause.to - ROUNDING);
+            const size_t last = (std::min)(placeOf(pause.from + ROUNDING + 1), after);
+            bool kept = false;
+            if (oneClock && last > 0 && after < inOrder.size())
+            {
+                const int64_t inSource = inOrder[after].second - inOrder[last - 1].second;
+                const int64_t inOutput =
+                    std::llround(static_cast<double>(shown[before + after] - shown[before + last - 1]) * 1e9 /
+                                 static_cast<double>(INTERNAL_PTS_FREQ));
+                kept = 2 * (inOutput - inSource) >= pause.length;
+            }
+            if (!kept)
+                result.push_back(pause);
+        }
+        before += end - begin;
+        begin = end + 1;
+    }
+    return result;
+}
+
 // ** SUBTITLES KEEP THEIR TIMES WHERE A PAUSE IS CLOSED. ** The picture and the sound go on without the pause they
 // share, and the subtitles after it come later by its length, after one before the start of a cut as well. Said once,
 // at the first pause before the end of what is muxed, where the subtitles are from a file the picture or the sound is
 // from. Without such subtitles nothing is out of step: one line says that the output is shorter.
-void MuxerManager::reportClosedPause() const
+void MuxerManager::reportClosedPause(const std::map<int, ScanChecks::Pictures>& pictures) const
 {
     std::set<std::string> read;
     for (const StreamInfo& si : m_metaDemuxer.getStreamInfo())
@@ -1673,8 +1748,15 @@ void MuxerManager::reportClosedPause() const
     for (const StreamInfo& si : tracks)
     {
         std::vector<std::string> files;  // those of the join or the playlist
-        const auto* source = sourceTimes(si, files);
-        if (source == nullptr || source->closed.empty())
+        const auto* noted = sourceTimes(si, files);
+        if (noted == nullptr || noted->closed.empty())
+            continue;
+        // (only the pauses that the picture closed too: closedInOutput)
+        AbstractDemuxer::SourceTimes closedOnly = *noted;
+        if (const auto shown = pictures.find(si.m_streamReader->getStreamIndex()); shown != pictures.end())
+            closedOnly.closed = closedInOutput(*noted, shown->second.shown, m_cutEnd > 0);
+        const AbstractDemuxer::SourceTimes* source = &closedOnly;
+        if (source->closed.empty())
             continue;
         const std::vector<int64_t> played = source->withoutClosed();
         // how long the first file goes on before its first picture; with timeshift= the pauses are told from that
@@ -2262,7 +2344,7 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
     if (!m_chaptersPastEnd.empty())
         LTRACE(LT_WARN, 2, m_chaptersPastEnd);
     warnSubtitlesOutsideVideo(subtitleTimes, videoFrom, videoTo);
-    reportClosedPause();
+    reportClosedPause(pictures);
     if (!m_demuxMode)
         warnFrameRate(pictures);
     if (checks)

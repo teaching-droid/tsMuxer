@@ -154,7 +154,7 @@ class MuxerManager final
     static bool isMoved(const StreamInfo& si);
     static std::vector<int64_t> placesInFile(const AbstractDemuxer::SourceTimes& source, size_t begin, size_t end,
                                              const std::vector<AbstractDemuxer::SourceTimes::Closed>& pauses);
-    void reportClosedPause() const;
+    void reportClosedPause(const std::map<int, ScanChecks::Pictures>& pictures) const;
     // The value of --disc-size in bytes: a name (bd25, bd50, bd100, bd128), bytes with an optional unit, or sectors
     // of 2048 bytes with an s behind them. 0 when the text is none of these.
     static int64_t parseDiscSize(const std::string& raw);
