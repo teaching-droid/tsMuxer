@@ -505,6 +505,8 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
         {
             si.m_streamReader->applyDiscoveryData(m_discoveryData[i]);
         }
+        else if (auto* ac3 = dynamic_cast<AC3StreamReader*>(si.m_streamReader))
+            ac3->lookForTrueHD();
     }
 
     // drop-ac3-core leaves the AC-3 core out of a TrueHD track. On AC-3 or Dolby Digital Plus it did nothing, and said
@@ -521,18 +523,19 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
             LTRACE(LT_WARN, 2,
                    "Warning: split-ac3-core is used on a demux only, and is ignored for track "
                        << si.m_streamReader->getStreamIndex() << ". Add --demux to get the .thd and .ac3 files.");
-        if (!m_demuxMode && si.m_addParams.count("drop-ac3-core") && trueHD && si.m_codec != "A_MLP" &&
-            dynamic_cast<TSMuxer*>(m_mainMuxer.get()) != nullptr)
-            LTRACE(LT_WARN, 2,
-                   "Warning: drop-ac3-core is used for a Matroska output or a demux only. It is ignored for track "
-                       << si.m_streamReader->getStreamIndex()
-                       << ": a TS or a Blu-ray keeps the AC-3 core of a TrueHD track, as a player needs it.");
+        std::string kept;
+        if (!m_demuxMode && dynamic_cast<TSMuxer*>(m_mainMuxer.get()) != nullptr)
+            kept = "Warning: drop-ac3-core is used for a Matroska output or a demux only. It is ignored for track " +
+                   std::to_string(si.m_streamReader->getStreamIndex()) +
+                   ": a TS or a Blu-ray keeps the AC-3 core of a TrueHD track, as a player needs it.";
+        if (!kept.empty() && si.m_addParams.count("drop-ac3-core") && trueHD && si.m_codec != "A_MLP")
+            LTRACE(LT_WARN, 2, kept);
         // Every track that is not TrueHD is told so: only AC-3 and Dolby Digital Plus were, and DTS, AAC or LPCM
         // took the parameter without a word. With down-to-ac3 the track is not kept
         // whole, as the warning said: the core is kept alone.
         if (!si.m_addParams.count("drop-ac3-core") || trueHD || si.m_codec == "A_MLP")
             continue;
-        const auto* ac3 = dynamic_cast<AC3StreamReader*>(si.m_streamReader);
+        auto* ac3 = dynamic_cast<AC3StreamReader*>(si.m_streamReader);
         if (ac3 != nullptr && ac3->isTrueHD())
             continue;
         std::string rest;
@@ -544,9 +547,13 @@ void MuxerManager::preinitMux(const std::string& outFileName, FileFactory* fileF
             rest =
                 " It is ignored, and the track is kept whole. If the track is Dolby Digital Plus with an AC-3 core, "
                 "down-to-ac3 keeps the core alone; the E-AC-3 part cannot be played without it.";
-        LTRACE(LT_WARN, 2,
-               "Warning: drop-ac3-core applies to TrueHD only, and track " << si.m_streamReader->getStreamIndex()
-                                                                           << " is not TrueHD." << rest);
+        const std::string isNot = "Warning: drop-ac3-core applies to TrueHD only, and track " +
+                                  std::to_string(si.m_streamReader->getStreamIndex()) + " is not TrueHD." + rest;
+        // a track that begins in a later file of a join is not read yet: its reader says so once it is
+        if (ac3 != nullptr)
+            ac3->sayWhenKnown(kept, isNot);
+        else
+            LTRACE(LT_WARN, 2, isNot);
     }
 
     std::vector<size_t> order(ci.size());
@@ -3050,6 +3057,8 @@ void MuxerManager::findCutKeyPictures()
                 ci[i].read();
                 if (i < m_discoveryData.size() && m_discoveryData[i].discovered)
                     ci[i].m_streamReader->applyDiscoveryData(m_discoveryData[i]);
+                else if (auto* ac3 = dynamic_cast<AC3StreamReader*>(ci[i].m_streamReader))
+                    ac3->lookForTrueHD();
             }
             // A picture decoded after the cut is shown after it as well, and so is every one after it
             std::set<int> past;

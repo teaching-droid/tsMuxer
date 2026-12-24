@@ -7,6 +7,7 @@
 
 #include <string>
 
+#include "abstractDemuxer.h"
 #include "avCodecs.h"
 #include "avPacket.h"
 #include "pesPacket.h"
@@ -99,6 +100,11 @@ class AbstractStreamReader : public BaseAbstractStreamReader
         if (gapNs >= 0)
             addTimeGap(atNs, gapNs);
     }
+    // Where a core frame or a unit of TrueHD is that begins behind a joint (AbstractDemuxer::FramePlace), before the
+    // reader gets its data
+    virtual void addFramePlace(const AbstractDemuxer::FramePlace& place) {}
+    // So many bytes of the track are damaged, and are not given to the reader: it counts them with those it cannot use
+    virtual void addDamagedBytes(int64_t bytes) {}
     // How far PES marks moved the clock on since asked last, in internal ticks (SimplePacketizerReader): the packet
     // after such a gap waits for the other streams as after the gap of a join (METADemuxer)
     virtual int64_t takeMarkGap() { return 0; }

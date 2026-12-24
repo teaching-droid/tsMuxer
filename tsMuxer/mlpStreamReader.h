@@ -3,6 +3,9 @@
 #ifndef MLP_STREAM_READER_H_
 #define MLP_STREAM_READER_H_
 
+#include <deque>
+
+#include "abstractDemuxer.h"
 #include "avPacket.h"
 #include "mlpCodec.h"
 #include "simplePacketizerReader.h"
@@ -39,8 +42,16 @@ class MLPStreamReader : public SimplePacketizerReader, public TrueHdHeader
             addTimeGap(atNs, gapNs);
     }
 
+    void addFramePlace(const AbstractDemuxer::FramePlace& place) override
+    {
+        if (!place.core && !place.follows)
+            m_unitPlaces.push_back(place);
+    }
+
    protected:
     int64_t m_totalTHDSamples;
+    std::deque<AbstractDemuxer::FramePlace> m_unitPlaces;
+    int64_t placeUnit(const MediaPacket& avPacket, int64_t otherBytes = 0);
     int m_countRate = 0;  // the rate m_totalTHDSamples is counted at (countAtRate)
     void countAtRate();
     bool m_coreSaid = false;  // the AC-3 core left out was named once

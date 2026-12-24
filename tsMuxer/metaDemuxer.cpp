@@ -1933,7 +1933,7 @@ int64_t METADemuxer::esVideoLengthNs(const std::string& codec, const std::map<st
     std::unique_ptr<AbstractStreamReader> reader;
     try
     {
-        reader.reset(createCodec(codec, addParams, fileName, std::vector<MPLSPlayItem>(), true));
+        reader.reset(createCodec(codec, addParams, fileName, true));
     }
     catch (...)
     {
@@ -2383,16 +2383,6 @@ int METADemuxer::addPGSubStream(const string& codec, const string& _codecStreamN
     params.erase("default");
     params["srcpgpart"] = "1";
     return addStream(codec, _codecStreamName, params);
-}
-
-std::vector<MPLSPlayItem> METADemuxer::mergePlayItems(const std::vector<MPLSParser>& mplsInfoList)
-{
-    std::vector<MPLSPlayItem> result;
-    for (auto& i : mplsInfoList)
-    {
-        for (auto& j : i.m_playItems) result.push_back(j);
-    }
-    return result;
 }
 
 static double parseFpsValue(const std::string& text);
@@ -4637,7 +4627,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
         }
     }
     if (codecReader == nullptr)
-        codecReader = createCodec(codec, readerParams, fileList[0], mergePlayItems(mplsInfoList), m_quiet);
+        codecReader = createCodec(codec, readerParams, fileList[0], m_quiet);
     // The reader belongs to the stream once it is added (m_codecInfo). A line refused before that, as a track of a
     // container file without track=, left it behind.
     std::unique_ptr<AbstractStreamReader> readerGuard(codecReader);
@@ -4815,6 +4805,12 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
     }
 
     StreamInfo& streamInfo = *m_codecInfo.rbegin();
+    const bool coreAlone = addParams.count("down-to-ac3") != 0;
+    const bool unitsAlone = !coreAlone && addParams.count("drop-ac3-core") != 0 && (m_matroskaOutput || m_demuxOutput);
+    if (dataReader == &m_containerReader && codec == "A_AC3" && (coreAlone || unitsAlone))
+        if (const auto it = m_containerReader.m_demuxers.find(fileList[0]);
+            it != m_containerReader.m_demuxers.end() && it->second.m_demuxer)
+            it->second.m_demuxer->setTrueHdKept(pid, !unitsAlone, !coreAlone);
     // The track's own UID in its source, for the tags that source has about it. Its header has been read by now, and
     // asking reads nothing else. A sub-track is half of a track the output writes as one, or two of: it gets none.
     if ((dataReader == &m_containerReader || dataReader == &m_shiftedSubReader) && pid > 0 &&
@@ -6489,8 +6485,7 @@ std::vector<StreamDiscoveryData> METADemuxer::discoverStreams() const
                 std::unique_ptr<AbstractStreamReader> tmpReader;
                 try
                 {
-                    tmpReader.reset(
-                        createCodec(si.m_codec, si.m_addParams, si.m_streamName, std::vector<MPLSPlayItem>(), true));
+                    tmpReader.reset(createCodec(si.m_codec, si.m_addParams, si.m_streamName, true));
                 }
                 catch (...)
                 {
@@ -6613,8 +6608,7 @@ std::vector<StreamDiscoveryData> METADemuxer::discoverStreams() const
                 std::unique_ptr<AbstractStreamReader> tmpReader;
                 try
                 {
-                    tmpReader.reset(
-                        createCodec(si.m_codec, si.m_addParams, si.m_streamName, std::vector<MPLSPlayItem>(), true));
+                    tmpReader.reset(createCodec(si.m_codec, si.m_addParams, si.m_streamName, true));
                 }
                 catch (...)
                 {
@@ -8178,8 +8172,7 @@ static bool sameExistingFile(const std::string& a, const std::string& b)
 }
 
 AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const map<string, string>& addParams,
-                                               const std::string& codecStreamName, const vector<MPLSPlayItem>& mplsInfo,
-                                               const bool quiet)
+                                               const std::string& codecStreamName, const bool quiet)
 {
     AbstractStreamReader* rez = nullptr;
     // A parameter of the line that is refused below ends the function by an exception, after the reader was made: it
@@ -8592,9 +8585,6 @@ AbstractStreamReader* METADemuxer::createCodec(const string& codecName, const ma
     if (itr != addParams.end())
         pipParams.scaleIndex = pipScaleFromStr(itr->second);
     rez->setPipParams(pipParams);
-
-    if (!mplsInfo.empty() && dynamic_cast<SimplePacketizerReader*>(rez))
-        dynamic_cast<SimplePacketizerReader*>(rez)->setMPLSInfo(mplsInfo);
 
     freeOnThrow.given = true;
     return rez;
@@ -9281,6 +9271,18 @@ static bool awaitsForm(AbstractStreamReader* reader)
     return false;
 }
 
+// The gaps a join puts in the times of the AC-3 track that is merged in, where the units of the TrueHD are placed too
+void StreamInfo::giveCoreGaps(TrueHDAC3MergeReader* mergeReader, AbstractReader* ac3Reader) const
+{
+    auto* trueHd = dynamic_cast<ContainerToReaderWrapper*>(m_dataReader);
+    auto* core = dynamic_cast<ContainerToReaderWrapper*>(ac3Reader);
+    if (trueHd == nullptr || core == nullptr || !trueHd->placesTrueHd(m_readerID))
+        return;
+    for (const auto& [atNs, gapNs] : core->takeTimeGaps(m_mergeAc3ReaderId)) mergeReader->addCoreGap(atNs, gapNs);
+    for (const AbstractDemuxer::TimeJump& jump : core->takeTimeJumps(m_mergeAc3ReaderId))
+        mergeReader->addCoreGap(jump.atNs, jump.gapNs);
+}
+
 int StreamInfo::read()
 {
     int readRez = 0;
@@ -9310,6 +9312,7 @@ int StreamInfo::read()
                     return ac3Rez;
                 if (ac3Data != nullptr)
                     ac3Data += mergeReader->getTmpBufferSize();
+                giveCoreGaps(mergeReader, r);
                 mergeReader->setAc3SideData(ac3Data, ac3Cnt);
                 // Nothing read and no more promised is the end as well, or this would ask for ever.
                 if (ac3Rez == BufferedFileReader::DATA_EOF || ac3Cnt == 0)
@@ -9345,6 +9348,7 @@ int StreamInfo::read()
                 // of pad garbage plus a truncated tail
                 if (ac3Data != nullptr)
                     ac3Data += mergeReader->getTmpBufferSize();
+                giveCoreGaps(mergeReader, r);
                 mergeReader->setAc3SideData(ac3Data, ac3Cnt);
                 // The reader must be able to tell "none buffered yet" from "there will never be
                 // any more", because a core frame that is due waits for one. With merge-ac3-file
@@ -9381,6 +9385,13 @@ int StreamInfo::read()
                 // a PES mark is no gap: where it moves the clock, the reader says so (takeMarkGap)
                 if (jump.gapNs != AbstractDemuxer::PES_MARK && jump.gapNs != AbstractDemuxer::HOLE_MARK)
                     m_joinGaps.push_back(llround(static_cast<double>(jump.gapNs) * INTERNAL_PTS_FREQ / 1e9));
+            }
+            m_streamReader->addDamagedBytes(wrapper->takeDamagedBytes(m_readerID));
+            for (const AbstractDemuxer::FramePlace& place : wrapper->takeFramePlaces(m_readerID))
+            {
+                m_streamReader->addFramePlace(place);
+                if (place.waitNs > 0)
+                    m_joinGaps.push_back(llround(static_cast<double>(place.waitNs) * INTERNAL_PTS_FREQ / 1e9));
             }
             // where a later file of a join of transport streams or Matroska files begins in the track's data, as
             // onJoinedFileStart says it for a join of elementary streams
@@ -9904,6 +9915,27 @@ std::vector<AbstractDemuxer::TimeJump> ContainerToReaderWrapper::takeTimeJumps(c
     return ri.m_demuxerData.m_demuxer->takeTimeJumps(ri.m_pid);
 }
 
+bool ContainerToReaderWrapper::placesTrueHd(const uint32_t readerID) const
+{
+    const auto it = m_readerInfo.find(readerID);
+    return it != m_readerInfo.end() && it->second.m_demuxerData.m_demuxer->placesTrueHd();
+}
+
+int64_t ContainerToReaderWrapper::takeDamagedBytes(const uint32_t readerID)
+{
+    const auto it = m_readerInfo.find(readerID);
+    return it == m_readerInfo.end() ? 0 : it->second.m_demuxerData.m_demuxer->takeDamagedBytes(it->second.m_pid);
+}
+
+std::vector<AbstractDemuxer::FramePlace> ContainerToReaderWrapper::takeFramePlaces(const uint32_t readerID)
+{
+    const auto it = m_readerInfo.find(readerID);
+    if (it == m_readerInfo.end())
+        return {};
+    const ReaderInfo& ri = it->second;
+    return ri.m_demuxerData.m_demuxer->takeFramePlaces(ri.m_pid);
+}
+
 std::vector<std::pair<int64_t, int64_t>> ContainerToReaderWrapper::takeTimeGaps(const uint32_t readerID)
 {
     const auto it = m_readerInfo.find(readerID);
@@ -9992,6 +10024,10 @@ bool ContainerToReaderWrapper::openStream(int readerID, const char* streamName, 
         }
         else
             THROW(ERR_UNSUPPORTER_CONTAINER_FORMAT, "Unsupported container format: " << streamName)
+        if (m_rawSound)
+            demuxer->setRawSound();
+        if (m_owner.matroskaOutput())
+            demuxer->setLongestStep(10 * 90000);
         demuxer->setFileIterator(m_demuxers[streamName].m_iterator);
         demuxer->setOtherSound([this, demuxer](const AbstractDemuxer::HoleAsked& hole)
                                { return soundElsewhere(demuxer, hole); });

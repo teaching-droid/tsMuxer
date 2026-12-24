@@ -4,6 +4,7 @@
 
 #include <fs/systemlog.h>
 
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -198,10 +199,47 @@ void TrueHDAC3MergeReader::fillDelayedFromQueue()
     m_delayedAc3Packet.payloadSize = static_cast<int>(front.data.size());
 }
 
+// The time of a core frame and of these seconds, as m_demuxedTHDTimeForAc3 counts it. A core frame is due when the
+// lossless audio sent since the last one has PLAYED for as long as one core frame plays. Counting samples compared two
+// clocks: a 96 or 192 kHz TrueHD unit holds 80 or 160 samples, so the 1,536 of a 48 kHz core frame were reached two or
+// four times too soon, every core frame went out in the first half or quarter of the title and none after. Each side
+// is scaled by the other's rate, so with equal rates the decisions are exactly the ones the sample count made.
+int64_t TrueHDAC3MergeReader::coreFrameTime() const
+{
+    return static_cast<int64_t>(m_ac3SamplesPerSyncFrame) * (sampleRate > 0 ? sampleRate : 1);
+}
+
+int64_t TrueHDAC3MergeReader::coreTimeOf(const double seconds) const
+{
+    const double thdRate = sampleRate > 0 ? sampleRate : 1;
+    return llround(seconds * thdRate * (m_ac3CoreSampleRate > 0 ? m_ac3CoreSampleRate : thdRate));
+}
+
+// The gap in front of the core frame that is to go out next: the frame waits until the TrueHD has reached its time
+void TrueHDAC3MergeReader::takeCoreGaps()
+{
+    const double half = m_ac3CoreSampleRate > 0 ? 0.5e9 * m_ac3SamplesPerSyncFrame / m_ac3CoreSampleRate : 0.0;
+    for (; !m_coreGaps.empty() && static_cast<double>(m_nextAc3Time - m_coreStart) * 1e9 / INTERNAL_PTS_FREQ + half >=
+                                      static_cast<double>(m_coreGaps.front().first);
+         m_coreGaps.pop_front())
+    {
+        const double seconds = static_cast<double>(m_coreGaps.front().second) / 1e9;
+        m_nextAc3Time += llround(seconds * INTERNAL_PTS_FREQ);
+        m_demuxedTHDTimeForAc3 -= coreTimeOf(seconds);
+    }
+    if (m_demuxedTHDTimeForAc3 >= 0 || m_ac3SamplesPerSyncFrame <= 0)
+        return;
+    m_demuxedTHDTimeForAc3 += coreFrameTime();
+    m_thdDemuxWaitAc3 = false;
+}
+
 int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
 {
     while (true)
     {
+        if (m_thdDemuxWaitAc3 && !m_coreGaps.empty())
+            takeCoreGaps();
+
         // Priority 1: Return pending AC3 packet if waiting for it
         if (m_thdDemuxWaitAc3 && !m_delayedAc3Buffer.isEmpty())
         {
@@ -285,11 +323,37 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
             fillDelayedFromQueue();
 
         // Read next TrueHD packet
-        const int rez = SimplePacketizerReader::readPacket(avPacket);
-        countAtRate();  // a later file of a join at another rate (MLPStreamReader::countAtRate)
-        if (rez != 0)
-            return rez;
-        checkCoreRate(m_ac3CoreSampleRate);
+        if (m_waitingUnitData.empty())
+        {
+            const int rez = SimplePacketizerReader::readPacket(avPacket);
+            countAtRate();  // a later file of a join at another rate (MLPStreamReader::countAtRate)
+            if (rez != 0)
+                return rez;
+            checkCoreRate(m_ac3CoreSampleRate);
+            // behind a joint: the core frames of the time in front of the unit go first
+            if (!m_unitPlaces.empty() && avPacket.payloadSize > 0)
+                if (const int64_t left = placeUnit(avPacket, m_ac3BytesConsumed); left > 0 && sampleRate > 0)
+                {
+                    const double seconds = static_cast<double>(left) / sampleRate;
+                    if (m_coreDelayLeft > 0)
+                        m_coreDelayLeft -= llround(seconds * INTERNAL_PTS_FREQ);
+                    else
+                        m_demuxedTHDTimeForAc3 += coreTimeOf(seconds);
+                    m_waitingUnit = avPacket;
+                    m_waitingUnitData.assign(avPacket.payload, avPacket.payload + avPacket.payloadSize);
+                    continue;
+                }
+        }
+        else if (m_coreDelayLeft <= 0 && coreIsDue())
+            continue;
+        else
+        {
+            m_immediateAc3Buffer.clear();
+            m_immediateAc3Buffer.append(m_waitingUnitData.data(), m_waitingUnitData.size());
+            m_waitingUnitData.clear();
+            avPacket = m_waitingUnit;
+            avPacket.payload = m_immediateAc3Buffer.data();
+        }
 
         if (sampleRate)
             avPacket.decodeTime = avPacket.presentTime = samplesToInternal(m_totalTHDSamples, sampleRate);
@@ -303,16 +367,8 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
                 m_thdDemuxWaitAc3 = true;
             return 0;
         }
-        // A core frame is due when the lossless audio sent since the last one has PLAYED for as long
-        // as one core frame plays. Counting samples compared two clocks: a 96 or 192 kHz TrueHD unit
-        // holds 80 or 160 samples, so the 1,536 of a 48 kHz core frame were reached two or four times
-        // too soon, every core frame went out in the first half or quarter of the title and none
-        // after. Each side is scaled by the other's rate, so with equal rates the decisions are
-        // exactly the ones the sample count made.
-        const int64_t thdRate = sampleRate > 0 ? sampleRate : 1;
-        const int64_t coreRate = m_ac3CoreSampleRate > 0 ? m_ac3CoreSampleRate : thdRate;
-        m_demuxedTHDTimeForAc3 += static_cast<int64_t>(samplesPerUnit) * coreRate;
-        const int64_t coreFrameTime = static_cast<int64_t>(m_ac3SamplesPerSyncFrame) * thdRate;
+        m_demuxedTHDTimeForAc3 += static_cast<int64_t>(samplesPerUnit) *
+                                  (m_ac3CoreSampleRate > 0 ? m_ac3CoreSampleRate : (sampleRate > 0 ? sampleRate : 1));
         // Trigger AC3 wait when we have enough TrueHD samples and AC3 frames available.
         // A frame held in the delayed buffer counts as available. Priority 4 above keeps exactly
         // one frame back OUT of the queue, so at the end of the stream the queue is empty
@@ -333,14 +389,19 @@ int TrueHDAC3MergeReader::readPacket(MediaPacket& avPacket)
         // wait is that none is coming, and that is the AC-3 side's own end of data: with
         // merge-ac3-file the core can end while most of the lossless track remains, so asking the
         // LOSSLESS stream instead threw part way through a short core run rather than warning.
-        if (m_ac3SamplesPerSyncFrame > 0 && m_demuxedTHDTimeForAc3 >= coreFrameTime &&
-            (!m_ac3FrameQueue.empty() || !m_delayedAc3Buffer.isEmpty() || !m_ac3SideEof))
-        {
-            m_demuxedTHDTimeForAc3 -= coreFrameTime;
-            m_thdDemuxWaitAc3 = true;
-        }
+        coreIsDue();
         return 0;
     }
+}
+
+bool TrueHDAC3MergeReader::coreIsDue()
+{
+    if (m_ac3SamplesPerSyncFrame <= 0 || m_demuxedTHDTimeForAc3 < coreFrameTime() ||
+        (m_ac3FrameQueue.empty() && m_delayedAc3Buffer.isEmpty() && m_ac3SideEof))
+        return false;
+    m_demuxedTHDTimeForAc3 -= coreFrameTime();
+    m_thdDemuxWaitAc3 = true;
+    return true;
 }
 
 int TrueHDAC3MergeReader::flushPacket(MediaPacket& avPacket)

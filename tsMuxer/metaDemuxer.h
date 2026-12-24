@@ -19,6 +19,8 @@
 
 // META file demuxer
 
+class TrueHDAC3MergeReader;
+
 struct StreamInfo
 {
     AbstractReader* m_dataReader;
@@ -52,6 +54,7 @@ struct StreamInfo
     }
 
     int read();
+    void giveCoreGaps(TrueHDAC3MergeReader* mergeReader, AbstractReader* ac3Reader) const;
 
     int m_mergeAc3ReaderId;
     AbstractReader* m_mergeAc3DataReader;
@@ -188,6 +191,12 @@ class ContainerToReaderWrapper final : public AbstractReader
     // The gaps the demuxer found in the stream's times (see AbstractDemuxer::takeTimeGaps).
     std::vector<std::pair<int64_t, int64_t>> takeTimeGaps(uint32_t readerID);
     std::vector<AbstractDemuxer::TimeJump> takeTimeJumps(uint32_t readerID);
+    std::vector<AbstractDemuxer::FramePlace> takeFramePlaces(uint32_t readerID);
+    int64_t takeDamagedBytes(uint32_t readerID);
+    [[nodiscard]] bool placesTrueHd(uint32_t readerID) const;
+    // The sound goes to files of its own (AbstractDemuxer::setRawSound), for the demuxers made from here on
+    void setRawSound(const bool raw) { m_rawSound = raw; }
+    bool m_rawSound = false;
     std::vector<int64_t> takeJoinStarts(uint32_t readerID);
     // The text subtitles the next one follows at once (see AbstractDemuxer::takeTouchingCues).
     std::vector<int64_t> takeTouchingCues(uint32_t readerID);
@@ -311,8 +320,13 @@ class METADemuxer final : public AbstractDemuxer
     // The output is Matroska (1) or WebM (2), known before the meta is read: a subtitle of a Matroska source is then
     // copied in its own form (MatroskaCopyStreamReader) instead of being converted.
     void setMatroskaOutput(const int kind) { m_matroskaOutput = kind; }
+    [[nodiscard]] bool matroskaOutput() const { return m_matroskaOutput != 0; }
     // The output is a demux: ASS, SSA and WebVTT subtitles kept as text are written in their own form
-    void setDemuxOutput(const bool demux) { m_demuxOutput = demux; }
+    void setDemuxOutput(const bool demux)
+    {
+        m_demuxOutput = demux;
+        m_containerReader.setRawSound(demux);
+    }
     [[nodiscard]] bool demuxOutput() const { return m_demuxOutput; }
     // --cut-end, on the clock of the packets; 0: none
     void setCutEnd(const int64_t value) { m_cutEnd = value; }
@@ -348,7 +362,7 @@ class METADemuxer final : public AbstractDemuxer
         m_keepEditions = other.m_keepEditions;
         m_playlistClipsPlayed = other.m_playlistClipsPlayed;
         m_matroskaOutput = other.m_matroskaOutput;
-        m_demuxOutput = other.m_demuxOutput;
+        setDemuxOutput(other.m_demuxOutput);
         m_cutEnd = other.m_cutEnd;
         // the same lines become the same streams: a made layer in the mux and none in a pass before it gave "the
         // meta file gave other tracks", and --cut-start lost the key picture before the cut
@@ -500,8 +514,7 @@ class METADemuxer final : public AbstractDemuxer
     // at a file and throws it away, so anything said there is said a second time by the real pass.
     static AbstractStreamReader* createCodec(const std::string& codecName,
                                              const std::map<std::string, std::string>& addParams,
-                                             const std::string& codecStreamName,
-                                             const std::vector<MPLSPlayItem>& mplsInfo, bool quiet = false);
+                                             const std::string& codecStreamName, bool quiet = false);
     inline void updateReport(bool checkTime);
     void lineBack();
     // wholeTrack: the data is all the track holds (the probe read the file to its end)
@@ -535,7 +548,6 @@ class METADemuxer final : public AbstractDemuxer
     int addPGSubStream(const std::string& codec, const std::string& _codecStreamName,
                        const std::map<std::string, std::string>& addParams, const MPLSStreamInfo* subStream);
     static void addTrack(std::vector<CheckStreamRez>& rez, CheckStreamRez trackRez);
-    static std::vector<MPLSPlayItem> mergePlayItems(const std::vector<MPLSParser>& mplsInfoList);
 };
 
 #endif

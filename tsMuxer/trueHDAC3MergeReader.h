@@ -54,6 +54,12 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     // less that of the TrueHD track, in their Matroska file
     void setCoreStart(int64_t start);
 
+    // A gap in the times of the AC-3 track, in ns from its first frame
+    void addCoreGap(const int64_t atNs, const int64_t gapNs)
+    {
+        if (gapNs > 0)
+            m_coreGaps.emplace_back(atNs, gapNs);
+    }
     void setAc3SideData(const uint8_t* data, uint32_t len);
     void setAc3SideEof() { m_ac3SideEof = true; }
     [[nodiscard]] bool ac3SideEof() const { return m_ac3SideEof; }
@@ -77,6 +83,15 @@ class TrueHDAC3MergeReader final : public MLPStreamReader
     void fillDelayedFromQueue();
     void reportCoreCoverage();
     void checkCoreRate(int coreRate);
+    bool coreIsDue();
+    void takeCoreGaps();
+    [[nodiscard]] int64_t coreFrameTime() const;
+    [[nodiscard]] int64_t coreTimeOf(double seconds) const;
+
+    std::deque<std::pair<int64_t, int64_t>> m_coreGaps;  // addCoreGap
+    // a unit behind a gap, which waits for the core frames of the time in front of it
+    MediaPacket m_waitingUnit;
+    std::vector<uint8_t> m_waitingUnitData;
 
     int m_mergeAc3Pid;
     bool m_useNewStyleAudioPES;

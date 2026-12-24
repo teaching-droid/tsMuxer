@@ -105,6 +105,39 @@ void AC3StreamReader::applyDiscoveryData(const StreamDiscoveryData& data)
         m_needTrueHDProbe = true;
 }
 
+void AC3StreamReader::lookForTrueHD()
+{
+    m_lookLeft = 1 << 20;  // a TrueHD track has a major sync at least eight times a second
+    if (m_buffer != nullptr)
+        lookInBlock();
+}
+
+void AC3StreamReader::lookInBlock()
+{
+    if (m_lookLeft <= 0 || m_true_hd_mode || m_needTrueHDProbe)
+        return;
+    m_lookLeft -= m_bufEnd - m_buffer;
+    findTrueHDMajorSync();
+    m_needTrueHDProbe = m_true_hd_mode;  // found: the track is then read as one the probe knew (probeTrueHD)
+    m_true_hd_mode = false;
+    if (m_needTrueHDProbe || m_lookLeft <= 0)
+        sayKnown(m_needTrueHDProbe);
+}
+
+void AC3StreamReader::sayWhenKnown(const std::string& isTrueHD, const std::string& isNot)
+{
+    m_toSay = {isTrueHD, isNot};
+    if (m_true_hd_mode || m_needTrueHDProbe || m_lookLeft <= 0)
+        sayKnown(m_true_hd_mode || m_needTrueHDProbe);
+}
+
+void AC3StreamReader::sayKnown(const bool isTrueHD)
+{
+    if (const std::string& text = isTrueHD ? m_toSay.first : m_toSay.second; !text.empty())
+        LTRACE(LT_WARN, 2, text);
+    m_toSay = {};
+}
+
 // Establish TrueHD mode on THIS reader, the same way the Blu-ray path does inside getTSDescriptor.
 //
 // TrueHD detection at ac3Codec.cpp is gated on test mode, which is only ever on while probing, so a
@@ -787,63 +820,6 @@ int AC3StreamReader::flushPacket(MediaPacket& avPacket)
     return rez;
 }
 
-void AC3StreamReader::startCoreMpls()
-{
-    if (m_coreMplsStarted)
-        return;
-    m_coreMplsStarted = true;
-    if (!m_mplsInfo.empty())
-    {
-        m_coreMplsIndex = 0;
-        m_coreLastMplsTime = (m_mplsInfo[0].OUT_time - m_mplsInfo[0].IN_time) * (INTERNAL_PTS_FREQ / 45000.0);
-    }
-}
-
-// Of a TrueHD track of which the AC-3 core alone is taken (down-to-ac3): the demuxer places the packets of such a track
-// by its TrueHD units, whose clips end closer to the picture than the core's do. At each seamless join the core is set
-// against the times of the playlist, with what the joins before left over; the frames that makes, more than half of
-// one, are left out. Units come here as packets of no data; a core frame's time is added at the last unit behind it.
-bool AC3StreamReader::overlapsJoin()
-{
-    if (!m_true_hd_mode || !m_downconvertToAC3)
-        return false;
-    const double added = getFrameDuration();
-    if (m_coreTimeLeftOut && added > 0)
-    {
-        m_curPts -= added;
-        m_coreTimeLeftOut = false;
-        return false;
-    }
-    startCoreMpls();
-    const auto frame = static_cast<double>(m_frameDuration);
-    if (!m_frameIsCore || m_coreMplsIndex < 0 || frame <= 0)
-        return false;
-    const double begins = m_curPts - added;  // of this core frame
-    static constexpr double eps = INTERNAL_PTS_FREQ / 45000.0 / 2.0;
-    if (begins >= m_coreLastMplsTime - eps && m_coreMplsIndex < static_cast<int>(m_mplsInfo.size()) - 1)
-    {
-        m_coreMplsIndex++;
-        // the sound of a clip cut to the part played is cut by the demuxer (TSDemuxer::keptInPart)
-        if (m_mplsInfo[m_coreMplsIndex].connection_condition == 5 && !m_mplsInfo[m_coreMplsIndex].part.isCut() &&
-            !m_mplsInfo[m_coreMplsIndex - 1].part.isCut())
-            m_coreMplsOffset += begins - m_coreLastMplsTime;
-        m_coreLastMplsTime += (m_mplsInfo[m_coreMplsIndex].OUT_time - m_mplsInfo[m_coreMplsIndex].IN_time) *
-                              (INTERNAL_PTS_FREQ / 45000.0);
-    }
-    if (m_coreMplsOffset <= frame / 2.0)
-        return false;
-    m_coreMplsOffset -= frame;
-    if (added <= 0)
-    {
-        m_coreTimeLeftOut = true;
-        LTRACE(LT_INFO, 2,
-               getCodecInfo().displayName
-                   << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
-                   << floatToTime((begins - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',') << ". Remove frame.");
-    }
-    return true;
-}
-
 // A gap a join puts in the times of the track (addTimeGap). TrueHD with its AC-3 core stamps its core frames and its
 // access units from clocks of their own (readPacketTHD), which the gap of the base class did not reach: the join said
 // that the sound of a later file starts after a gap, and its core and its TrueHD still followed on from the sound
@@ -859,50 +835,40 @@ void AC3StreamReader::addTimeGap(const int64_t atNs, const int64_t gapNs)
 // Core frames are passed on in the order the source has them. A held-back core frame, released by a count of TrueHD
 // samples, was never active: the count was back at 0 after every TrueHD unit and nothing was ever held, so that code
 // is gone.
-// ** THE CORE OF TRUEHD LEAVES OUT ITS OVERLAP AT A SEAMLESS JOIN, AS OTHER SOUND DOES. ** At a seamless join
-// (connection_condition 5) of a playlist the sound of the clip before can run on past the end of its play item by up
-// to one frame. The demuxer leaves out the frames past the end (TSDemuxer::keepJoinSound); of TrueHD with its AC-3 core
-// it goes by the units, and its core frames were all kept and timed one after another, so
-// the core moved later against the picture at each such join. The access units keep their own times, which follow
-// the picture. At the first core frame after such a join the core clock is set against them: the core frames it is
-// ahead by, more than half of one, are left out (the frame across the end of the clip before is kept).
-bool AC3StreamReader::coreOverlapped()
+// ** THE CORE AND THE UNITS EACH COME WHERE THE DEMUXER PLACED THEM. ** In a join of transport streams and in a
+// playlist the demuxer places the core frames and the units behind each joint (TrueHdParts), the two on clocks of their
+// own. Of down-to-ac3 the base class times the core: it takes the gaps in front of it, and no place is kept (nothing
+// would take it out again).
+void AC3StreamReader::addFramePlace(const AbstractDemuxer::FramePlace& place)
 {
-    startCoreMpls();
-    if (m_coreMplsIndex < 0 || m_frameDuration <= 0)
-        return false;
-    const double frame = static_cast<double>(m_frameDuration);
-    if (m_coreJoinPending)
+    if (!m_downconvertToAC3)
+        (place.core ? m_corePlaces : m_unitPlaces).push_back(place);
+    if (!place.core || place.gapNs <= 0)
+        return;
+    if (place.toNs == place.gapNs)  // at the start of the track
+        SimplePacketizerReader::addTimeGap(0, place.gapNs);
+    else
+        SimplePacketizerReader::addTimeJump(place.atByte, place.toNs, place.toNs - place.gapNs, place.gapNs);
+}
+
+// The time of the core frame or the unit that begins at this byte, in ns, where the demuxer tells it: -1 where it goes
+// on from the one before. ** NOT WHERE THE READER LEFT OUT NONE. ** Behind lost data the reader can step over good
+// frames before it finds the next one, a joint among them. The first one found behind a joint took the place of the one
+// at the joint, and the sound came early to the next joint by those left out. The first one the demuxer knows too now
+// takes its own place, but none before laterThan.
+int64_t AC3StreamReader::takePlace(std::deque<AbstractDemuxer::FramePlace>& places, const int64_t at, bool& leftOut,
+                                   const int64_t laterThan)
+{
+    int64_t to = -1;
+    for (; !places.empty() && at >= places.front().atByte; places.pop_front())
     {
-        // the first core frame of the clip after a seamless join: how far the core is ahead of the access units
-        m_coreJoinPending = false;
-        if (mlp.sampleRate)
-            m_coreMplsOffset = static_cast<double>(m_nextAc3Time) -
-                               static_cast<double>(samplesToInternal(m_totalTHDSamples, mlp.sampleRate));
+        const AbstractDemuxer::FramePlace& place = places.front();
+        const bool own = at == place.atByte;
+        if (!place.follows || (own && leftOut && place.toNs > (std::max)(to, laterThan)))
+            to = place.toNs;
+        leftOut = !own;
     }
-    if (m_coreMplsOffset > frame / 2.0)
-    {
-        m_coreMplsOffset -= frame;
-        LTRACE(LT_INFO, 2,
-               getCodecInfo().displayName
-                   << " stream (track " << m_streamIndex << "): overlapped AC-3 core frame detected at position "
-                   << floatToTime(static_cast<double>(m_nextAc3Time - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                   << ". Remove frame.");
-        return true;
-    }
-    const double end = static_cast<double>(m_nextAc3Time) + frame;
-    static constexpr double eps = INTERNAL_PTS_FREQ / 45000.0 / 2.0;
-    if (end >= m_coreLastMplsTime - eps && m_coreMplsIndex < static_cast<int>(m_mplsInfo.size()) - 1)
-    {
-        m_coreMplsIndex++;
-        // as in overlapsJoin: the sound of a clip cut to the part played has no frame to remove at the join
-        if (m_mplsInfo[m_coreMplsIndex].connection_condition == 5 && !m_mplsInfo[m_coreMplsIndex].part.isCut() &&
-            !m_mplsInfo[m_coreMplsIndex - 1].part.isCut())
-            m_coreJoinPending = true;
-        m_coreLastMplsTime += (m_mplsInfo[m_coreMplsIndex].OUT_time - m_mplsInfo[m_coreMplsIndex].IN_time) *
-                              (INTERNAL_PTS_FREQ / 45000.0);
-    }
-    return false;
+    return to;
 }
 
 int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
@@ -931,6 +897,7 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
         // frame whatever the grouping. A disc that delivers one core frame at a time is unaffected:
         // there, every core frame already satisfied the old test as well.
         const bool isAc3Packet = m_frameIsCore;
+        const int64_t at = m_readBytes - (m_bufEnd - avPacket.payload);  // where it begins in the data given
 
         if (isAc3Packet)
         {
@@ -941,8 +908,11 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
                 m_nextAc3Time += llround(static_cast<double>(m_coreGaps.front().second) * INTERNAL_PTS_FREQ / 1e9);
                 m_coreGaps.erase(m_coreGaps.begin());
             }
-            if (coreOverlapped())
-                continue;  // a core frame of the clip before a seamless join that lies past its end: left out
+            if (const int64_t to = takePlace(
+                    m_corePlaces, at, m_coreLeftOut,
+                    llround((static_cast<double>(m_nextAc3Time) + m_frameDuration / 2.0) * 1e9 / INTERNAL_PTS_FREQ));
+                to != -1)
+                m_nextAc3Time = llround(static_cast<double>(to) * INTERNAL_PTS_FREQ / 1e9);
             avPacket.decodeTime = avPacket.presentTime = m_nextAc3Time;
             if (m_firstCoreNs < 0)
                 m_firstCoreNs = llround(static_cast<double>(m_nextAc3Time) * 1e9 / INTERNAL_PTS_FREQ);
@@ -959,6 +929,16 @@ int AC3StreamReader::readPacketTHD(MediaPacket& avPacket)
                 m_totalTHDSamples += llround(static_cast<double>(m_unitGaps.front().second) * mlp.sampleRate / 1e9);
                 m_unitGaps.erase(m_unitGaps.begin());
             }
+            while (!mlp.sampleRate && !m_unitPlaces.empty() && m_unitPlaces.front().follows &&
+                   at >= m_unitPlaces.front().atByte)
+                m_unitPlaces.pop_front();
+            if (mlp.sampleRate)
+                if (const int64_t to =
+                        takePlace(m_unitPlaces, at, m_unitsLeftOut,
+                                  llround((static_cast<double>(m_totalTHDSamples) + mlp.samplesPerUnit / 2.0) * 1e9 /
+                                          mlp.sampleRate));
+                    to != -1)
+                    m_totalTHDSamples = llround(static_cast<double>(to) * mlp.sampleRate / 1e9);
             // thg packet
             // The plain TrueHD reader and the merge reader had the same overflow after two and a half hours at
             // 192 kHz; the conversion is shared now. A rate of 0 means no major sync was decoded yet.
@@ -999,6 +979,10 @@ void AC3StreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const boo
     {
         SimplePacketizerReader::setBuffer(data, dataLen, lastBlock);
         m_cutTagsPending = lastBlock;  // readPacket
+        if (dataLen > 0)
+            lookInBlock();
+        if (lastBlock)
+            sayKnown(m_true_hd_mode || m_needTrueHDProbe);
         return;
     }
     std::vector<uint8_t>& out = m_packed.out();

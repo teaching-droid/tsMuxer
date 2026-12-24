@@ -41,7 +41,8 @@ class SimplePacketizerReader : public AbstractStreamReader
     /// they are consumed. This is the denominator the loss report needs: "of the N read". It is
     /// NOT getProcessedSize(), which counts what got through and therefore omits anything skipped
     /// on purpose, a trailing tag above all.
-    [[nodiscard]] int64_t getReadSize() const { return m_readBytes; }
+    [[nodiscard]] int64_t getReadSize() const { return m_readBytes + m_damagedBytes; }
+    void addDamagedBytes(const int64_t bytes) override { m_damagedBytes += bytes; }
     virtual CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
                                        int containerStreamIndex);
 
@@ -73,7 +74,6 @@ class SimplePacketizerReader : public AbstractStreamReader
     // The same for the TrueHD alone of a track that carries an AC-3 core
     [[nodiscard]] virtual int64_t losslessStartGapNs() const { return startGapNs(); }
     void addTimeJump(int64_t atByte, int64_t toNs, int64_t atNs, int64_t gapNs) override;
-    void setMPLSInfo(const std::vector<MPLSPlayItem>& mplsInfo) { m_mplsInfo = mplsInfo; }
 
     // split point can be on any frame
     virtual bool isIFrame(MediaPacket* packet) { return true; }
@@ -106,10 +106,6 @@ class SimplePacketizerReader : public AbstractStreamReader
     // whose description needs more than that frame reads ahead in it; the others give getStreamInfo().
     virtual std::string getStreamInfoAt(const uint8_t* frame, const uint8_t* end) { return getStreamInfo(); }
     virtual void setTestMode(bool value) {}
-    // Whether the frame just read lies past the end of its clip at a seamless join of a playlist and is left out. The
-    // demuxer leaves out such frames (TSDemuxer::keepJoinSound), but where it cannot tell them apart: the AC-3 core
-    // alone of a TrueHD track (AC3StreamReader).
-    virtual bool overlapsJoin() { return false; }
 
     /// Called by probeStream() after a successful checkStream() to let each
     /// codec fill codec-specific fields in the discovery data.  Override in
@@ -190,6 +186,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     int64_t m_processedBytes;
     int64_t m_lostBytes;
     int64_t m_readBytes;  // see getReadSize(), summed in setBuffer
+    int64_t m_damagedBytes = 0;  // of the track, and not handed on to the reader (addDamagedBytes)
     bool m_everSynced;    // a frame of this codec has been found at least once
     const CodecInfo* m_sentCodec = nullptr;  // getCodecInfo() as the last frame sent left it
     // Past the last byte of a metadata tag run that the recogniser WALKED AND VERIFIED at the
@@ -379,7 +376,6 @@ class SimplePacketizerReader : public AbstractStreamReader
 
     int m_containerDataType;
     int m_containerStreamIndex;
-    std::vector<MPLSPlayItem> m_mplsInfo;
 
    public:
     // For the end of the job, beside getLostSize: what the frames found carry (with what a frame skips), what the tags
@@ -392,9 +388,10 @@ class SimplePacketizerReader : public AbstractStreamReader
     [[nodiscard]] int64_t getTagBytes() const;
     [[nodiscard]] int64_t getSyncChanges() const { return m_syncChanges; }
     // The padding the frame search stepped over, runs of zeros or 0xFF of PAD_RUN_MIN bytes or more (countPadding)
-    [[nodiscard]] int64_t getPadBytes() const { return m_padBytes; }
-    // The part of getLostSize that is such padding (m_lostPadBytes), at most all of it
-    [[nodiscard]] int64_t getLostPadBytes() const { return (std::min)(m_lostPadBytes, getLostSize()); }
+    // and the damaged data that was not handed on to it (addDamagedBytes), as neither tells the codec
+    [[nodiscard]] int64_t getPadBytes() const { return m_padBytes + m_damagedBytes; }
+    // The part of getLostSize that is one of the two (m_lostPadBytes, m_damagedBytes), at most all of it
+    [[nodiscard]] int64_t getLostPadBytes() const { return (std::min)(m_lostPadBytes + m_damagedBytes, getLostSize()); }
     // The part of getLostSize that is frames left out at the end (m_lostFrameBytes), at most all of it but the padding.
     // Their bytes inside the chain of tags ending the data are not in getLostSize, so they are not in it either.
     [[nodiscard]] int64_t getLostFrameBytes() const

@@ -274,6 +274,18 @@ void MLPStreamReader::countAtRate()
     m_countRate = sampleRate;
 }
 
+// The unit read begins behind a joint: it comes where the demuxer placed it. Returns the samples left out in front of
+// it. otherBytes: those counted as read that are not of the TrueHD track.
+int64_t MLPStreamReader::placeUnit(const MediaPacket& avPacket, const int64_t otherBytes)
+{
+    const int64_t before = m_totalTHDSamples;
+    const int64_t at = m_readBytes - otherBytes - (m_bufEnd - avPacket.payload);
+    for (; !m_unitPlaces.empty() && at >= m_unitPlaces.front().atByte; m_unitPlaces.pop_front())
+        if (sampleRate > 0)
+            m_totalTHDSamples = llround(static_cast<double>(m_unitPlaces.front().toNs) * sampleRate / 1e9);
+    return m_totalTHDSamples - before;
+}
+
 int MLPStreamReader::readPacket(MediaPacket& avPacket)
 {
     while (true)
@@ -309,6 +321,7 @@ int MLPStreamReader::readPacket(MediaPacket& avPacket)
             m_totalTHDSamples += llround(static_cast<double>(m_thdGaps.front().second) * sampleRate / 1e9);
             m_thdGaps.erase(m_thdGaps.begin());
         }
+        placeUnit(avPacket);
         // thg packet
         // sampleRate stays 0 until a major sync decodes; a stream that never produces one
         // must not divide by it.

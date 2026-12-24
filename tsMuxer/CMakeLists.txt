@@ -72,6 +72,7 @@ add_executable (tsmuxer
   mlpCodec.cpp
   mlpStreamReader.cpp
   trueHDAC3MergeReader.cpp
+  trueHdParts.cpp
   movDemuxer.cpp
   mp3Codec.cpp
   mp4Esds.cpp

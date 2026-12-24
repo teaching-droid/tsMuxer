@@ -42,6 +42,11 @@ class TrueHdHeader
     // that of the last major sync it decoded). 0 where no unit begins there, -1 where the walk cannot tell.
     int64_t walkUnit(const uint8_t* buffer, const uint8_t* end, uint8_t known, bool trusted);
 
+    // The length of a unit at buffer (TRUEHD_FULL_HEADER_SIZE bytes of it held) where no major sync was read yet: one
+    // whose minor sync fits a count of substreams and that a frame follows. 0 where none begins there, -1 where the
+    // bytes end before the frame behind it.
+    static int64_t unitBeforeSync(const uint8_t* buffer, const uint8_t* end);
+
     // Duration of one unit in INTERNAL_PTS_FREQ ticks, 0 while the sample rate is not known.
     [[nodiscard]] uint64_t unitDuration() const;
 

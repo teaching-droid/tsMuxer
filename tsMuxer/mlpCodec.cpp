@@ -174,6 +174,36 @@ bool TrueHdHeader::checkMinorSyncParity(const uint8_t* unit, uint8_t* end) const
     return ((parity ^ (parity >> 4)) & 0x0F) == 0x0F;
 }
 
+// ** BEFORE THE FIRST MAJOR SYNC A UNIT IS NOT KNOWN BY ITS LENGTH ALONE. ** Almost any two bytes give a length: after
+// lost data, or at a start inside a unit, chains of false units were taken, up to 15 s long, over the major syncs
+// that came. A unit is one there whose minor sync fits a count of substreams (1 to 4) and that a frame follows: an
+// AC-3 frame, a major sync, or a unit whose minor sync fits the same count.
+int64_t TrueHdHeader::unitBeforeSync(const uint8_t* const buffer, const uint8_t* const end)
+{
+    const int len = unitLength(buffer);
+    if (len < 8)
+        return 0;
+    const bool held = end - buffer >= len + TRUEHD_FULL_HEADER_SIZE;
+    bool cut = false;  // a count fits, and the bytes end before the frame behind the unit
+    for (uint8_t count = 1; count <= 4; ++count)
+    {
+        TrueHdHeader check;
+        check.substreamCount = count;
+        if (!check.checkMinorSyncParity(buffer, const_cast<uint8_t*>(end)))
+            continue;
+        if (!held)
+        {
+            cut = true;
+            continue;
+        }
+        const uint8_t* const next = buffer + len;
+        if ((next[0] == 0x0B && next[1] == 0x77) || (next[4] == 0xF8 && next[5] == 0x72 && next[6] == 0x6F) ||
+            check.checkMinorSyncParity(next, const_cast<uint8_t*>(end)))
+            return len;
+    }
+    return cut ? -1 : 0;
+}
+
 // ** A WALK OVER THE UNITS TAKES THE SUBSTREAMS FROM THE MAJOR SYNCS IT PASSES. ** The parity of a minor sync covers
 // the header of each substream, so it holds only with the count of the major sync in front of it. The walk checks a
 // minor sync with the count of the last major sync it passed, and before the first one with the count the reader

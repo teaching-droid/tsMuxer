@@ -292,6 +292,29 @@ class AbstractDemuxer
     [[nodiscard]] virtual int64_t heldTail(int pid) const { return 0; }
     // Whether a hole of that track's picture times waits for the sound around it to be read, which can be long
     [[nodiscard]] virtual bool holeWaits(int pid) const { return false; }
+    // Where a core frame or a unit of a TrueHD track is that begins at a joint of a join or a playlist (TrueHdParts),
+    // in ns on the clock of the track's reader. The core and the units have a clock of their own each.
+    struct FramePlace
+    {
+        int64_t atByte = 0;  // where it begins, in the data handed on for the track
+        int64_t toNs = 0;
+        int64_t gapNs = 0;   // the gap in front of it
+        int64_t waitNs = 0;  // the time in front of it for which the track has no data at all
+        bool core = false;
+        bool follows = false;  // it goes on from the one before: for a reader that left out some in front of it
+    };
+    virtual std::vector<FramePlace> takeFramePlaces(int pid) { return {}; }
+    // The bytes of the track that are in no frame, and are not handed on, since asked last
+    virtual int64_t takeDamagedBytes(int pid) { return 0; }
+    // Whether TrueHD is placed so
+    [[nodiscard]] virtual bool placesTrueHd() const { return false; }
+    // The sound of the job goes to files of its own, which hold no gaps
+    virtual void setRawSound() {}
+    // The longest step from one picture to the next the output takes, in 90 kHz ticks: a longer hole in the times of
+    // the pictures is closed, where no data is missing (MPEGStreamReader::keepHole)
+    virtual void setLongestStep(int64_t ticks) {}
+    // What the output keeps of a TrueHD track: its AC-3 core, its units
+    virtual void setTrueHdKept(int pid, bool core, bool units) {}
     // The track of the picture the PES marks of the sound of pid are set against (PES_MARK_PICTURE_LOSS); -1 for none
     virtual int pictureTrackOf(int pid) { return -1; }
     // The time of the source the PES marks of the sound of pid are counted from, in 90 kHz ticks; -1 for none

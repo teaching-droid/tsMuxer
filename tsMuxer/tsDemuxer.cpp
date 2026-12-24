@@ -326,7 +326,7 @@ TSDemuxer::TSDemuxer(const BufferedReaderManager& readManager, const char* strea
     m_videoStepOfJoin = false;
     m_videoShownStep = ShownStep();
     m_firstCall = true;
-    m_prevFileLen = 0;
+    m_prevFileLen = m_trueHdLen = m_trueHdLess = m_trueHdStep = 0;
     m_curFileNum = 0;
     m_soundParts.clear();
     m_soundFirst.clear();
@@ -2679,6 +2679,13 @@ void TSDemuxer::countSplitPacket(uint8_t* data, const uint8_t* const end, const 
 // shown before the last ones of a file are decoded in the next file: the times of both are then taken as they are.
 void TSDemuxer::endJoinFile()
 {
+    for (auto& [pid, video] : m_joinVideoOfPid)
+    {
+        if (const int64_t less = video.line.finish(); less > 0 && !video.lineTail.times.empty())
+            video.lineTail.times.back() -= less;
+        closeHolesBySound(pid, video.line);
+    }
+    for (auto& [pid, sound] : m_joinSound) sound.pauses.clear();
     if (m_joinVideoPid == -2)
     {
         m_joinVideoPid = joinVideoPid();  // decided by the first file, for the whole join
@@ -2689,6 +2696,7 @@ void TSDemuxer::endJoinFile()
     const auto own = m_joinVideoOfPid.find(m_joinLaidPid);
     const bool byOwn = m_joinLaidPid >= 0 && own != m_joinVideoOfPid.end() && own->second.fileDts.first != -1;
     std::pair<int64_t, int64_t> fileDts = byOwn ? own->second.fileDts : m_joinFileDts;
+    const int64_t lastRead = fileDts.second;
     // the step of the first file, as its own times give it, is the step of the join after each later file
     if (m_curFileNum == m_joinFirstFile)
     {
@@ -2778,6 +2786,9 @@ void TSDemuxer::endJoinFile()
     const bool known = fileDts.first != -1 && (m_curFileNum > m_joinFirstFile || firstPicture != -1);
     if (known && m_curFileNum == m_joinFirstFile)
         m_joinBase = fileDts.first - firstPicture;
+    const auto lined = m_joinVideoOfPid.find(byOwn ? own->first : m_firstVideoPid);
+    if (known && m_joinBaseKnown)
+        startTrueHdTracks(fileDts.first);
     // ** A FIRST FILE WITHOUT PICTURE OR SOUND DOES NOT LAY THE JOIN. ** Empty files at the start were stepped over,
     // and the first file with data laid the timeline of the join. A first file with data but with neither a picture
     // nor sound handed on (the subtitles of a recording alone) laid nothing, and the join lost its timeline there: a
@@ -2818,7 +2829,8 @@ void TSDemuxer::endJoinFile()
     videoLossBefore.swap(m_videoLoss);
     m_programPicture.clear();
     m_programVideoPid.clear();
-    m_gapVideoPrev = -1;
+    m_gapVideoPrev = m_gapVideoShown = -1;
+    m_videoJumpOn = {-1, -1};
     memset(m_joinDrop, 0, sizeof(m_joinDrop));
     m_joinSkip.clear();
     m_joinSkipTime.clear();
@@ -2941,6 +2953,43 @@ void TSDemuxer::endJoinFile()
     const bool countParts = countKnown && shown.decodeTimes && static_cast<double>(step) < 1.5 * picture &&
                             static_cast<double>(clockDelta(countStart, countEnd)) > 0.75 * picture;
     const bool counted = countKnown || (laidType == StreamType::VIDEO_H266 && (nextStart & JOIN_NOT_INSIDE) != 0);
+    // What the lead of the decoding times of this file and that of the next one differ by, for a file of another lead
+    // (below). tail, end and pictureStep: the last times shown of this file, its last decoding time and its step;
+    // noHole: the places this file leaves out are not asked (a video whose pictures are counted)
+    const auto leadChange = [&](const ShownTail* tail, const int64_t end, const int64_t pictureStep,
+                                const bool noHole) -> int64_t
+    {
+        if (m_joinVideoStart != -1 && nextShown != -1 && firstPicture != -1)
+        {
+            int64_t leadHere = clockDelta(firstPicture, fileDts.first);
+            bool atEnd = false;
+            const int kind = nextStart & JOIN_KIND;
+            int64_t latest = INT64_MIN;
+            bool leftOut = true;  // places before the latest time shown of this file are left out (or not known)
+            if (const int64_t hole = noHole ? INT64_MIN : shownHole(tail, end, static_cast<int>((std::min)(shown.count, int64_t{INT32_MAX})),
+                                               shown.decodeTimes, pictureStep, kind != JOIN_ON ? &latest : nullptr,
+                                               kind == JOIN_IDR_HELD);
+                hole != INT64_MIN && (kind != JOIN_ON ? latest : hole - pictureStep) <= MOST_LEAD)
+            {
+                leadHere = kind != JOIN_ON ? latest : hole - pictureStep;
+                atEnd = true;
+                if (kind != JOIN_ON)
+                    leftOut = hole - pictureStep < latest;
+            }
+            const int64_t leadNext = clockDelta(nextShown, m_joinVideoStart);
+            // (a next file of a few pictures that begins with an I picture other than an IDR picture, where this
+            // file leaves places out before its latest time shown or the next file holds fewer than 8 pictures: the
+            // pictures shown before it, which its first time shown is taken from, can come in the file after it; it
+            // goes on by its decoding times)
+            const bool fewAtStart = kind == JOIN_INTRA && (nextStart & JOIN_FEW) != 0 &&
+                                    (leftOut || (nextStart & JOIN_SHORT) != 0) &&
+                                    nextJoinFile(nextFile + 1) < m_joinFiles.size();
+            if (!fewAtStart && (atEnd || (leadHere >= 0 && leadHere <= MOST_LEAD)) && leadNext >= 0 &&
+                leadNext <= MOST_LEAD)
+                return leadHere - leadNext;
+        }
+        return 0;
+    };
     const int64_t baseIn = m_joinBase;
     bool bySound = false;  // the joint is laid by the sound
     // the pictures refuse the base of the sound (onFreePlace)
@@ -3003,36 +3052,10 @@ void TSDemuxer::endJoinFile()
         // H.265 from IDR and BLA pictures, and from CRA pictures after a cut). Such a file is laid there.
         if (countKnown)
             m_joinBase += clockDelta(countEnd, fileDts.second) - step - clockDelta(countStart, m_joinVideoStart);
-        else if (!clockWentBack && m_joinVideoStart != -1 && nextShown != -1 && firstPicture != -1)
+        else if (!clockWentBack)
         {
-            int64_t leadHere = clockDelta(firstPicture, fileDts.first);
-            bool atEnd = false;
-            const int kind = nextStart & JOIN_KIND;
-            int64_t latest = INT64_MIN;
-            bool leftOut = true;  // places before the latest time shown of this file are left out (or not known)
-            if (const int64_t hole = counted ? INT64_MIN
-                                             : shownHole(byOwn ? own->first : m_firstVideoPid, fileDts.second,
-                                                         static_cast<int>((std::min)(shown.count, int64_t{INT32_MAX})),
-                                                         shown.decodeTimes, step, kind != JOIN_ON ? &latest : nullptr,
-                                                         kind == JOIN_IDR_HELD);
-                hole != INT64_MIN && (kind != JOIN_ON ? latest : hole - step) <= MOST_LEAD)
-            {
-                leadHere = kind != JOIN_ON ? latest : hole - step;
-                atEnd = true;
-                if (kind != JOIN_ON)
-                    leftOut = hole - step < latest;
-            }
-            const int64_t leadNext = clockDelta(nextShown, m_joinVideoStart);
-            // (a next file of a few pictures that begins with an I picture other than an IDR picture, where this
-            // file leaves places out before its latest time shown or the next file holds fewer than 8 pictures: the
-            // pictures shown before it, which its first time shown is taken from, can come in the file after it; it
-            // goes on by its decoding times)
-            const bool fewAtStart = kind == JOIN_INTRA && (nextStart & JOIN_FEW) != 0 &&
-                                    (leftOut || (nextStart & JOIN_SHORT) != 0) &&
-                                    nextJoinFile(nextFile + 1) < m_joinFiles.size();
-            if (!fewAtStart && (atEnd || (leadHere >= 0 && leadHere <= MOST_LEAD)) && leadNext >= 0 &&
-                leadNext <= MOST_LEAD)
-                m_joinBase += leadHere - leadNext;
+            const auto tail = m_joinShownTail.find(byOwn ? own->first : m_firstVideoPid);
+            m_joinBase += leadChange(tail != m_joinShownTail.end() ? &tail->second : nullptr, fileDts.second, step, counted);
         }
         // ** AND THE SOUND LAYS IT WHERE THE PICTURES AGREE. ** The rules above can lay a split recording a picture
         // or more off (an open group of pictures cut near its start, a short file, decoding times left out). The base
@@ -3114,6 +3137,26 @@ void TSDemuxer::endJoinFile()
         if (m_joinVideoStart != -1 && fileDts.first != -1)
             tailShift = m_joinBase - baseBefore - (m_joinVideoStart - fileDts.first);
     }
+    // ** TRUEHD GOES WITH THE PICTURE AS THE OUTPUT HAS IT. ** Where the clock jumps inside a file, or one of its times
+    // is a damaged one, the span of the file by its times is not that of its pictures, which follow on from each other.
+    // TrueHD is laid by the times of the pictures on their line (PictureLine) then: the next file begins after its last
+    // picture. Where none jumps it is laid as the join is.
+    m_trueHdRunsOn = m_joinOneClock;
+    if (known && m_joinBaseKnown && lined != m_joinVideoOfPid.end() && (lined->second.line.jumps() || m_trueHdStep > 0))
+    {
+        const PictureLine& line = lined->second.line;
+        const int64_t less = lastRead - fileDts.second;  // (a time shown was taken for the last decoding time)
+        const int64_t last = line.top() - (less <= 90000 ? less : (std::max)(shown.lead(), int64_t{0}));
+        // (the second time of the first file was a damaged one: the step of the join is none)
+        if (line.step() > 0 && (step <= 0 || step > 4 * line.step()))
+            m_trueHdStep = line.step();
+        const int64_t ownStep = m_trueHdStep > 0 ? m_trueHdStep : step;
+        int64_t base = baseIn - m_trueHdLess + last - fileDts.first;
+        const int64_t on = clockDelta(m_joinVideoStart, last + line.shift());
+        m_trueHdRunsOn = m_joinVideoStart != -1 && on > ownStep / 2 && on < ownStep + ownStep / 2;
+        base += m_trueHdRunsOn ? on : ownStep + leadChange(&lined->second.lineTail, last, ownStep, counted && lined->first == laidPid);
+        m_trueHdLess = m_joinBase - base;
+    }
     // ** THE SUBTITLES OF THE NEXT FILE ON THE CLOCK OF THIS ONE. ** Where a recording was split into files inside a
     // group of pictures, the next file begins with pictures shown before the last ones of this file. Its subtitles
     // were timed from its own lowest picture time, after this file's length up to its last picture: they came later
@@ -3167,6 +3210,9 @@ void TSDemuxer::endJoinFile()
         m_videoLoss.swap(videoLossBefore);
         keepSoundPart();
     }
+    // (and the holes the picture closed are not part of its time)
+    if (lined != m_joinVideoOfPid.end())
+        m_trueHdLess += lined->second.line.closedHoles();
     m_joinFileDts = {-1, -1};
     m_videoShownStep = ShownStep();  // learnt anew in each file
     for (auto& [pid, video] : m_joinVideoOfPid)
@@ -3175,6 +3221,8 @@ void TSDemuxer::endJoinFile()
         video.clock = ClockRun();
         video.shown = ShownStep();
         video.pictures = video.pictures.nextFile();
+        video.line = PictureLine();
+        video.lineTail = ShownTail();
     }
     m_joinLastPtsOfProgram.clear();
     // the times shown of this file on the timeline of the join, where its place there is known (onFreePlace)
@@ -3208,6 +3256,17 @@ void TSDemuxer::endJoinFile()
         else
             m_joinShownTail.clear();  // the next file is on a clock of its own
     }
+}
+
+void TSDemuxer::noteShown(ShownTail& tail, const int64_t pts, const bool hasDts)
+{
+    if (tail.times.size() == ShownTail::SIZE)
+    {
+        tail.times.erase(tail.times.begin());
+        tail.dropped = true;
+    }
+    tail.times.push_back(pts);
+    tail.lastDts = hasDts;
 }
 
 // Whether the first picture shown of the next file (nextShown) is the first one the files read on one clock so far
@@ -3253,22 +3312,21 @@ bool TSDemuxer::shownRunsOn(const int pid, const int64_t nextShown, const int64_
 // INT64_MIN where the times are not on whole steps of the pictures. Where the last PES carries no decoding time, the
 // last one is taken as the times shown give it at most (byDts: and as the decoding times read give it): each picture
 // is decoded a step after the one before, and not after it is shown (of the last count PES, those of the file).
-int64_t TSDemuxer::shownHole(const int pid, const int64_t end, const int count, const bool byDts, const int64_t step,
-                             int64_t* latest, const bool held) const
+int64_t TSDemuxer::shownHole(const ShownTail* tail, const int64_t end, const int count, const bool byDts,
+                             const int64_t step, int64_t* latest, const bool held) const
 {
-    const auto tail = m_joinShownTail.find(pid);
-    if (end == -1 || step <= 0 || count <= 0 || tail == m_joinShownTail.end() || tail->second.times.size() < 2)
+    if (end == -1 || step <= 0 || count <= 0 || tail == nullptr || tail->times.size() < 2)
         return INT64_MIN;
     // (on the clock of the end, across a wrap)
-    const std::vector<int64_t>& read = tail->second.times;
+    const std::vector<int64_t>& read = tail->times;
     int64_t last = INT64_MAX;
     // (of a file of a few PES, the PES before it as well, as carried on from the file before: its own times bound
     // its last decoding time too loosely, a lead of the stream at most)
     static constexpr int FEW_PES = 8;
     for (size_t k = 0; k < read.size() && (count < FEW_PES || k < static_cast<size_t>(count)); ++k)
         last = (std::min)(last, clockDelta(read[read.size() - 1 - k], end) + static_cast<int64_t>(k) * step);
-    if (byDts || tail->second.lastDts)
-        last = tail->second.lastDts ? 0 : (std::min)(last, int64_t{0});
+    if (byDts || tail->lastDts)
+        last = tail->lastDts ? 0 : (std::min)(last, int64_t{0});
     std::vector<int64_t> times;
     times.reserve(read.size());
     for (const int64_t t : read) times.push_back(clockDelta(t, end));
@@ -3547,6 +3605,11 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
     // nothing, and nothing of it is the rest of a PES handed on
     sound.pesDeclared = pesPayload;
     sound.pesRead = 0;
+    // ** TRUEHD IS PLACED BY ITSELF. ** Its frames and units are taken one by one (TrueHdParts), and none of its PES is
+    // left out here. What is noted of it below has its say in where the later files are laid (endJoinFile).
+    const bool trueHd = type == StreamType::AUDIO_TRUE_HD;
+    if (trueHd)
+        placeTrueHdInJoin(pid, pts);
     if (sound.firstPts == -1)
     {
         if (m_curFileNum > m_joinFirstFile && sound.lastPes != -1 && m_joinVideoStart != -1 && m_joinBaseKnown)
@@ -3667,6 +3730,8 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             }
             if (due + within < sound.end)
             {
+                if (trueHd)
+                    return true;
                 sound.pesDeclared = 0;
                 return false;
             }
@@ -3677,11 +3742,14 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             if (sound.step > 0 && gap > within)
             {
                 sound.shift = 0;
-                m_joinGaps[pid].emplace_back((sound.end - sound.origin) * 100000 / 9, gap * 100000 / 9);
-                LTRACE(LT_INFO, 2,
-                       "The sound of track " << pid << " in file " << m_curFileNum + 1 << " of the join starts "
-                                             << (gap + 45) / 90 << " ms after the sound before it ends: it starts "
-                                             << "after a gap, with its picture.");
+                if (!trueHd)
+                {
+                    m_joinGaps[pid].emplace_back((sound.end - sound.origin) * 100000 / 9, gap * 100000 / 9);
+                    LTRACE(LT_INFO, 2,
+                           "The sound of track " << pid << " in file " << m_curFileNum + 1 << " of the join starts "
+                                                 << (gap + 45) / 90 << " ms after the sound before it ends: it starts "
+                                                 << "after a gap, with its picture.");
+                }
             }
             sound.onTimeline = m_joinBase - videoStart + sound.shift;
         }
@@ -3694,7 +3762,7 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
     // ends on the timeline of the join: the reader of the track counts from the first frame of the file that has its
     // first sound, and from the start of each later file, where the joint put it (onTimeline).
     int64_t end = 0;
-    if (const int64_t pause = soundPause(pid, pts, end); pause > 0)
+    if (const int64_t pause = soundPause(pid, pts, end, trueHd); pause > 0)
     {
         if (sound.origin != -1 && sound.onTimeline == INT64_MIN)
             THROW(ERR_SOURCE, "Track " << pid << " in file " << m_curFileNum + 1 << " of the join has no data for "
@@ -3702,8 +3770,16 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                                        << " ms while the picture goes on, and where its sound after that comes "
                                           "cannot be told: a file of the join before it has no picture to put its "
                                           "sound against. Mux the files of the join one by one.")
-        const int64_t at = sound.origin == -1 ? end - sound.firstPts : end + sound.onTimeline - sound.origin;
-        m_joinGaps[pid].emplace_back(at * 100000 / 9, pause * 100000 / 9);
+        int64_t at = sound.origin == -1 ? end - sound.firstPts : end + sound.onTimeline - sound.origin;
+        if (trueHd)
+        {
+            TrueHdTrack& track = trueHdTrack(pid);
+            at = track.clock == -1 ? onJoinLine(end, m_linePictures) - onJoinLine(sound.firstPts, track.firstRead)
+                                   : clockDelta(onJoinLine(end, m_linePictures), track.clock) + track.offset;
+            track.parts.pause(pause);
+        }
+        else
+            m_joinGaps[pid].emplace_back(at * 100000 / 9, pause * 100000 / 9);
         LTRACE(LT_INFO, 2,
                "Track " << pid << " in file " << m_curFileNum + 1 << " of the join has no data from "
                         << floatToTime(static_cast<double>(at) / 90000.0) << " for " << (pause + 45) / 90
@@ -3712,6 +3788,7 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
     // the PES of one time are one frame, as a DTS-HD frame and its extension
     if (pts != sound.prevPts)
     {
+        sound.pauses.note(pts);
         if (sound.prevPts != -1 && pts > sound.prevPts && (sound.step <= 0 || pts - sound.prevPts < sound.step))
         {
             sound.step = pts - sound.prevPts;
@@ -3736,6 +3813,286 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
     if (sound.lastPts == -1 || pts > sound.lastPts)
         sound.lastPts = pts;
     return true;
+}
+
+TSDemuxer::TrueHdTrack& TSDemuxer::trueHdTrack(const int pid)
+{
+    const auto [track, isNew] = m_trueHd.try_emplace(pid, TrueHdTrack{TrueHdParts(pid, m_rawSound)});
+    if (const auto kept = m_trueHdKept.find(pid); isNew && kept != m_trueHdKept.end())
+        track->second.parts.setKept(kept->second.first, kept->second.second);
+    return track->second;
+}
+
+// How often the clock of a video track went on elsewhere, as the stream says
+int64_t TSDemuxer::clockStarts(const int pid) const
+{
+    const auto of = [this](const int p)
+    {
+        const auto d = m_discontinuityOfPid.find(p);
+        return d != m_discontinuityOfPid.end() ? static_cast<int64_t>(d->second) : 0;
+    };
+    return of(pid) + (m_pmt.pcr_pid != pid ? of(m_pmt.pcr_pid) : 0);
+}
+
+int64_t TSDemuxer::takePicture(PictureLine& line, const int pid, const int64_t dts, const int64_t pts,
+                               const bool hasDts)
+{
+    const int64_t starts = clockStarts(pid);
+    const auto [seen, isNew] = m_clockStartsSeen.try_emplace(pid, starts);
+    const bool anew = !isNew && seen->second != starts;
+    seen->second = starts;
+    const int64_t onLine = line.take(dts, pts, hasDts, anew, ++m_linePictures);
+    // (the times of the pictures after a loss are told to the reader: noteVideoLoss)
+    if (const auto loss = m_videoLoss.find(pid); loss != m_videoLoss.end() && loss->second.follow != -1)
+        line.keepLast();
+    return onLine;
+}
+
+PictureLine* TSDemuxer::lineOf(const int pid)
+{
+    if (!isJoinOfFiles())
+        return pid == m_firstVideoPid ? &m_pictureLine : nullptr;
+    const auto video = m_joinVideoOfPid.find(pid);
+    return video != m_joinVideoOfPid.end() ? &video->second.line : nullptr;
+}
+
+void TSDemuxer::closeHole(const int pid, const int64_t from, const int64_t to, const int64_t length, const bool clean)
+{
+    if (PictureLine* const line = lineOf(pid); line != nullptr)
+        line->closeHole(from, to, length, clean);
+}
+
+// The line of the video the file being read is laid by; nullptr: no picture of it yet
+const PictureLine* TSDemuxer::joinLine() const
+{
+    auto video = m_joinVideoOfPid.find(m_joinLaidPid);
+    if (m_joinLaidPid < 0 || video == m_joinVideoOfPid.end() || video->second.fileDts.first == -1)
+        video = m_joinVideoOfPid.find(m_firstVideoPid);
+    return video != m_joinVideoOfPid.end() ? &video->second.line : nullptr;
+}
+
+// A time of TrueHD in the file being read as the pictures beside it are on their line: where the clock jumps inside a
+// file of a join, the pictures follow on from the last one before the jump.
+int64_t TSDemuxer::onJoinLine(const int64_t pts, const int64_t read) const
+{
+    const PictureLine* const line = joinLine();
+    return line != nullptr ? line->place(pts, read, clockDelta) : pts;
+}
+
+void TSDemuxer::SoundPauses::note(const int64_t pts)
+{
+    static constexpr size_t MOST = 4096;
+    static constexpr int64_t LEAST = 4500;  // the steps of PES of a few frames each are not alike
+    const int64_t on = pts - last;
+    if (last != -1 && step > 0 && on > (std::max)(step + step / 2, LEAST) && list.size() < MOST)
+        list.emplace_back(last, pts);
+    if (last != -1 && on > 0 && (step <= 0 || on < step))
+        step = on;
+    last = pts;
+}
+
+void TSDemuxer::SoundPauses::clear()
+{
+    list.clear();
+    last = -1;
+}
+
+int64_t TSDemuxer::SoundPauses::missingIn(const int64_t from, const int64_t to) const
+{
+    for (const auto& pause : list)
+    {
+        const int64_t start = (std::max)(clockDelta(pause.first, from), int64_t{0});
+        const int64_t end = (std::min)(clockDelta(pause.second, from), clockDelta(to, from));
+        if (2 * (end - start) >= clockDelta(to, from))
+            return clockDelta(pause.second, pause.first) - step;
+    }
+    return 0;
+}
+
+// ** A PICTURE THAT IS NOT IN THE OUTPUT CLOSES NOTHING. ** Without it the other sounds follow on from each other over
+// a hole in which they pause too. TrueHD goes on without a gap there where every sound of the file pauses, and by no
+// more than what is missing of each of them.
+void TSDemuxer::closeHolesBySound(const int pid, PictureLine& line) const
+{
+    if (pid >= 0 && pid < 8192 && m_acceptedPidCache[pid])
+        return;
+    line.closeHolesBy(
+        [this](const int64_t from, const int64_t to)
+        {
+            int64_t least = INT64_MAX;
+            const auto add = [&](const SoundPauses& pauses)
+            {
+                if (pauses.last != -1)
+                    least = (std::min)(least, pauses.missingIn(from, to));
+            };
+            if (isJoinOfFiles())
+                for (const auto& [soundPid, sound] : m_joinSound) add(sound.pauses);
+            else
+                for (const auto& [soundPid, track] : m_trueHd) add(track.pauses);
+            return least == INT64_MAX ? 0 : least;
+        });
+}
+
+// The file of a join that ends is known by its picture (fileFirst: its first decoding time): where the TrueHD tracks
+// that begin in it start on the line of the pictures, by the time their reader starts at
+void TSDemuxer::startTrueHdTracks(const int64_t fileFirst)
+{
+    const PictureLine* const line = joinLine();
+    for (auto& [pid, track] : m_trueHd)
+    {
+        const auto sound = m_joinSound.find(pid);
+        if (track.origin != TrueHdParts::NO_TIME || track.file != static_cast<int64_t>(m_curFileNum) ||
+            sound == m_joinSound.end())
+            continue;
+        const auto start = m_firstPtsTime.find(pid);
+        const int64_t first = start != m_firstPtsTime.end() ? start->second : sound->second.firstPts;
+        track.origin = clockDelta(onJoinLine(first, track.firstRead), fileFirst) + m_joinBase - m_trueHdLess;
+        if (line != nullptr)
+            track.origin -= line->closedHoles(first, track.firstRead, clockDelta);
+    }
+}
+
+// Where the picture the file being read begins with is from the start of the track. A damaged time makes the files
+// before look longer by a period of the clock: it is taken in the period that is nearest to the end of the track.
+void TSDemuxer::setOffset(TrueHdTrack& track, const int64_t offset)
+{
+    const int64_t gap = offset - track.parts.endTicks();
+    track.offset = offset - (gap - clockDelta(gap, 0));
+}
+
+// The first time shown of the clip being read; -1: not known
+int64_t TSDemuxer::firstPictureOfClip() const
+{
+    int64_t shown = -1;
+    if (m_curFileNum < m_joinFiles.size() && m_firstVideoPid != -1)
+        if (const std::string name = unquoteStr(m_joinFiles[m_curFileNum]); !isStreamFile(name))
+            (void)fileVideoStart(name, m_firstVideoPid, nullptr, &shown);
+    return shown == -1 && m_curFileNum < m_clipTimes.size() ? m_clipTimes[m_curFileNum].first : shown;
+}
+
+// A clip of a playlist that is cut ends: where a track that begins in it starts on the timeline, by its first picture
+void TSDemuxer::endTrueHdClip()
+{
+    for (auto& [pid, track] : m_trueHd)
+        if (track.begins)
+        {
+            int64_t picture = m_firstVideoPTS;
+            if (picture == -1 && m_curFileNum < m_clipTimes.size())
+                picture = m_clipTimes[m_curFileNum].first;
+            const auto first = m_firstPtsTime.find(pid);
+            track.start =
+                m_trueHdLen + (picture != -1 && first != m_firstPtsTime.end() ? clockDelta(first->second, picture) : 0);
+            track.begins = false;
+        }
+}
+
+// How much later TrueHD goes on after the clip, whose length is this by the times of its first and last picture. That
+// can be far off where one of the two is damaged or the clock jumps between them.
+int64_t TSDemuxer::trueHdClipLength(const int64_t length) const
+{
+    const int64_t onLine = m_pictureLine.length();
+    if (onLine == -1 || !m_pictureLine.jumps())
+        return length;
+    const int64_t less = length - m_pictureLine.closed();
+    return std::abs(less - onLine) <= 90000 && !m_pictureLine.firstDamaged() ? less : onLine;
+}
+
+// A PES of a TrueHD track in a join of files: each later file goes on where the join lays its picture (endJoinFile)
+void TSDemuxer::placeTrueHdInJoin(const int pid, const int64_t pts)
+{
+    TrueHdTrack& track = trueHdTrack(pid);
+    if (track.file != static_cast<int64_t>(m_curFileNum))
+    {
+        track.file = m_curFileNum;
+        track.clock = -1;
+        track.firstRead = m_linePictures;
+        TrueHdParts::Start start;
+        start.runsOn = m_trueHdRunsOn;
+        if (m_curFileNum > m_joinFirstFile && track.origin != TrueHdParts::NO_TIME && m_joinVideoStart != -1 &&
+            m_joinBaseKnown)
+        {
+            start.placed = true;
+            track.clock = m_joinVideoStart;
+            setOffset(track, m_joinBase - m_trueHdLess - track.origin);
+        }
+        track.parts.beginFile(start, static_cast<int>(m_curFileNum) + 1);
+    }
+    track.parts.beginPes(track.clock == -1 ? TrueHdParts::NO_TIME : clockDelta(pts, track.clock) + track.offset);
+}
+
+// A PES of a TrueHD track in a playlist that is cut: false where it lies outside of the part
+bool TSDemuxer::placeTrueHdInPart(const int pid, const ClipPart* part, const int64_t pts)
+{
+    TrueHdTrack& track = trueHdTrack(pid);
+    track.pauses.note(pts);
+    const bool begins = track.file != static_cast<int64_t>(m_curFileNum);
+    if (part == nullptr)  // the clip is played whole, beside others that are cut
+    {
+        if (begins)
+        {
+            track.file = m_curFileNum;
+            track.clock = track.start != TrueHdParts::NO_TIME ? firstPictureOfClip() : -1;
+            track.begins = track.start == TrueHdParts::NO_TIME;
+            TrueHdParts::Start start;
+            start.placed = track.clock != -1;
+            if (start.placed)
+                setOffset(track, m_trueHdLen - track.start);
+            track.parts.beginFile(start, static_cast<int>(m_curFileNum) + 1);
+        }
+        track.parts.beginPes(track.clock == -1 ? TrueHdParts::NO_TIME : clockDelta(pts, track.clock) + track.offset);
+        return true;
+    }
+    // a PES can hold more than one unit, and in a raw file the units after the end make up for the gap at the start
+    constexpr int64_t REACH = 90000 / 4;
+    constexpr int64_t AHEAD = 10 * 90000;  // how far the sound of a clip can come before its picture
+    if (clockDelta(pts, part->firstShown()) < (part->startCut ? -REACH : -AHEAD) ||
+        (part->endPts >= 0 && clockDelta(pts, part->shownEnd) > REACH))
+        return false;
+    if (begins)
+    {
+        track.file = m_curFileNum;
+        TrueHdParts::Start start;
+        start.placed = part->startCut || track.start != TrueHdParts::NO_TIME;
+        start.runsOn = part->continuesPrevious;
+        track.clock = part->firstShown();
+        if (track.start == TrueHdParts::NO_TIME)
+            track.start = m_trueHdLen + (part->startCut ? 0 : clockDelta(pts, track.clock));
+        setOffset(track, m_trueHdLen - track.start);
+        if (part->startCut)
+            start.from = track.offset;
+        if (part->endPts >= 0)
+            start.until = clockDelta(part->shownEnd, track.clock) + track.offset;
+        start.endsByTimes = m_rawSound && part->continuedByNext;
+        track.parts.beginFile(start, static_cast<int>(m_curFileNum) + 1);
+    }
+    track.parts.beginPes(clockDelta(pts, track.clock) + track.offset);
+    return true;
+}
+
+// Returns the bytes handed on
+int64_t TSDemuxer::handOnTrueHd(const int pid, TrueHdTrack& track, const bool all, MemoryBlock& out)
+{
+    int64_t& handed = m_handedBytes[pid];
+    const int64_t before = handed;
+    track.parts.handOn(all, before,
+                       [&](const uint8_t* data, const size_t size)
+                       {
+                           out.append(data, size);
+                           handed += static_cast<int64_t>(size);
+                       });
+    return handed - before;
+}
+
+int64_t TSDemuxer::takeDamagedBytes(const int pid)
+{
+    const auto track = m_trueHd.find(pid >= 0x10000 ? pid >> 16 : pid);
+    return track == m_trueHd.end() ? 0 : track->second.parts.takeDamagedBytes();
+}
+
+std::vector<AbstractDemuxer::FramePlace> TSDemuxer::takeFramePlaces(const int pid)
+{
+    const auto track = m_trueHd.find(pid >= 0x10000 ? pid >> 16 : pid);
+    return track == m_trueHd.end() ? std::vector<FramePlace>() : track->second.parts.takePlaces();
 }
 
 // ** A SOUND TRACK THAT STOPS FOR A WHILE GOES ON AT ITS OWN TIME. ** The audio readers count the frames they are
@@ -3800,7 +4157,7 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
     // GAP_MIN closes up, and so does such a loss where the picture lost nothing.
     SoundGap before = m_soundGap[pid];
     int64_t end = 0;
-    int64_t pause = soundPause(pid, pts, end);
+    int64_t pause = soundPause(pid, pts, end, type == StreamType::AUDIO_TRUE_HD);
     // ** AND FROM THE FIRST PES OF A FILE. ** The first PES of a track in one file took no mark, as its own clock only
     // began there (soundPause), and the reader measured first at the PES after it: a loss in or right after the first
     // PES was taken into that measure, and the sound came early by it to the end, where the same file in a join had
@@ -4214,6 +4571,7 @@ void TSDemuxer::handOnHoles(const int pid, const bool ended, const bool anew)
         [&](const int64_t byte, const int64_t from, const int64_t to, const int64_t length)
         {
             noteClosed(pid, from * 100000 / 9, to * 100000 / 9, length * 100000 / 9);
+            closeHole(pid, from, to, length, true);
             m_soundJumps[pid].push_back(TimeJump{
                 byte, length * 100000 / 9, MPEGStreamReader::LOSS_MARK_CLOSED + (std::max)(to, int64_t{0}), PES_MARK});
         },
@@ -4225,11 +4583,25 @@ void TSDemuxer::handOnHoles(const int pid, const bool ended, const bool anew)
         // (a pause is hardly ever a whole number of pictures: an uneven stretch can be one too)
         if ((found.clean || found.longerBy > found.step / 2) && !soundAtHole(pid, found, ended, anew, answer))
             return;
+        // (its times are those shown: the pictures are decoded up to so much earlier)
+        int64_t lead = 0;
+        for (const auto* const pictures : {&found.before, &found.after})
+            for (const PesAt& pes : *pictures) lead = (std::max)(lead, (std::min)(pes.pts - pes.dts, int64_t{90000}));
+        const int64_t from = found.from - lead;
         if (answer == SoundTimes::Answer::Paused)
             noteClosed(pid, found.from * 100000 / 9, found.to * 100000 / 9, found.longerBy * 100000 / 9);
         if (answer == SoundTimes::Answer::Paused ||
             (found.to - found.from > 2 * 90000 && (answer == SoundTimes::Answer::None || !found.clean)))
+        {
+            // (the reader is told nothing of it, and counts its pictures on)
+            closeHole(pid, from, found.to, found.longerBy, found.clean);
             continue;
+        }
+        // (as the reader of the picture does with it: MPEGStreamReader::keepHole)
+        if (!found.clean || found.longerBy + found.step > m_longestStep)
+            closeHole(pid, from, found.to, found.longerBy, found.clean);
+        else if (PictureLine* const line = lineOf(pid); line != nullptr)
+            line->keepHole(from, found.to);
         const int64_t kind = found.clean ? MPEGStreamReader::LOSS_MARK_CLEAN : MPEGStreamReader::LOSS_MARK_UNEVEN;
         markStep(pid, found.step);
         for (const PesAt& pes : found.before) markPicture(pid, pes, MPEGStreamReader::LOSS_MARK_BEFORE + kind, true, 0);
@@ -4742,7 +5114,7 @@ void TSDemuxer::noteLpcmHole(const int pid, const int64_t pts, const uint8_t* pa
     last = LpcmPes{pts, handed, perSecond};
 }
 
-int64_t TSDemuxer::soundPause(const int pid, const int64_t pts, int64_t& end)
+int64_t TSDemuxer::soundPause(const int pid, const int64_t pts, int64_t& end, const bool trueHd)
 {
     constexpr int64_t GAP_MIN = 10 * 90000;
     SoundGap& sound = m_soundGap[pid];
@@ -4753,6 +5125,8 @@ int64_t TSDemuxer::soundPause(const int pid, const int64_t pts, int64_t& end)
         sound.videoJumps = m_videoJumps;
         return 0;
     }
+    const int64_t before = sound.before != -1 ? sound.before : sound.prev;
+    sound.before = pts;
     if (pts > sound.prev)
     {
         // and the sound comes back where the picture is: a jump of the sound's own times (a broken or rewritten
@@ -4762,6 +5136,16 @@ int64_t TSDemuxer::soundPause(const int pid, const int64_t pts, int64_t& end)
         {
             end = sound.prev + sound.step;
             pause = pts - end;
+            // ** OF TRUEHD, NOT WHAT THE PICTURE JUMPED ON BY. ** Where the clock of the file jumps on, the picture
+            // goes on without a gap. A PES of the sound from before the jump can be read after the picture jumped: the
+            // picture was at its new time already, and the sound had a gap as long as the jump in front of its next
+            // PES.
+            constexpr int64_t BESIDE = 5 * 90000;
+            if (const auto& [from, to] = m_videoJumpOn;
+                trueHd && to != -1 && std::llabs(from - before) < BESIDE && std::llabs(to - pts) < BESIDE)
+                pause = (std::min)(pause, pts - before - sound.step) - (to - from);
+            if (trueHd && pause <= GAP_MIN)
+                pause = 0;
         }
         else if (sound.step <= 0 || pts - sound.prev < sound.step)
             sound.step = pts - sound.prev;
@@ -5297,6 +5681,13 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             m_lastReadRez = 0;
             return 0;
         }
+        for (auto& [pid, track] : m_trueHd)
+            if (!track.parts.isEmpty())
+            {
+                discardSize -= handOnTrueHd(pid, track, true, demuxedData[pid]);
+                m_lastReadRez = 0;
+                return 0;
+            }
         // what a filter still holds (the last pictures of a made Dolby Vision layer), once
         if (!m_filtersFlushed)
         {
@@ -5413,10 +5804,16 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             if (!m_joinOneClock)
                 for (const auto& [pid, info] : m_pmt.pidList)
                     if (pid >= 0 && pid < 8192 && !m_reframedPid[pid])
-                        m_joinStartBytes[pid].push_back(m_handedBytes[pid]);
+                    {
+                        const auto trueHd = m_trueHd.find(pid);
+                        m_joinStartBytes[pid].push_back(
+                            m_handedBytes[pid] + (trueHd != m_trueHd.end() ? trueHd->second.parts.heldBytes() : 0));
+                    }
         }
         else
         {
+            endTrueHdClip();
+            m_pictureLine.finish();
             m_soundGap.clear();  // each clip of a playlist has its own clock (noteSoundGap, noteVideoLoss)
             for (const auto& [pid, video] : m_videoLoss) handOnHoles(pid, true);
             keepSoundPart();
@@ -5424,9 +5821,11 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
             m_videoLoss.clear();
             m_programPicture.clear();
             m_programVideoPid.clear();
-            m_gapVideoPrev = -1;
+            m_gapVideoPrev = m_gapVideoShown = -1;
+            m_videoJumpOn = {-1, -1};
         }
         handedOn += clearSubtitlesAtPartEnd(demuxedData);
+        const int64_t lenBefore = m_prevFileLen;
         if (m_curFileNum < m_mplsInfo.size())
             m_prevFileLen +=
                 static_cast<int64_t>(m_mplsInfo[m_curFileNum].OUT_time - m_mplsInfo[m_curFileNum].IN_time) *
@@ -5442,9 +5841,19 @@ int TSDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& accepted
                 m_prevFileLen +=
                     joinedFileSpan(m_lastVideoPTS + (cutPart && m_partVideoStep > 0 ? m_partVideoStep : m_videoDtsGap),
                                    m_firstVideoPTS, m_joinClockBaseProgram < 0);
+            else if (m_firstPTS == -1 && m_trueHdSpan.first != -1)  // TrueHD alone
+                m_prevFileLen += clockDelta(m_trueHdSpan.second, m_trueHdSpan.first);
             else  // no video file
                 m_prevFileLen += (m_lastPTS - m_firstPTS);
         }
+        if (!isJoinOfFiles())
+        {
+            closeHolesBySound(m_firstVideoPid, m_pictureLine);
+            for (auto& [pid, track] : m_trueHd) track.pauses.clear();
+            m_trueHdLen += trueHdClipLength(m_prevFileLen - lenBefore) - m_pictureLine.closedHoles();
+        }
+        m_pictureLine = PictureLine();
+        m_trueHdSpan = {-1, -1};
         m_firstPTS = -1;
         m_lastPTS = -1;
         m_clockWrap.clear();  // each file has its own clock
@@ -6065,6 +6474,9 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                              streamInfo != m_pmt.pidList.end() ? streamInfo->second.m_streamType : StreamType::RESERVED,
                              pesPacket, TS_FRAME_SIZE - (frameData - pkt)))
             return;
+        if (part == nullptr && !m_clipParts.empty() && m_acceptedPidCache[pid] && streamInfo != m_pmt.pidList.end() &&
+            streamInfo->second.m_streamType == StreamType::AUDIO_TRUE_HD && (pesPacket->flagsLo & 0x80) == 0x80)
+            placeTrueHdInPart(pid, nullptr, pesPacket->getPts());
         m_leadDrop[pid] = false;
         if (m_leadPes[pid] != LEAD_PES_DONE && m_leadUndecided[pid] && (pesPacket->flagsLo & 0x80) == 0x80 &&
             streamInfo != m_pmt.pidList.end())
@@ -6180,10 +6592,27 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                 noteSourceTime(pid, shown * 100000 / 9, 100000 / 9, m_curFileNum);
             }
 
-            if (m_lastPTS == -1 || curPts > m_lastPTS)
+            // TrueHD is also read from before and after a part (placeTrueHdInPart), and does not make it longer. The
+            // length of a part cut at its start is told by the other tracks, where there is one.
+            bool ofPart = true;
+            if (part != nullptr && streamInfo != m_pmt.pidList.end() &&
+                streamInfo->second.m_streamType == StreamType::AUDIO_TRUE_HD)
+            {
+                const int64_t pts = pesPacket->getPts();
+                ofPart = (!part->startCut || clockDelta(pts, part->firstShown()) >= 0) &&
+                         (part->endPts < 0 || clockDelta(pts, part->shownEnd) < 0);
+                if (ofPart && part->startCut)
+                {
+                    if (m_trueHdSpan.first == -1)
+                        m_trueHdSpan.first = pts;
+                    m_trueHdSpan.second = pts;
+                    ofPart = false;
+                }
+            }
+            if (ofPart && (m_lastPTS == -1 || curPts > m_lastPTS))
                 m_lastPTS = curPts;
 
-            if (m_firstPTS == -1 || curPts < m_firstPTS)
+            if (ofPart && (m_firstPTS == -1 || curPts < m_firstPTS))
                 m_firstPTS = curPts;
 
             if (streamInfo != m_pmt.pidList.end() && isVideoPID(streamInfo->second.m_streamType))
@@ -6349,6 +6778,10 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                              ++m_videoBackSteps >= 3)  // three: one damaged time steps back once
                         m_videoTimesReordered = true;
 
+                    // (as noteVideoLoss tells it)
+                    if (m_gapVideoShown != -1 && curPts - m_gapVideoShown > 10 * 90000 && forward)
+                        m_videoJumpOn = {m_gapVideoPrev, curDts};
+                    m_gapVideoShown = curPts;
                     m_gapVideoPrev = curDts;
                     if (m_videoSpanDts.first == -1)
                         m_videoSpanDts.first = curDts;
@@ -6477,6 +6910,17 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                         m_handedBytes[pid], curPts * 100000 / 9,
                         MPEGStreamReader::LOSS_MARK_JOINED + lead * MPEGStreamReader::LOSS_MARK_DTS, PES_MARK});
                 }
+                // the times of the pictures of a clip or a file, as the output has them (PictureLine)
+                if (!m_clipParts.empty() && pid == m_firstVideoPid)
+                    takePicture(m_pictureLine, pid, curDts, curPts, (pesPacket->flagsLo & 0xc0) == 0xc0);
+                if (isJoinOfFiles())
+                {
+                    JoinVideo& video = m_joinVideoOfPid[pid];
+                    takePicture(video.line, pid, curDts, curPts, (pesPacket->flagsLo & 0xc0) == 0xc0);
+                    if (video.line.lastDamaged() && !video.lineTail.times.empty())
+                        video.lineTail.times.pop_back();
+                    noteShown(video.lineTail, curPts - video.line.shift(), (pesPacket->flagsLo & 0xc0) == 0xc0);
+                }
                 if (pid == m_firstVideoPid && isJoinOfFiles())
                 {
                     if (m_joinFileDts.first == -1 && !loneSecondField)
@@ -6502,16 +6946,7 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                                 streamInfo->second.m_streamType);
                     own.shown.noteTime(curPts, curDts, (pesPacket->flagsLo & 0xc0) == 0xc0);
                     if (isJoinOfFiles() && (pesPacket->flagsLo & 0x80) == 0x80)
-                    {
-                        ShownTail& tail = m_joinShownTail[pid];
-                        if (tail.times.size() == ShownTail::SIZE)
-                        {
-                            tail.times.erase(tail.times.begin());
-                            tail.dropped = true;
-                        }
-                        tail.times.push_back(curPts);
-                        tail.lastDts = (pesPacket->flagsLo & 0xc0) == 0xc0;
-                    }
+                        noteShown(m_joinShownTail[pid], curPts, (pesPacket->flagsLo & 0xc0) == 0xc0);
                     if (const int program = streamInfo->second.m_programNumber; program >= 0)
                         if (const auto [last, isNew] = m_joinLastPtsOfProgram.try_emplace(program, curPts);
                             !isNew && curPts > last->second)
@@ -6842,6 +7277,16 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
             vect = &demuxedData[pid];
             lastPid = pid;
         }
+        if (!m_trueHd.empty())
+            if (const auto trueHd = m_trueHd.find(pid); trueHd != m_trueHd.end())
+            {
+                trueHd->second.parts.add(frameData, static_cast<size_t>(payloadLen));
+                countSound(pid, frameData, static_cast<size_t>(payloadLen), true);
+                if (m_joinSoundPid[pid])
+                    m_joinSound[pid].pesRead += payloadLen;
+                discardSize -= handOnTrueHd(pid, trueHd->second, false, *vect);
+                return;
+            }
         // the frames of a PES left out at a joint of a join (keepJoinSound) are not handed on
         int64_t skip = 0;
         if (m_joinSoundPid[pid])
@@ -7363,16 +7808,12 @@ bool TSDemuxer::keptInPart(const ClipPart& part, const int pid, const StreamType
     }
     else
     {
-        // A TrueHD track carries each AC-3 core frame with the lossless frames of its time after it, and its reader
-        // takes them in that order: the track is cut where a core frame begins, and the lossless frames go with it
+        // the core frames and the units of TrueHD are cut one by one
         if (type == StreamType::AUDIO_TRUE_HD)
         {
-            const uint8_t* data = reinterpret_cast<const uint8_t*>(pes) + pes->getHeaderLength();
-            if (payloadLen - pes->getHeaderLength() < 2 || data[0] != 0x0B || data[1] != 0x77)
-            {
-                m_partKeep[pid] = cut.keep;
-                return cut.keep;
-            }
+            cut.keep = m_acceptedPidCache[pid] && placeTrueHdInPart(pid, &part, pts);
+            m_partKeep[pid] = cut.keep;
+            return cut.keep;
         }
         if (cut.lastSeenPts >= 0 && pts > cut.lastSeenPts && (cut.step == 0 || pts - cut.lastSeenPts < cut.step))
             cut.step = pts - cut.lastSeenPts;

@@ -1021,7 +1021,7 @@ int64_t SimplePacketizerReader::bytesInTrailingTags(const std::vector<ByteRun>& 
 int64_t SimplePacketizerReader::getLostSize() const
 {
     const int64_t lost = m_lostBytes - bytesInTrailingTags(m_lostRuns);
-    return lost > 0 ? lost : 0;
+    return (lost > 0 ? lost : 0) + m_damagedBytes;
 }
 
 int64_t SimplePacketizerReader::getFrameBytes() const
@@ -3171,18 +3171,6 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
         m_tagCredit -= frameLen + skipBytes + skipBeforeBytes;
         if (m_tagCredit < 0)
             m_tagCredit = 0;
-
-        if (overlapsJoin())
-        {
-            if (avPacket.shownDuration)
-                LTRACE(LT_INFO, 2,
-                       getCodecInfo().displayName
-                           << " stream (track " << m_streamIndex << "): overlapped frame detected at position "
-                           << floatToTime((double)(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                           << ". Remove frame.");
-            m_curPts -= getFrameDuration();
-            return readPacket(avPacket);  // ignore overlapped packet, get next one
-        }
 
         // The start-up samples an encoder puts in front of the sound (the codec delay of a DTS-HD file) are left out,
         // and so is their time: the first sample after them is where the sound starts. Their time was kept, so the

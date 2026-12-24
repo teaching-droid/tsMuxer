@@ -4,6 +4,7 @@
 #define AC3_STREAM_READER_H_
 
 #include <array>
+#include <deque>
 #include <vector>
 
 #include "abstractDemuxer.h"
@@ -41,6 +42,11 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     }
     uint8_t getChannels() override { return m_channels; }
     void applyDiscoveryData(const StreamDiscoveryData& data) override;
+    // The probe saw nothing of this track, as where the first clip of a playlist does not have it: whether it is TrueHD
+    // with its AC-3 core is asked of the first data that comes.
+    void lookForTrueHD();
+    // What to say once it is known whether the track is TrueHD, where it is looked for (lookForTrueHD)
+    void sayWhenKnown(const std::string& isTrueHD, const std::string& isNot);
     void fillDiscoveryData(StreamDiscoveryData& data) override;
     CheckStreamRez checkStream(uint8_t* buffer, int len, ContainerType containerType, int containerDataType,
                                int containerStreamIndex) override;
@@ -48,6 +54,7 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     bool isIFrame(MediaPacket* packet) override { return isPriorityData(packet); }
     bool isSecondary() override;
     void addTimeGap(int64_t atNs, int64_t gapNs) override;
+    void addFramePlace(const AbstractDemuxer::FramePlace& place) override;
     // TrueHD with its AC-3 core: where its first core frame and its first unit are
     [[nodiscard]] int64_t startGapNs() const override
     {
@@ -115,6 +122,10 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     std::vector<uint8_t> m_probeLead;
     void findTrueHDMajorSync();
     bool m_needTrueHDProbe;
+    int64_t m_lookLeft = 0;                       // lookForTrueHD: the bytes still to be looked at
+    std::pair<std::string, std::string> m_toSay;  // sayWhenKnown
+    void sayKnown(bool isTrueHD);
+    void lookInBlock();
     bool m_eac3NoCoreReported = false;
     bool m_atscEac3Type = false;  // see setAtscEac3Type
     // E-AC-3 without an AC-3 core: the timestamp of the last independent frame, which the
@@ -155,8 +166,6 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     int flushPacket(MediaPacket& avPacket) override;
     int readPacketTHD(MediaPacket& avPacket);
 
-    bool overlapsJoin() override;
-
    private:
     bool m_useNewStyleAudioPES;
 
@@ -175,16 +184,12 @@ class AC3StreamReader final : public SimplePacketizerReader, public AC3Codec
     // timed by clocks of their own (m_nextAc3Time, m_totalTHDSamples), not by the base class, and each takes each gap
     std::vector<std::pair<int64_t, int64_t>> m_coreGaps;
     std::vector<std::pair<int64_t, int64_t>> m_unitGaps;
-    // The overlap of the AC-3 core at the seamless joins of a playlist (coreOverlapped): the play item the core clock
-    // is in, where it ends on that clock, and the core time to leave out after the join; index -1 without a playlist
-    bool m_coreMplsStarted = false;
-    int m_coreMplsIndex = -1;
-    double m_coreLastMplsTime = 0.0;
-    double m_coreMplsOffset = 0.0;
-    bool m_coreTimeLeftOut = false;  // a core frame was left out whose time is still to be added (overlapsJoin)
-    bool m_coreJoinPending = false;  // the next core frame is the first after a seamless join
-    void startCoreMpls();
-    bool coreOverlapped();
+    std::deque<AbstractDemuxer::FramePlace> m_corePlaces;  // addFramePlace
+    std::deque<AbstractDemuxer::FramePlace> m_unitPlaces;
+    bool m_coreLeftOut = false;  // core frames or units before the last place taken were not read
+    bool m_unitsLeftOut = false;
+    static int64_t takePlace(std::deque<AbstractDemuxer::FramePlace>& places, int64_t at, bool& leftOut,
+                             int64_t laterThan);
 };
 
 #endif
