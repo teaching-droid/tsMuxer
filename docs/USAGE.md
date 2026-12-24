@@ -401,7 +401,7 @@ The names are replaced as in the report: the sample is `source1.mkv` in the zip,
 
 A source that fits in the sample is taken whole, whatever part is asked for, and a time past the end takes the end. A file inside a disc image can be named as the source, as `film.iso/BDMV/STREAM/00001.m2ts`.
 
-An encrypted file gives no sample, nor does a transport stream with tracks whose packets are mostly marked scrambled; a few packets marked scrambled give a warning. This holds for a file that fits in the sample as well.
+A file whose data cannot be read gives no sample, nor does a transport stream with tracks most of whose packets cannot be read; a few such packets give a warning. This holds for a file that fits in the sample as well.
 
 A file whose form cannot be read from its start is not refused when its start is asked for. A transport stream or program stream whose first bytes are damaged is cut from where its packets begin, when they begin within its first 8 MB; its end and a time can be taken then as well. Any other such file (an MP4 file without its index, a file of a kind not known, an Ogg, WAV, WavPack or IVF file whose structure is not read) gives its first megabytes as they are, and its end or a time is refused. An MP4 file whose index fills the sample gives a sample of the index without frames. A warning says so in each case.
 

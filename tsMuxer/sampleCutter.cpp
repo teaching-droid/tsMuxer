@@ -2245,7 +2245,7 @@ void refuseEncrypted(const Source& src, const std::string& name, const std::stri
     const bool ps = (head.size() == 4 && isPack(head.data())) || ext == ".vob" || ext == ".evo" || ext == ".mpg" ||
                     ext == ".mpeg" || ext == ".m2p" || ext == ".vro";
     if ((m2ts && isEncryptedInput(name, true) && mostUnitsEncrypted(src)) || (ps && isEncryptedInput(name, false)))
-        throw std::runtime_error("This file is encrypted. No sample is made of it.");
+        throw std::runtime_error("The data of this file cannot be read. No sample is made of it.");
 }
 
 // Whether the source is of a form other than a transport stream: Matroska, MP4 or QuickTime, a program stream, Ogg,
@@ -2281,7 +2281,7 @@ void checkScrambled(const std::string& sampleName, Result& res, const bool units
         for (size_t p = 0; p + 2 * M2TS_PACKET <= b.size();)
         {
             if (b[p + 4] == 0x47 && encryptedRun(b, p))
-                throw std::runtime_error("This file is encrypted. No sample is made of it.");
+                throw std::runtime_error("The data of this file cannot be read. No sample is made of it.");
             p += b[p + 4] == 0x47 && b[p + M2TS_PACKET + 4] == 0x47 ? M2TS_PACKET : 1;
         }
     if (!layout)
@@ -2319,7 +2319,7 @@ void checkScrambled(const std::string& sampleName, Result& res, const bool units
     // a PID of fewer than 10 packets in the sample is not judged: a damaged header names one
     for (const auto& [pid, c] : count)
         if (c.first >= 10 && c.second * 2 > c.first)
-            throw std::runtime_error("Tracks of this file are scrambled. No sample is made of it.");
+            throw std::runtime_error("The data of some tracks of this file cannot be read. No sample is made of it.");
     for (const auto& [pid, c] : count)
         if (c.first >= 10 && c.second > 0)
         {

@@ -2559,7 +2559,7 @@ All parameters in this group start with two dashes:
                       layer disc has nothing to pad.
 --bdmv-to-iso         Separate mode: tsMuxeR --bdmv-to-iso [options] <BDMV_folder> <out.iso>
                       The folder can also be a disc image, read without mounting it.
-                      A folder whose .m2ts or .ssif files are still encrypted is refused.
+                      A folder whose .m2ts or .ssif files cannot be read is refused.
                       Wrap an existing BDMV folder into a UDF 2.50 BD-ROM ISO byte-for-byte
                       - no re-mux, no re-numbering - so BD-J menus and
                       all clip/playlist references stay valid, while applying the
@@ -3490,10 +3490,8 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
     {
         size_t streamFiles = 0;
         size_t encrypted = 0;
-        bool aacsFolder = false;
         for (const auto& item : items)
         {
-            aacsFolder = aacsFolder || strToUpperCase(item.rel).rfind("AACS/", 0) == 0;
             const string ext = strToUpperCase(extractFileExt(item.rel));
             if (ext != "M2TS" && ext != "SSIF")
                 continue;
@@ -3504,10 +3502,7 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         if (encrypted > 0)
             THROW(ERR_SOURCE, "bdmv-to-iso: " << encrypted << " of the " << streamFiles
                                               << " stream files (.m2ts, .ssif) of " << srcRoot
-                                              << (encrypted == 1 ? " is" : " are") << " still encrypted"
-                                              << (aacsFolder ? ", and the folder has an AACS folder" : "")
-                                              << ". tsMuxeR cannot read an encrypted file and does not decrypt; the "
-                                                 "folder needs to be decrypted first. Nothing was written.")
+                                              << " cannot be read. Nothing was written.")
     }
 
     // Two names of one folder that a UDF file identifier cannot tell apart: a name in 16 bit characters keeps only
