@@ -1,3 +1,5 @@
+[English](DOLBY_VISION.md) | [Deutsch](DOLBY_VISION_DE.md) | [日本語](DOLBY_VISION_JA.md)
+
 # Dolby Vision
 
 tsMuxeR は、デュアルレイヤーの Dolby Vision ディスクを1つの Matroska ファイルに収め、そのファイルからディスクを再び構築できます。このページでは、各オプションが何をするのか、そして何が保持され、何が保持されないのかを説明します。

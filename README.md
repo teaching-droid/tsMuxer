@@ -39,6 +39,9 @@ Some of the major features include:
 * MP4 and MOV input with what the file says about itself: track names, the title, chapters, the cover picture and the colour and HDR data go into a Matroska output
 * A report of a run and a sample of a source, made by tsMuxeR, to attach to a problem report: see [Reporting a problem](docs/REPORTING_A_PROBLEM.md)
 * A Linux AppImage that runs on most current distributions, with what an update tool needs to fetch the next release
+* `--scan`: a trial run that writes nothing and says every warning and refusal of the real run, with the files it would write and their sizes
+* A list of jobs run one after the other: `--batch` on the command line, and a queue in the window that is kept on disk
+* Interactive Graphics (IG) streams read from `.mnu` files, for Blu-ray, TS and M2TS output
 
 Additions in this fork (see [DISC_AUTHORING.md](docs/DISC_AUTHORING.md) for details):
 
@@ -65,26 +68,9 @@ explains, with diagrams, how the guard protects the movie and why a block of zer
 middle of the disc image never damages the video (also available
 [auf Deutsch](docs/LAYER_BREAK_BUFFER_DE.md) and [日本語で](docs/LAYER_BREAK_BUFFER_JA.md)).
 
-## Ethics
+## Code of conduct
 
-This project operates under the W3C's
-[Code of Ethics and Professional Conduct](https://www.w3.org/Consortium/cepc):
-
-> W3C is a growing and global community where participants choose to work
-> together, and in that process experience differences in language, location,
-> nationality, and experience. In such a diverse environment, misunderstandings
-> and disagreements happen, which in most cases can be resolved informally. In
-> rare cases, however, behavior can intimidate, harass, or otherwise disrupt one
-> or more people in the community, which W3C will not tolerate.
->
-> A Code of Ethics and Professional Conduct is useful to define accepted and
-> acceptable behaviors and to promote high standards of professional
-> practice. It also provides a benchmark for self evaluation and acts as a
-> vehicle for better identity of the organization.
-
-We hope that our community group act according to these guidelines, and that
-participants hold each other to these high standards. If you have any questions
-or are worried that the code isn't being followed, please contact the owner of the repository.
+Everyone who takes part is asked to keep to the [Code of conduct](CODE_OF_CONDUCT.md).
 
 
 ## Language
@@ -104,11 +90,13 @@ standard 32-bit and 64-bit builds run on Windows 7 and newer. No separate build 
 
 ## Downloads
 
-Ready-made binaries are produced by the build workflows: open the Actions tab, pick the
-newest "Build for Windows 64-bit" (or 32-bit / Linux / Mac) run and download its artifact.
+Releases are on the [Releases page](https://github.com/teaching-droid/tsMuxer/releases);
+[INSTALLATION.md](docs/INSTALLATION.md) says which file is for which system.
 The Windows zip is a self-contained folder: `tsMuxeR.exe` (command line), `tsMuxerGUI.exe`,
-and the Qt and runtime DLLs they need. Unzip it and run; nothing needs installing. Tagged
-versions additionally appear on the Releases page.
+and the Qt and runtime DLLs they need. Unzip it and run; nothing needs installing.
+
+Builds between releases come from the build workflows: open the Actions tab, pick the
+newest "Build for Windows 64-bit" (or 32-bit / Linux / Mac) run on master and download its artifact.
 
 ## History
 

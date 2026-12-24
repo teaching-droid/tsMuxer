@@ -5,7 +5,7 @@ The following executables are created to be portable, so you can just save and e
 Download a release from the [releases](https://github.com/teaching-droid/tsMuxer/releases) page.
 Each package has a `.sha256` file beside it, to check the download with. Builds between releases are
 on the [Actions](https://github.com/teaching-droid/tsMuxer/actions) tab, as the artifacts of the
-newest run of each build.
+newest run of each build on master.
 
 | System | Package |
 |--------|---------|
@@ -81,17 +81,14 @@ it from the distribution (`libass9` on Debian and Ubuntu, `libass` on Fedora and
 ## MacOS
 
 The ZIP file for MacOS can just be unzipped. The window, `tsMuxerGUI.app`, holds the Qt frameworks
-it needs, and `tsMuxeR` is the command line program; nothing else needs installing.
+it needs, and `tsMuxeR` is the command line program; nothing else needs installing. macOS 11 or
+newer is needed.
 
 ### The first time you open it
 
 macOS will say the developer cannot be verified. Right-click the app and choose Open, and it will
 start and be remembered. The app is signed, but with an ad-hoc signature rather than a paid Apple
 developer certificate, and only notarisation removes that prompt.
-
-If it says the app is **damaged** rather than unverified, the download is from 2.18.9 or earlier.
-Every arm64 build before 2.18.10 was packaged without a signature and with the symbolic links in
-its frameworks flattened, which macOS rejects outright.
 
 ### Drawing ASS and SSA subtitles
 

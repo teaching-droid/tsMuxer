@@ -5,7 +5,7 @@ own: a minute or two of H.264 or HEVC video with AC-3 sound is enough.
 
 ## The programs start
 
-`tsMuxeR` with no arguments prints its version on the first line, such as `tsMuxeR version 3.0.0 (git-1234abc)`.
+`tsMuxeR` with no arguments prints its version on the first line, such as `tsMuxeR version 4.1.0 (git-1234abc)`.
 `tsMuxeR source.mkv` lists the tracks of a file: the Stream ID and the Track ID of each are what its line in a meta
 file needs.
 

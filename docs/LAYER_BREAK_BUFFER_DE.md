@@ -48,7 +48,7 @@ beschädigen. Das tut es nicht, und der Grund ist es wert, verstanden zu werden:
    innerhalb des Puffers. Hat eine gebrannte Disc dort unlesbare Sektoren, ändert das nichts:
    Kein Teil des Films wurde je auf ihnen gespeichert.
 
-5. **Die Wiedergabe bleibt also nahtlos.** Das Laufwerk führt den physischen Schichtwechsel
+5. **Die Wiedergabe pausiert also nicht.** Das Laufwerk führt den physischen Schichtwechsel
    aus, während der Player über Füllmaterial hinwegspringt, das er ohnehin ignorieren würde.
    Wenn der Player Teil 2 braucht, liest der Laser bereits die guten Sektoren der nächsten
    Schicht.
@@ -120,7 +120,7 @@ Der einzige Unterschied ist, dass die Naht innerhalb einer Datei liegt statt zwi
 
 Der Layer-Break-Puffer ist ein Block Nullen über den defektanfälligsten Sektoren der Disc;
 der Film wird als zwei Fragmente auf beiden Seiten davon gespeichert, der Player springt
-direkt vom einen zum anderen, ohne je die Nullen zu lesen, und so läuft das Bild nahtlos über
+direkt vom einen zum anderen, ohne je die Nullen zu lesen, und so läuft das Bild ohne Pause über
 den Break, egal was mit diesen Sektoren auf einer gebrannten Disc geschieht.
 
 ---

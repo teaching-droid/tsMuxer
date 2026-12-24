@@ -4,7 +4,7 @@ Diese Anleitung zeigt Schritt für Schritt, wie aus einem BDMV-Disc-Ordner eine 
 
 ## Was dieser Reiter macht
 
-Der Reiter `BDMV-Ordner -> ISO` verpackt einen vorhandenen BDMV-Disc-Ordner Byte für Byte in eine brennbare BD-ROM-ISO. BD-J-Menüs und alle Streams bleiben unverändert erhalten, es wird nichts neu gemuxt. Bei einer Disc mit mehreren Schichten (zweischichtige BD-R DL oder drei- und vierschichtige BD-R XL) füllt der Layer-Break-Schutz die fehleranfälligen Sektoren an jedem Schichtübergang mit Nullen. Der Film läuft dadurch nahtlos über den Umbruch hinweg, statt auf den schlechtesten Sektoren der Disc zu landen.
+Der Reiter `BDMV-Ordner -> ISO` verpackt einen vorhandenen BDMV-Disc-Ordner Byte für Byte in eine brennbare BD-ROM-ISO. BD-J-Menüs und alle Streams bleiben unverändert erhalten, es wird nichts neu gemuxt. Bei einer Disc mit mehreren Schichten (zweischichtige BD-R DL oder drei- und vierschichtige BD-R XL) füllt der Layer-Break-Schutz die fehleranfälligen Sektoren an jedem Schichtübergang mit Nullen. Der Film läuft dadurch ohne Pause über den Umbruch hinweg, statt auf den schlechtesten Sektoren der Disc zu landen.
 
 ## Vorbereitung
 
@@ -97,7 +97,7 @@ Der äußere Rand einer optischen Disc ist der Teil, der sich am schwersten saub
 Wenn Sie es anhaken:
 
 * tsMuxeR bemisst den Schutz automatisch nach Disc-Typ und Inhaltsmenge und füllt den äußeren Rand auf. Deshalb werden das Feld `Layer-Break-Schutz` und die erweiterte Option `Auch vor dem Break auffüllen` ausgegraut (beide oben rot umrandet). Es ist nichts von Hand einzustellen.
-* Der Film läuft weiterhin nahtlos über den Layer-Break, genau wie beim festen Schutz; die Nullfüllung wandert nur an den äußeren Rand, statt in einem Band direkt hinter dem Break zu liegen.
+* Der Film läuft weiterhin ohne Pause über den Layer-Break, genau wie beim festen Schutz; die Nullfüllung wandert nur an den äußeren Rand, statt in einem Band direkt hinter dem Break zu liegen.
 
 Nutzen Sie es, wenn Ihnen der robusteste mögliche Brennvorgang am wichtigsten ist und Ihnen ein großes Image nichts ausmacht: Auf einer Disc mit zwei oder vier Schichten füllt das Image die ganze Disc, auf drei Schichten endet es innerhalb der dritten Schicht (siehe unten). Lassen Sie es aus, wenn Sie das Image lieber klein halten und den Schutz selbst festlegen möchten. Geprüft auf zweischichtiger BD-R DL: Eine Disc, die mit einem 41 MB großen, nicht korrigierbaren Defekt genau am Schichtübergang verifizierte, spielte den Film dennoch fehlerfrei ab, weil der Defekt in das Nullband fiel. Angeregt von DreckSoft.
 
