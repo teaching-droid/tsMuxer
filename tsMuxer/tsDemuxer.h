@@ -29,6 +29,8 @@ class DvbSubDecoder;
 
 class SPSUnit;
 
+class Vc1SequenceHeader;
+
 class TSDemuxer final : public AbstractDemuxer
 {
    public:
@@ -482,9 +484,106 @@ class TSDemuxer final : public AbstractDemuxer
         }
         static constexpr size_t DECODES = 8;
     };
+    // ** THE PICTURES OF A VIDEO THAT ARE COUNTED ONE AFTER ANOTHER. ** The readers of MPEG-1, MPEG-2 and VC-1 leave no
+    // place out at a joint: each picture is shown straight after the one before it, a B picture before the last I or P
+    // picture. Where a file ends on that count, and where the next one goes on, is taken from the type of its pictures,
+    // the times they are shown at and how long each is shown (3:2 flags), as their headers give them.
+    struct CountedVideo
+    {
+        struct Picture
+        {
+            bool known = false;
+            bool timed = false;  // its PES gives the time it is shown at
+            bool hasDts = false;
+            bool isB = false;
+            bool pair = false;  // its second field was read
+            int field = 0;      // 1, 2: a field, 0: a frame
+            int ref = -1;       // the temporal reference
+            int halves = 2;     // how long it is shown, in halves of a picture
+            int64_t shown = 0;
+            int64_t decoded = 0;
+        };
+        // the last picture whose place in the count is known by its time, and what was read after it
+        struct Place
+        {
+            Picture picture;
+            Picture before;  // of an I or P picture: the one before it
+            int held = 2;    // of a B picture: how long the last I or P picture is shown, which comes after it
+            int after = 0;   // how long the pictures read after it are shown
+            int ownB = 0;    // of these, the B pictures straight after an I or P picture, shown before it
+        };
+        std::vector<Picture> first;  // the first pictures of the file (a time comes at least every 0.7 s)
+        static constexpr size_t FIRST = 64;
+        Picture last;          // the last picture read
+        Picture lastTimed;     // the last one with a time
+        Picture anchor;        // the last I or P picture
+        int anchorHalves = 2;  // how long the last I or P picture is shown, also where it is in the file before
+        Place place;
+        bool placeIsAnchor = false;     // no I or P picture was read after that of place
+        bool anyB = false;              // B pictures were read, in this file or one before
+        bool fieldOpen = false;         // the last picture is the first of two fields
+        bool progressiveMpeg2 = false;  // of the last sequence extension of MPEG-2
+        // the last sequence header of VC-1
+        std::shared_ptr<const Vc1SequenceHeader> sequenceVc1;
+        double ownTime = 0.0;  // the time of a picture by the last sequence header, in 90 kHz ticks; 0: none given
+        Picture waiting;       // an I or P picture whose place is known once the next one was read
+        // for the next file: one that begins without a sequence header goes on with the last one read, as in the
+        // readers
+        [[nodiscard]] CountedVideo nextFile() const
+        {
+            CountedVideo next;
+            next.sequenceVc1 = sequenceVc1;
+            next.ownTime = ownTime;
+            next.progressiveMpeg2 = progressiveMpeg2;
+            next.anchorHalves = anchorHalves;
+            next.anyB = anyB;
+            next.type = type;
+            return next;
+        }
+        // the data of the video is read as it comes: a PES can hold several pictures, or none
+        StreamType type = StreamType::RESERVED;
+        Picture ofPes;  // the times of the last PES, which are those of the first picture that begins in it
+        int64_t pesAt = 0;
+        int64_t bytesRead = 0;
+        uint32_t window = 0xffffffff;
+        bool inHeader = false;
+        std::vector<uint8_t> header;  // the header being read, from its start code value on
+        Picture current;              // the picture whose header is read
+        bool open = false;            // MPEG: current waits for its picture coding extension
+        void beginPes(StreamType videoType, PESPacket* pes);
+        void read(const uint8_t* p, const uint8_t* end);
+        void endFile();
+        void startHeader(uint8_t code);
+        void endHeader();
+        void note(Picture picture, bool headerRead);
+        [[nodiscard]] double pictureTime(int64_t step) const;
+        [[nodiscard]] bool endsAt(int64_t step, int64_t& end, int64_t& held) const;
+        [[nodiscard]] bool beginsAt(const CountedVideo& fileBefore, int64_t step, int64_t held, int64_t& start) const;
+    };
+    // The decoding times of a file as they go on one from the other. One that lies apart from those before it is
+    // damaged where the next ones go on from before it, and the clock went on from there where they go on from it.
+    struct ClockRun
+    {
+        int64_t last = -1;                       // the last one that goes on from those before it
+        int64_t highest = -1;                    // the highest of those, once MOVED of them went on one from the other
+        int64_t before = -1;                     // the highest one before the clock last went back; -1: it never did
+        int64_t away = -1;                       // the last of those that lie apart
+        int awayCount = 0;                       // how many of them go on one from the other
+        int count = 1;                           // and of last and those before it, up to MOVED
+        static constexpr int64_t AHEAD = 63000;  // a time comes at least every 0.7 s
+        static constexpr int64_t BACK = 45000;   // where they are times shown, in the order of the data
+        static constexpr int64_t APART = 10 * 90000;
+        static constexpr int MOVED = 8;  // so many say that the clock went on from there
+        static int64_t higher(int64_t a, int64_t b);
+        void note(int64_t time);
+        [[nodiscard]] int64_t end() const { return awayCount > MOVED / 2 ? away : last; }
+        [[nodiscard]] bool wentBack() const;
+    };
     struct JoinVideo
     {
+        CountedVideo pictures;
         std::pair<int64_t, int64_t> fileDts{-1, -1};  // as m_joinFileDts
+        ClockRun clock;                               // where the decoding times of the file go
         int64_t firstDts = -1;                        // its first decoding time, and the step after it (m_videoDtsGap)
         int64_t step = -1;
         bool stepShown = false;   // the step was taken from a PES without a decoding time
@@ -600,8 +699,10 @@ class TSDemuxer final : public AbstractDemuxer
     // picture, JoinStart; firstTimes: where given with shown, the first PTS of each PID)
     [[nodiscard]] int64_t fileVideoStart(const std::string& fileName, int videoPid, ShownStep* counted = nullptr,
                                          int64_t* shown = nullptr, bool ofProgram = false, int* kind = nullptr,
-                                         std::map<int, int64_t>* firstTimes = nullptr) const;
+                                         std::map<int, int64_t>* firstTimes = nullptr,
+                                         CountedVideo* pictures = nullptr) const;
     void endJoinFile();
+    void countSplitPacket(uint8_t* data, const uint8_t* end, int64_t carried);
     [[nodiscard]] int64_t joinedFileSpan(int64_t end, int64_t firstPicture, bool sameProgram) const;
     bool keepJoinSound(int pid, StreamType type, int64_t pts, const uint8_t* data = nullptr,
                        const uint8_t* dataEnd = nullptr, int64_t pesPayload = -1);
@@ -897,6 +998,7 @@ class TSDemuxer final : public AbstractDemuxer
     mutable int m_tail = 0;
     int64_t m_tailLeft = 0;
     int64_t m_gridSkip = 0;  // a later file of a join: the rest of the file before, in front of its first block
+    const uint8_t* m_countedAhead = nullptr;  // a packet whose pictures are counted already (countSplitPacket)
     int m_scale;
     int m_nptPos;
     const BufferedReaderManager& m_readManager;

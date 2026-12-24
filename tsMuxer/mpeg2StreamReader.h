@@ -94,6 +94,7 @@ class MPEG2StreamReader final : public MPEGStreamReader
     bool m_noRateSaid = false;   // the warning about a sequence header without a frame rate was given
     bool m_lastIFrame;
     bool m_firstFieldPending = false;  // the last picture was the first of two fields
+    int m_fieldStructure = 0;          // picture_structure of the last picture: which field, or a frame
     // The last sequence header with its sequence extensions, repeated at an I picture that has none (writeAdditionData)
     std::vector<uint8_t> m_seqHeaderCopy;
     bool m_matrixSinceSeqHeader = false;  // a quant matrix extension came after that sequence header

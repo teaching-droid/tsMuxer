@@ -511,7 +511,8 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
     // before findFrameExt: with delPulldown that takes the marks out of the picture, which is read again after a wait.
     const bool anchor = m_frame.pictureType != CodingType::Bidir;
     int64_t bShownFor = 0;
-    if (anchor && (m_frame.pictureType == CodingType::Intra || m_frame.tempRef != m_lastRef))
+    const bool laterFile = laterFileBetween(-1, byteOf(buff));  // the first picture of a later file of a join
+    if (anchor && (m_frame.pictureType == CodingType::Intra || m_frame.tempRef != m_lastRef || laterFile))
     {
         const int bRez = timeOfFollowingB(buff, bShownFor);
         if (bRez != 0)
@@ -527,8 +528,20 @@ int MPEG2StreamReader::decodePicture(uint8_t* buff)
     // its own. When both fields of a picture are I pictures, the second one started a new count, as an I picture
     // does, and was counted as one more picture: a frame longer at each such picture.
     const bool field = m_frame.picture_structure == 1 || m_frame.picture_structure == 2;
-    const bool secondField = field && m_firstFieldPending && m_frame.tempRef == m_lastRef;
+    const bool secondField = field && m_firstFieldPending && m_frame.tempRef == m_lastRef &&
+                             (!laterFile || m_frame.picture_structure != m_fieldStructure);
     m_firstFieldPending = field && !secondField;
+    m_fieldStructure = m_frame.picture_structure;
+    // ** THE FIRST PICTURE OF A LATER FILE IS A NEW ONE. ** Where a P or B picture there has the temporal reference of
+    // the last picture of the file before, it was taken for the second field of it and not counted: the pictures after
+    // it were shown a picture early against the sound. Only the other field of a picture split between the files is no
+    // new picture.
+    if (laterFile)
+    {
+        if (!secondField)
+            m_lastRef = -1;
+        dropLaterFiles(byteOf(buff));
+    }
 
     if (m_frame.pictureType == CodingType::Intra && !secondField)
     {
@@ -675,6 +688,10 @@ int MPEG2StreamReader::timeOfFollowingB(uint8_t* buff, int64_t& shownFor)
     static constexpr int MAX_B_PICTURES = 64;
     shownFor = 0;
     int lastRef = m_frame.tempRef;
+    int waiting = 0;               // the picture before is the first of two fields: which one
+    const uint8_t* before = buff;  // the picture before, from its start code value on, as decodePicture has it
+    bool ownExt = false;
+    bool ended = false;  // a sequence end code was read
     int bPictures = 0;
     for (uint8_t* nal = MpegUnitHeader::nextStartCode(buff + 1, m_bufEnd);;
          nal = MpegUnitHeader::nextStartCode(nal + 4, m_bufEnd))
@@ -682,11 +699,20 @@ int MPEG2StreamReader::timeOfFollowingB(uint8_t* buff, int64_t& shownFor)
         if (m_bufEnd - nal < 6)
             return m_eof ? 0 : NOT_ENOUGH_BUFFER;
         if (nal[3] == MPEG_SC_SEQ_END)
-            return 0;
+            ended = true;
         if (nal[3] == MPEG_SC_GOP)
             lastRef = -1;
+        // (the field that the picture at buff itself is, from its picture coding extension)
+        if (!ownExt && nal[3] == MPEG_SC_EXTENSION && static_cast<unsigned>(nal[4] >> 4) == MPEG_EXT_PICTURE_CODING)
+        {
+            ownExt = true;
+            if (m_bufEnd - nal < 8)
+                return m_eof ? 0 : NOT_ENOUGH_BUFFER;
+            waiting = (nal[6] & 3) == 3 ? 0 : nal[6] & 3;
+        }
         if (nal[3] != MPEG_SC_PICTURE)
             continue;
+        ownExt = true;
         const int ref = nal[4] << 2 | nal[5] >> 6;
         const auto type = static_cast<CodingType>((nal[5] >> 3) & 7);
         // The picture coding extension follows the picture header; MPEG-1 has none
@@ -696,6 +722,19 @@ int MPEG2StreamReader::timeOfFollowingB(uint8_t* buff, int64_t& shownFor)
         const bool codingExt =
             ext[3] == MPEG_SC_EXTENSION && static_cast<unsigned>(ext[4] >> 4) == MPEG_EXT_PICTURE_CODING;
         const bool frame = !codingExt || (ext[6] & 3) == 3;
+        const int field = frame ? 0 : ext[6] & 3;
+        // (the first picture of a later file is a new one, as decodePicture takes it)
+        const bool laterFile = laterFileBetween(byteOf(before), byteOf(nal + 3));
+        // ** THE B PICTURES A LATER FILE BEGINS WITH ARE WAITED FOR AFTER A SEQUENCE END CODE TOO. ** They are shown
+        // before the last I or P picture of the file before. That picture did not wait for them past the end code:
+        // times were given twice, and the sound came late by those B pictures.
+        if (ended && !laterFile)
+            return 0;
+        ended = false;
+        if (laterFile && (field == 0 || waiting == 0 || field == waiting))
+            lastRef = -1;
+        before = nal + 3;
+        waiting = ref == lastRef && waiting != 0 ? 0 : field;
         // the second field of a picture coded as two fields, counted as decodePicture counts it, also when both
         // fields are I pictures: such an I field ended the B pictures early
         if (ref == lastRef && (type != CodingType::Intra || !frame))

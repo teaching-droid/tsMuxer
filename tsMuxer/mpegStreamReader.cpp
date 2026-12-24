@@ -71,6 +71,7 @@ void MPEGStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bo
     {
         m_joinPending = false;
         m_joinPos = m_tmpBuffer + keptLen;
+        m_laterFiles.push_back(m_bytesGiven);
     }
     // ** A JOIN READ AS ONE STREAM BEGINS ITS LATER FILES TOO. ** A demuxer that reads the files of a join as one
     // stream (transport streams, Matroska) says where each later file begins in the data (addJoinStart); the reader
@@ -85,6 +86,7 @@ void MPEGStreamReader::setBuffer(uint8_t* data, const uint32_t dataLen, const bo
         // later files. Only the last one was kept, and a file between them went on with what the file before it left:
         // its loss, and the pictures before a hole of it, which were taken into the first hole of the next file and
         // closed it. Each start waits until the reader comes to it.
+        m_laterFiles.push_back(m_joinStarts.front());
         if (m_lossJoinByte > m_lastPictureByte)
             m_lossJoinAhead.push_back(m_joinStarts.front());
         else

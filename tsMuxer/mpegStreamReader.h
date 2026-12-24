@@ -3,6 +3,7 @@
 #ifndef MPEG_STREAM_READER_H_
 #define MPEG_STREAM_READER_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
@@ -290,6 +291,19 @@ class MPEGStreamReader : public AbstractStreamReader
     // Where a later file of a join begins in the buffer, until the reader has looked at its first picture; rebased
     // like m_cachedMarker
     uint8_t* m_joinPos = nullptr;
+    // whether a later file of a join begins in the data given after byte from and not after byte to
+    [[nodiscard]] bool laterFileBetween(const int64_t from, const int64_t to) const
+    {
+        return std::any_of(m_laterFiles.begin(), m_laterFiles.end(),
+                           [=](const int64_t start) { return start > from && start <= to; });
+    }
+    void dropLaterFiles(const int64_t to)
+    {
+        m_laterFiles.erase(
+            std::remove_if(m_laterFiles.begin(), m_laterFiles.end(), [=](const int64_t start) { return start <= to; }),
+            m_laterFiles.end());
+    }
+    std::vector<int64_t> m_laterFiles;  // the bytes of the data given where later files of a join begin
     bool m_joinPending = false;         // onJoinedFileStart: the next setBuffer begins a later file
     std::vector<int64_t> m_joinStarts;  // addJoinStart: the bytes of the data given where later files begin, in order
     int64_t m_bytesGiven = 0;           // the bytes given by setBuffer so far
