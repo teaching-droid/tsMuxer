@@ -239,7 +239,7 @@ class SimplePacketizerReader : public AbstractStreamReader
         int64_t atByte;
         int64_t toNs;
         int64_t atNs;  // for a PES mark (gapNs AbstractDemuxer::PES_MARK): PES_MARK_HOLE or PES_MARK_NEW_CLOCK, and
-                       // PES_MARK_VIDEO, PES_MARK_PICTURE_LOSS (with the picture's PID and count)
+                       // PES_MARK_VIDEO, PES_MARK_CUT_COUNTED, PES_MARK_PICTURE_LOSS (with the picture's PID and count)
         int64_t gapNs;
     };
     std::deque<Jump> m_timeJumps;  // addTimeJump, in the order they come

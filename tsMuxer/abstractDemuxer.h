@@ -269,7 +269,10 @@ class AbstractDemuxer
     // every mark of a track with a picture: the picture's PID times PES_MARK_PICTURE_PID, and times
     // PES_MARK_PICTURE_COUNT the packets of the picture missing by its counter SO FAR (a total of the file, or of a
     // join, that only grows, as MPEGStreamReader::LOSS_MARK_LOST counts them): the losses of the picture a sign stands
-    // for are those between the count at the mark before and the count at the sign.
+    // for are those between the count at the mark before and the count at the sign. atNs & PES_MARK_CUT_COUNTED (a
+    // later file of a join): the part of the frame that the end of the file before cut off was counted as sound of
+    // that file (TSDemuxer::keepJoinSound), so the reader does not take that frame, filled up with the first bytes of
+    // this file, for this file's first frame (SimplePacketizerReader::applyTimeJumps).
     static constexpr int64_t PES_MARK = -1;
     // ** A MARK OF SAMPLES MISSING. ** (gapNs) The samples of a PCM track do not go on at the byte of the mark: data of
     // the track is missing there, and its time is closed or given apart. No time goes with it: only a reader that
@@ -278,6 +281,7 @@ class AbstractDemuxer
     static constexpr int64_t PES_MARK_HOLE = 1;
     static constexpr int64_t PES_MARK_NEW_CLOCK = 2;
     static constexpr int64_t PES_MARK_VIDEO = 4;
+    static constexpr int64_t PES_MARK_CUT_COUNTED = 8;
     static constexpr int64_t PES_MARK_PICTURE_LOSS = 32;
     static constexpr int64_t PES_MARK_PICTURE_PID = 64;
     static constexpr int64_t PES_MARK_PICTURE_COUNT = INT64_C(1) << 19;

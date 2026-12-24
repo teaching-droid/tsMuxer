@@ -1850,6 +1850,9 @@ void SimplePacketizerReader::applyTimeJumps()
     bool pictureLoss = false;
     double markTo = 0.0;
     int64_t markAt = 0;
+    double newClockTo = 0.0;  // the last mark of a new clock passed here
+    int64_t newClockAt = -1;
+    bool cutCounted = false;
     while (!m_timeJumps.empty() && at >= m_timeJumps.front().atByte)
     {
         // Where the clock of the reader is not that of the demuxer's PES times (a first PES on another clock, or a
@@ -1888,6 +1891,12 @@ void SimplePacketizerReader::applyTimeJumps()
             }
             markTo = to;
             markAt = jump.atByte;
+            if ((jump.atNs & 3) == AbstractDemuxer::PES_MARK_NEW_CLOCK)
+            {
+                newClockTo = to;
+                newClockAt = jump.atByte;
+                cutCounted = (jump.atNs & AbstractDemuxer::PES_MARK_CUT_COUNTED) != 0;
+            }
         }
         else
         {
@@ -1895,11 +1904,32 @@ void SimplePacketizerReader::applyTimeJumps()
             m_curPts = std::abs(to - byGap) <= INTERNAL_PTS_FREQ ? to : byGap;
             m_markBaseSet = false;  // the clock was placed anew: the next mark measures the difference again
             mark = hole = video = pictureLoss = false;
+            newClockAt = -1;
             kind = 0;
             m_movePending = m_pictureLossPending = m_earlierWaits = false;
             m_signCount = 0;
         }
         m_timeJumps.pop_front();
+    }
+    // ** A FRAME THAT RUNS OVER THE START OF A LATER FILE. ** A frame cut off at the end of the file before, filled up
+    // with the first bytes of this one (MPEG audio, AAC), stands in the place of the first frame of this file: the
+    // clock of the file is measured at its start. Measured at the frame after it, the clock would be a frame off, which
+    // the next marks would take for a loss: the sound of the file would come a frame late.
+    //
+    // ** NOT WHERE THE DEMUXER COUNTED THE PART OF THAT FRAME AS SOUND OF THE FILE BEFORE. ** (PES_MARK_CUT_COUNTED:
+    // MPEG audio whose PES do not begin at a frame.) There the first PES kept of this file is due up to a frame later,
+    // and the frame of this file that the cut one ran into is a loss, which the next marks close: with the clock
+    // measured at the start there too, the sound of the file would come a frame early.
+    if (mark && !cutCounted && newClockAt >= 0 && newClockAt < at && m_lastFrameEnd == at && !m_joinBytes.empty() &&
+        m_joinBytes.front() < at)
+    {
+        const double frame = getFrameDuration();
+        m_curPts -= frame;
+        applyPesMark(newClockTo, true, false, false, false, true);
+        m_curPts += frame;
+        if (markAt != newClockAt)
+            applyPesMark(markTo, false, hole, video, pictureLoss, at == markAt);
+        return;
     }
     // The PES time is that of the first frame that begins in the PES: the frame here, where it begins at the PES's
     // first byte or right behind the frame before it. Where bytes were stepped over in front of it, frames of that PES

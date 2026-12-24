@@ -3392,8 +3392,54 @@ static int mpegAudioFrameSize(const uint8_t* p, const uint8_t* end)
     return samples / 8 * kbps * 1000 / sampleRate;
 }
 
+static bool beginsDtsCore(const uint8_t* data, const uint8_t* end)
+{
+    return data != nullptr && end - data >= 4 && data[0] == 0x7F && data[1] == 0xFE && data[2] == 0x80 &&
+           data[3] == 0x01;
+}
+
+// The size of the frame a sound PES begins with: AC-3, E-AC-3, MPEG audio of one size (mpegAudioFrameSize) and the core
+// of DTS; 0 where it begins with none of them
+static int soundFrameSize(const StreamType type, const uint8_t* data, const uint8_t* end)
+{
+    if (data == nullptr)
+        return 0;
+    switch (type)
+    {
+    case StreamType::AUDIO_AC3:
+    case StreamType::AUDIO_EAC3:
+    case StreamType::AUDIO_EAC3_SECONDARY:
+    case StreamType::AUDIO_EAC3_ATSC:
+        return AC3Codec::frameSizeAt(data, end);
+    case StreamType::AUDIO_MPEG1:
+    case StreamType::AUDIO_MPEG2:
+        return mpegAudioFrameSize(data, end);
+    case StreamType::AUDIO_DTS:
+        return end - data >= 8 && beginsDtsCore(data, end) ? ((data[5] & 3) << 12 | data[6] << 4 | data[7] >> 4) + 1
+                                                           : 0;
+    default:
+        return 0;
+    }
+}
+
+// The length of the AC-3 or E-AC-3 frame the data begins with, in 90 kHz ticks; 0 where it does not or none is told. A
+// PES of E-AC-3 can hold frames that add channels to the one before and have no length of their own: where the frames
+// of its size do not make up the step, they are not counted (keepJoinSound).
+static int64_t ac3FrameTicks(const uint8_t* data, const uint8_t* end)
+{
+    static constexpr int RATES[3] = {48000, 44100, 32000};
+    static constexpr int BLOCKS[4] = {1, 2, 3, 6};
+    if (data == nullptr || end - data < 6 || data[0] != 0x0B || data[1] != 0x77)
+        return 0;
+    const int rate = data[4] >> 6;
+    const int bsid = data[5] >> 3;
+    if (rate == 3 || (bsid > 8 && bsid <= 10))
+        return 0;
+    return INT64_C(256) * (bsid > 10 ? BLOCKS[data[4] >> 4 & 3] : 6) * 90000 / RATES[rate];
+}
+
 // The length of the whole AAC frames in ADTS at the start of data, in 90 kHz ticks, as an AAC reader counts them (1024
-// samples a raw data block); 0 where the data does not begin with one.
+// samples a raw data block); 0 where the first one is cut short, -1 where the data does not begin with a whole header.
 static int64_t adtsLength(const std::vector<uint8_t>& data)
 {
     static constexpr int RATES[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
@@ -3412,7 +3458,9 @@ static int64_t adtsLength(const std::vector<uint8_t>& data)
         samples += INT64_C(1024) * ((data[at + 6] & 3) + 1);
         at += length;
     }
-    return rate != 0 ? samples * 90000 / rate : 0;
+    if (rate != 0)
+        return samples * 90000 / rate;
+    return data.size() >= 7 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0 ? 0 : -1;
 }
 
 // ** THE REST OF A PES ONLY WHERE IT IS THE REST. ** A later file of a join that begins inside a PES of a sound track
@@ -3432,6 +3480,20 @@ void TSDemuxer::checkPesRest(const int pid, const bool pesStart, const int count
     // a PES start counts anew: what it declares is taken where its time is (keepJoinSound), none where it has none
     if (pesStart)
     {
+        sound.pesWhole = sound.pesDeclared >= 0 && sound.pesRead >= sound.pesDeclared;
+        sound.pesShort = sound.pesDeclared >= 0 && sound.pesRead < sound.pesDeclared;
+        // the bytes the next file began with do not fill that PES to its length: they were the end of another one,
+        // where the counter followed on by chance, and make no frame with those before them, unless the reader takes
+        // any bytes for the rest of a frame (fillsUp)
+        sound.otherBytes = 0;
+        if (sound.ownBytes >= 0 && sound.pesDeclared >= 0 && sound.pesRead != sound.pesDeclared)
+        {
+            sound.pesWhole = false;
+            sound.otherBytes = sound.pesBytes - sound.ownBytes;
+            if (!sound.fillsUp)
+                sound.pesBytes = sound.ownBytes;
+        }
+        sound.ownBytes = -1;
         sound.pesDeclared = -1;
         sound.pesRead = 0;
     }
@@ -3439,16 +3501,13 @@ void TSDemuxer::checkPesRest(const int pid, const bool pesStart, const int count
     const bool rest = pesStart || sound.counterFile == file || sound.counterFile == -1 ||
                       ((sound.pesDeclared < 0 || sound.pesRead < sound.pesDeclared) &&
                        (m_joinOneClock || counter == ((sound.lastCounter + 1) & 15)));
+    if (rest && !pesStart && sound.counterFile != file && sound.counterFile != -1 && !m_joinOneClock &&
+        sound.ownBytes < 0)
+        sound.ownBytes = sound.pesBytes;
     sound.counterFile = file;
     sound.lastCounter = counter;
     if (!rest)
         m_joinDrop[pid] = 1;  // to its next PES, which decides anew (keepJoinSound)
-}
-
-static bool beginsDtsCore(const uint8_t* data, const uint8_t* end)
-{
-    return data != nullptr && end - data >= 4 && data[0] == 0x7F && data[1] == 0xFE && data[2] == 0x80 &&
-           data[3] == 0x01;
 }
 
 // Whether the PES begins with a frame that stands on its own: an AC-3 frame, a DTS core or, as each of its packets has
@@ -3517,16 +3576,47 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
             // part counts with it.
             if (sound.pesBytes >= 0)
             {
-                const int64_t lastLen = sound.sizedFrames && sound.stepBytes > 0
-                                            ? sound.step * sound.pesBytes / sound.stepBytes
-                                            : sound.step;
-                sound.end = sound.lastPes + (std::min)(lastLen, sound.step);
+                int64_t lastLen = sound.sizedFrames && sound.stepBytes > 0
+                                      ? sound.step * sound.pesBytes / sound.stepBytes
+                                      : sound.step;
+                // ** A FRAME CUT OFF AT THE END OF THE FILE IS NO SOUND. ** A file cut anywhere ends inside a frame,
+                // which the reader leaves out, or makes one of with the start of the next file. Its part was counted
+                // as sound: the sound of the next file came up to a frame early, and after a gap its first frame came
+                // in front of the gap. Only the whole frames count, where the PES holds frames of one size.
+                // Where the end of another PES follows it, the whole frames of that one are sound as well: behind the
+                // cut frame the reader finds the next one.
+                //
+                // ** UNLESS ITS PART WAS COUNTED, WHICH THE READER IS TOLD. ** MPEG audio whose PES do not begin at a
+                // frame, as some broadcast recordings carry it, has no frames here that can be told apart: the part of
+                // the cut frame is counted as sound, as before. Its reader fills the cut frame up with the first bytes
+                // of the next file, and would take it for that file's first frame, as it does where the frame is left
+                // out here: the sound of the next file would come a frame early. So it is told with the marks of that
+                // file (PES_MARK_CUT_COUNTED), and takes the frame the cut one ran into for a loss.
+                int64_t most = sound.step;
+                sound.cutCounted = sound.offFrame;
+                if (const int64_t size = sound.frameBytes;
+                    !sound.pesWhole && size > 0 && sound.stepBytes >= size && sound.stepBytes % size == 0 &&
+                    (sound.frameTicks == 0 ||
+                     std::abs(sound.step - sound.stepBytes / size * sound.frameTicks) < sound.frameTicks / 2) &&
+                    (sound.otherBytes > 0 || sound.pesShort || sound.pesBytes % size != 0))
+                {
+                    const int64_t frames = sound.pesBytes / size + (sound.fillsUp ? 0 : sound.otherBytes / size);
+                    lastLen = sound.step * frames / (sound.stepBytes / size);
+                    if (sound.otherBytes > 0)
+                        most = lastLen;
+                    sound.cutCounted = false;
+                }
+                // (nor is a PES of which the file holds the header only)
+                else if (sound.pesShort && sound.pesBytes == 0 && sound.otherBytes == 0)
+                    lastLen = 0;
+                sound.end = sound.lastPes + (std::min)(lastLen, most);
                 // ** THE FRAMES OF THE LAST PES OF AAC, COUNTED. ** AAC in ADTS has no constant bit rate, and its end
                 // was taken as the last PES plus the shortest step between two PES: 2 frames, where a broadcast
                 // recording carries AAC in PES of 2 to 12 frames. Where the joint was a gap, the sound of the next
                 // file came late by the frames of that PES past the second, 64 ms for a last PES of 5 frames. The
-                // whole frames of the PES, as its reader gets them, now tell where the sound before ends.
-                if (const int64_t adts = adtsLength(sound.adtsPes); adts > 0)
+                // whole frames of the PES, as its reader gets them, now tell where the sound before ends. A PES cut off
+                // inside its first frame, behind the header, has none.
+                if (const int64_t adts = adtsLength(sound.adtsPes); adts > 0 || (adts == 0 && !sound.pesWhole))
                     sound.end = sound.lastPes + adts;
                 // ** PES OF DIFFERENT LENGTHS. ** On one clock, where the sound of this file is due after the last PES
                 // of the file before by no more than the longest PES of the sound, that PES holds the frames up to
@@ -3630,6 +3720,10 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
         if (sound.prevPts != -1 && pts > sound.prevPts && pts - sound.prevPts < 90000)
             sound.longestStep = (std::max)(sound.longestStep, pts - sound.prevPts);
         sound.pesBytes = 0;
+        sound.frameBytes = soundFrameSize(type, data, dataEnd);
+        sound.frameTicks = ac3FrameTicks(data, dataEnd);
+        sound.offFrame = (type == StreamType::AUDIO_MPEG1 || type == StreamType::AUDIO_MPEG2) && data != nullptr &&
+                         dataEnd - data >= 2 && (data[0] != 0xFF || (data[1] & 0xE0) != 0xE0);
         sound.adtsPes.clear();
     }
     sound.prevPts = pts;
@@ -3637,6 +3731,7 @@ bool TSDemuxer::keepJoinSound(const int pid, const StreamType type, const int64_
                         type == StreamType::AUDIO_MPEG1 || type == StreamType::AUDIO_MPEG2 ||
                         type == StreamType::AUDIO_LPCM;
     sound.adts = type == StreamType::AUDIO_AAC;
+    sound.fillsUp = sound.adts || type == StreamType::AUDIO_MPEG1 || type == StreamType::AUDIO_MPEG2;
     m_joinSoundPid[pid] = 1;
     if (sound.lastPts == -1 || pts > sound.lastPts)
         sound.lastPts = pts;
@@ -3822,11 +3917,16 @@ void TSDemuxer::noteSoundGap(const int pid, const int64_t pts, const bool cutPar
             }
             if (hole && !newClock && now.markPts != INT64_MIN && now.markPts < pts)
                 m_soundTimes.soundLost(pid, now.markPts, pts);
+            // (whether the part of the frame cut off at the end of the file before was counted as its sound,
+            // keepJoinSound)
+            const auto joined = m_joinSound.find(pid);
+            const bool cutCounted = joined != m_joinSound.end() && joined->second.cutCounted;
             m_soundJumps[pid].push_back(TimeJump{m_handedBytes[pid], (markPts - before.origin) * 100000 / 9,
                                                  (newClock ? PES_MARK_NEW_CLOCK
                                                   : hole   ? PES_MARK_HOLE
                                                            : 0) |
-                                                     (videoSeen ? PES_MARK_VIDEO : 0) | sign,
+                                                     (videoSeen ? PES_MARK_VIDEO : 0) |
+                                                     (cutCounted ? PES_MARK_CUT_COUNTED : 0) | sign,
                                                  PES_MARK});
             now.markPts = pts;
             now.markLost = lostPackets;

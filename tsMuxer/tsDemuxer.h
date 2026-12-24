@@ -306,6 +306,12 @@ class TSDemuxer final : public AbstractDemuxer
         int64_t stepBytes = 0;     // the bytes of the sound of the PES (of one time) that gave the step
         int64_t pesBytes = 0;      // the bytes of the sound of the PES (of one time) being read
         bool sizedFrames = false;  // a constant bit rate: the size of a PES tells its length
+        int frameBytes = 0;        // the size of the frame the PES being read begins with, where it can be told
+        int64_t frameTicks = 0;    // and its length, for AC-3 and E-AC-3
+        bool pesWhole = false;     // the PES before was read at the length it declares
+        bool pesShort = false;     // it was read short of it
+        bool offFrame = false;     // MPEG audio: the PES being read does not begin with a frame
+        bool cutCounted = false;   // the part of the frame the end of the file before cut off was counted as its sound
         bool dtsCore = false;      // a PES began with a DTS core frame
         // where the sound of the file being read is on the timeline of the join, less its own times; INT64_MIN: not
         // known
@@ -316,6 +322,10 @@ class TSDemuxer final : public AbstractDemuxer
         int64_t pesRead = 0;
         int lastCounter = -1;
         int64_t counterFile = -1;
+        // what the last PES of the file before held of its own, where the next file goes on inside a PES (-1: not so)
+        int64_t ownBytes = -1;
+        int64_t otherBytes = 0;        // those the next file began with, where they are the end of another PES
+        bool fillsUp = false;          // MPEG audio, AAC: the reader fills a cut frame up with the bytes after it
         bool adts = false;             // AAC in ADTS, whose PES are kept (adtsPes) to count their frames
         std::vector<uint8_t> adtsPes;  // the bytes of the sound of the PES (of one time) being read
     };
