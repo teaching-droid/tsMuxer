@@ -2,8 +2,7 @@ Third-party software included in the Qt 6.8.3 of the Windows packages
 =====================================================================
 
 The Windows packages hold Qt 6.8.3: Qt Core, Qt Gui, Qt Widgets and Qt Network with the platform, style, image
-format and TLS plugins as libraries beside tsMuxerGUI.exe, or Qt Core, Qt Gui, Qt Widgets and the Windows platform
-plugin built into tsMuxerGUI.exe in the stand-alone package. Qt itself includes the software below. Each part is
+format and TLS plugins as libraries beside tsMuxerGUI.exe. Qt itself includes the software below. Each part is
 listed with its version where Qt gives one, its copyright and its license text, as Qt 6.8.3 gives them in its
 source (qt_attribution.json). The list is that of the Qt modules named above; a part a build leaves out may still
 be listed.
