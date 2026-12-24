@@ -38,7 +38,7 @@ class HeaderBits
 
 struct FieldPlace
 {
-    uint8_t Vc1SimpleMainHeader::* member;
+    uint8_t Vc1SimpleMainHeader::*member;
     unsigned bits;
 };
 

@@ -237,12 +237,12 @@ class MuxerManager final
     void checkTimeshiftFitsClock();
 
    private:
-    std::vector<double> m_chapters;        // chapter start times in seconds, applied once the muxer exists
-    std::vector<AVChapter> m_chapterInfo;  // the same chapters with their names, when known
-    std::vector<double> m_placedChapters;  // the next, moved by the closed pauses and by the cut
-    std::vector<double> m_placedAsGiven;   // the same ones without the pauses
-    std::vector<double> m_givenChapters;   // --custom-chapters or --chapters-file, on the source's timeline
-    std::vector<AVChapter> m_givenChapterInfo;               // the names of the second
+    std::vector<double> m_chapters;             // chapter start times in seconds, applied once the muxer exists
+    std::vector<AVChapter> m_chapterInfo;       // the same chapters with their names, when known
+    std::vector<double> m_placedChapters;       // the next, moved by the closed pauses and by the cut
+    std::vector<double> m_placedAsGiven;        // the same ones without the pauses
+    std::vector<double> m_givenChapters;        // --custom-chapters or --chapters-file, on the source's timeline
+    std::vector<AVChapter> m_givenChapterInfo;  // the names of the second
     std::optional<std::vector<AVChapter>> m_storedChapters;  // of the source, as they are stored
     std::string m_chaptersPastEnd;                           // what is said of those at or after the end of the cut
     std::map<int, int64_t> m_shownFrom;  // per track, the earliest time of its packets, before a cut

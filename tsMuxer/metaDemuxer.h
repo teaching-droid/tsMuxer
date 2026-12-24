@@ -459,7 +459,7 @@ class METADemuxer final : public AbstractDemuxer
     int m_matroskaOutput = 0;                                       // setMatroskaOutput: 0 other, 1 Matroska, 2 WebM
     bool m_demuxOutput = false;                                     // setDemuxOutput
     int64_t m_cutEnd = 0;
-    bool m_dvLayerNoted = false;                                    // addDvLayers said why it made no layer
+    bool m_dvLayerNoted = false;  // addDvLayers said why it made no layer
     bool m_dvLayerOtherWay =
         false;                     // addDvLayers met an HEVC track of a join, a playlist or a file without a container
     bool m_dvLayerMaking = false;  // setDvLayerMaking

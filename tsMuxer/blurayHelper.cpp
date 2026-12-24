@@ -877,8 +877,8 @@ bool BlurayHelper::writeBluRayFiles(const MuxerManager& muxer, const bool usedBl
 
     KeptNavigation kept;
     const bool keep = !addTo.empty() && keepNavigation(addTo, static_cast<char>(indexBytes[5]), mplsNum, kept);
-    const std::vector<std::uint8_t> indexData = keep ? keptIndexData(indexBytes, fileSize, kept)
-                                                     : std::vector<std::uint8_t>(indexBytes, indexBytes + fileSize);
+    const std::vector<std::uint8_t> indexData =
+        keep ? keptIndexData(indexBytes, fileSize, kept) : std::vector<std::uint8_t>(indexBytes, indexBytes + fileSize);
 
     if (!file->open((prefix + "BDMV/index.bdmv").c_str(), AbstractOutputStream::ofWrite))
     {

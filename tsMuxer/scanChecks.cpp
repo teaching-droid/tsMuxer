@@ -174,8 +174,8 @@ double fieldStep(const std::vector<int64_t>& times)
     return whole * 10 >= steps.size() * 9 ? field : 0.0;
 }
 
-// Whether a picture whose time goes back is a B picture, shown before the few read ahead of it: after a new start of the
-// times every picture before it would be later. times: those before it
+// Whether a picture whose time goes back is a B picture, shown before the few read ahead of it: after a new start of
+// the times every picture before it would be later. times: those before it
 bool readAhead(const std::vector<int64_t>& times, const int64_t time)
 {
     static constexpr std::ptrdiff_t LAST = 16, MOST_AHEAD = 5;
@@ -349,7 +349,8 @@ FrameTimes FrameTimes::judge(const ScanChecks::Source& source)
     if (r.followed && source.cut)
     {
         // only the pictures that are muxed count
-        const auto from = static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), source.from) - shown.begin());
+        const auto from =
+            static_cast<size_t>(std::lower_bound(shown.begin(), shown.end(), source.from) - shown.begin());
         const auto to = static_cast<size_t>(std::upper_bound(shown.begin(), shown.end(), source.to) - shown.begin());
         shown = from < to ? std::vector<int64_t>(shown.begin() + static_cast<std::ptrdiff_t>(from),
                                                  shown.begin() + static_cast<std::ptrdiff_t>(to))
@@ -376,8 +377,8 @@ FrameTimes FrameTimes::judge(const ScanChecks::Source& source)
     for (const auto& times : clocks) r.span += times.back() - times.front();
     r.clocks = static_cast<int>(clocks.size());
     // (a join of files that are each too short is no measure of a rate)
-    const bool longEnough = std::any_of(clocks.begin(), clocks.end(),
-                                        [](const auto& times) { return times.size() >= FEWEST_PICTURES; });
+    const bool longEnough =
+        std::any_of(clocks.begin(), clocks.end(), [](const auto& times) { return times.size() >= FEWEST_PICTURES; });
     if (!longEnough || r.damaged)
         return r;
 

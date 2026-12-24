@@ -254,9 +254,9 @@ class MatroskaDemuxer final : public IOContextDemuxer
     MediaPacket m_handed;                 // the one handed out last, whose bytes go at the next read
     bool m_allRead = false;               // the end of the data was met
     std::vector<int> m_frameSizes;        // of the block being read
-    bool m_demuxEnded = false;      // simpleDemuxBlock has met the end of the stream
-    int64_t m_joinShiftNs = 0;      // a plain join: where the part being read is put, against its own clock
-    bool m_tracksFinished = false;  // the converters were asked for what they still held
+    bool m_demuxEnded = false;            // simpleDemuxBlock has met the end of the stream
+    int64_t m_joinShiftNs = 0;            // a plain join: where the part being read is put, against its own clock
+    bool m_tracksFinished = false;        // the converters were asked for what they still held
     bool queueFinalPackets();
     // The segment title, whole: a char[1024] cut a longer one at 1023 bytes, inside a letter outside ASCII if one was
     // there, and a Matroska output carried the cut title
@@ -340,11 +340,11 @@ class MatroskaDemuxer final : public IOContextDemuxer
     // A sound track of one file that has no block for a while, with the picture going on (see noteSoundGap), in ns
     struct SoundGap
     {
-        int64_t origin = -1;        // the first block of the track, the start of its reader's own clock
-        int64_t prev = -1;          // the latest block time
-        int64_t prevLen = 0;        // the length of its frames (soundLenNs); 0: not known
-        int64_t step = 0;           // the shortest step from one block to the next
-        int64_t lastStep = 0;       // the step from the block before it to it; 0: not known
+        int64_t origin = -1;             // the first block of the track, the start of its reader's own clock
+        int64_t prev = -1;               // the latest block time
+        int64_t prevLen = 0;             // the length of its frames (soundLenNs); 0: not known
+        int64_t step = 0;                // the shortest step from one block to the next
+        int64_t lastStep = 0;            // the step from the block before it to it; 0: not known
         std::array<int64_t, 8> steps{};  // the last ones
         size_t stepCount = 0;
         // the longest of them that another one is as long as
@@ -739,9 +739,9 @@ class MatroskaDemuxer final : public IOContextDemuxer
 
     std::map<uint64_t, AVChapter> chapters;
     MemoryBlock m_tmpBuffer;
-    int64_t m_clusterUnpacked = 0;  // what the compressed blocks of the cluster being read grew by when unpacked
-    bool m_unpackSaid = false;      // a cluster that unpacked to more than that was said
-    int64_t m_demuxedTime = -1;     // the latest block time read, as the packets carry it (getDemuxedTime)
+    int64_t m_clusterUnpacked = 0;   // what the compressed blocks of the cluster being read grew by when unpacked
+    bool m_unpackSaid = false;       // a cluster that unpacked to more than that was said
+    int64_t m_demuxedTime = -1;      // the latest block time read, as the packets carry it (getDemuxedTime)
     bool m_beginsPastClock = false;  // the first block lies past the last time the packets' clock is used for
 };
 

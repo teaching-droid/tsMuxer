@@ -233,7 +233,7 @@ class File : public AbstractOutputStream
     void* m_impl;
     std::string m_name;
     mutable int64_t m_pos;
-    mutable bool m_noted = false;  // this file is noted as read (readFiles)
+    mutable bool m_noted = false;                    // this file is noted as read (readFiles)
     mutable std::atomic<bool> m_readFailed = false;  // asked by another thread than the reading one
     ImageView* m_view = nullptr;
     DryView* m_dry = nullptr;

@@ -1629,8 +1629,8 @@ void MPEGStreamReader::updateFPS(void* curNALUnit, uint8_t* buff, uint8_t* nextN
         // ** fps= OF THE LINE IS WRITTEN INTO A STREAM THAT STATES NO RATE. ** Each of its parameter sets is given
         // the timing of that rate, so the stream itself says it, in a demux as in a mux. A demux of a progressive
         // stream writes the rate of the container too where the container states that every picture lasts the same
-        // (rateIsConstant of METADemuxer). The rate of the fallback, a container rate that varies or cannot be told, and a
-        // container rate in a mux or for an interlaced stream, are left out of the stream.
+        // (rateIsConstant of METADemuxer). The rate of the fallback, a container rate that varies or cannot be told,
+        // and a container rate in a mux or for an interlaced stream, are left out of the stream.
         const bool fromLine = m_rateFromLine && !m_fpsFromContainer;
         // (once written, the rate of the container is written into every parameter set after: the first one, read
         // again with that rate in it, is taken as the stream's own above)
@@ -1643,8 +1643,8 @@ void MPEGStreamReader::updateFPS(void* curNALUnit, uint8_t* buff, uint8_t* nextN
         {
             if (m_demuxMode)
                 LTRACE(LT_INFO, 2,
-                       getCodecInfo().displayName << " stream doesn't contain fps field. " << m_fps
-                                                  << " fps" << (fromLine ? "" : " of the container")
+                       getCodecInfo().displayName << " stream doesn't contain fps field. " << m_fps << " fps"
+                                                  << (fromLine ? "" : " of the container")
                                                   << " is written into the demuxed stream.");
             else
                 LTRACE(LT_INFO, 2,

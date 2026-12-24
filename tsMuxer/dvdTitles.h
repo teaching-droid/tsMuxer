@@ -67,7 +67,7 @@ struct DvdTitles
     double minSeconds = 120;
     bool minApplied = true;
     std::string unread;  // why the system refused to read the IFO file of a title set and its copy; else empty
-    std::string video;  // "MPEG-2 720x576 25 fps 16:9" of the title set of the main title
+    std::string video;   // "MPEG-2 720x576 25 fps 16:9" of the title set of the main title
 };
 
 // The VIDEO_TS folder of a path (VIDEO_TS itself, the folder holding it, or a disc image), also inside an image; empty

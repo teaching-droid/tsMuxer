@@ -845,7 +845,7 @@ class TSDemuxer final : public AbstractDemuxer
     // before and after it
     int64_t m_gapVideoShown = -1;
     std::pair<int64_t, int64_t> m_videoJumpOn{-1, -1};
-    int m_videoJumps = 0;         // how often the first video's time jumped (a discontinuity), see noteSoundGap
+    int m_videoJumps = 0;  // how often the first video's time jumped (a discontinuity), see noteSoundGap
     void noteSoundGap(int pid, int64_t pts, bool cutPart, StreamType type, bool pauses, bool damagedPes);
     // The last PES with a time of a video track, for a loss after it (noteVideoLoss)
     struct PesAt

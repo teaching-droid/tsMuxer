@@ -78,7 +78,7 @@ class Caught
     mutable std::string m_reason;  // (note tells it to one that is const for its owner)
     Caught* const m_before;
 };
-std::string takeSkipped();  // the reason of the first one not noted, or nothing; it is forgotten
+std::string takeSkipped();             // the reason of the first one not noted, or nothing; it is forgotten
 void skip(const std::string& reason);  // notes it as one that an Aside met; an empty one is none
 void note(const std::string& reason);
 bool any();

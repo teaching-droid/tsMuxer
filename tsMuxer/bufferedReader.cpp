@@ -266,8 +266,8 @@ void BufferedReader::thread_main()
                 std::unique_lock busy(m_processMtx);
                 if (!data->m_deleted)
                 {
-                    // ** THE END IS TOLD WITH THE LAST BLOCK. ** It was set before the size of the last, short block of a
-                    // join was: a readBlock that looked in between took the end with no data, and the block was lost.
+                    // ** THE END IS TOLD WITH THE LAST BLOCK. ** It was set before the size of the last, short block of
+                    // a join was: a readBlock that looked in between took the end with no data, and the block was lost.
                     bool atEnd = false;
                     int bytesReaded = data->readBlock(buffer, data->m_blockSize);
                     if (data->m_lastBlock)

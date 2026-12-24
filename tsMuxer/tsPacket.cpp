@@ -116,10 +116,7 @@ int read16Advance(uint8_t** pos)
 }
 }  // namespace
 
-TS_program_association_section::TS_program_association_section() : transport_stream_id(0)
-{
-    m_nitPID = -1;
-}
+TS_program_association_section::TS_program_association_section() : transport_stream_id(0) { m_nitPID = -1; }
 
 bool TS_program_association_section::deserialize(uint8_t* buffer, const int buf_size, const bool checkCrc)
 {

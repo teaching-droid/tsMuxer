@@ -1066,7 +1066,8 @@ int VVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Medi
     // On a disc the parameter sets come at every IRAP picture, where a player starts after a seek, as for HEVC
     // (hevcStreamReader.cpp, writeAdditionData)
     const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.packetFlags & MediaPacket::IS_IFRAME);
-    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
+    const bool needInsSpsPps =
+        (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
     if (needInsSpsPps)
     {
         avPacket.packetFlags |= MediaPacket::IS_SPS_PPS_IN_GOP;

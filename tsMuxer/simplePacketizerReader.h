@@ -185,9 +185,9 @@ class SimplePacketizerReader : public AbstractStreamReader
     std::vector<uint8_t> m_tmpBuffer;
     int64_t m_processedBytes;
     int64_t m_lostBytes;
-    int64_t m_readBytes;  // see getReadSize(), summed in setBuffer
-    int64_t m_damagedBytes = 0;  // of the track, and not handed on to the reader (addDamagedBytes)
-    bool m_everSynced;    // a frame of this codec has been found at least once
+    int64_t m_readBytes;                     // see getReadSize(), summed in setBuffer
+    int64_t m_damagedBytes = 0;              // of the track, and not handed on to the reader (addDamagedBytes)
+    bool m_everSynced;                       // a frame of this codec has been found at least once
     const CodecInfo* m_sentCodec = nullptr;  // getCodecInfo() as the last frame sent left it
     // Past the last byte of a metadata tag run that the recogniser WALKED AND VERIFIED at the
     // current search position, or the position itself when there is none. A frame search may
@@ -221,7 +221,7 @@ class SimplePacketizerReader : public AbstractStreamReader
     uint64_t m_frameNum;
     int m_firstFreq = 0;  // the sample rate of the first frame, for the warning of a later one (readPacket)
     bool m_laterFreqSaid = false;
-    bool m_joinSeen = false;  // onJoinedFileStart: a later file of a join has begun, whose rate may differ
+    bool m_joinSeen = false;           // onJoinedFileStart: a later file of a join has begun, whose rate may differ
     std::vector<int64_t> m_joinBytes;  // addJoinStart: where later files begin, not reached yet
     // The warning that a later file of a join has another sample rate than the first, once (readPacket, and
     // AC3StreamReader::readPacketTHD for the rate of its TrueHD)
@@ -349,9 +349,9 @@ class SimplePacketizerReader : public AbstractStreamReader
     void keepWaitingStep();
     void settleEarlierStep();
     double pictureStep();
-    void moveClock(double ahead);  // the sound goes on at its own time, ahead later
-    double m_markGap = 0.0;        // the moves of the clock not yet asked for (takeMarkGap)
-    double m_lastMarkCur = 0.0;    // how far this sound was at the last PES mark
+    void moveClock(double ahead);     // the sound goes on at its own time, ahead later
+    double m_markGap = 0.0;           // the moves of the clock not yet asked for (takeMarkGap)
+    double m_lastMarkCur = 0.0;       // how far this sound was at the last PES mark
     double m_pesLen[2] = {0.0, 0.0};  // the sound counted between the last PES marks, the newest first
 
    public:

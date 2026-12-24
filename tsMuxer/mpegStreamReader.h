@@ -264,8 +264,8 @@ class MPEGStreamReader : public AbstractStreamReader
     bool m_fpsFromContainer = false;
     std::function<bool()> m_rateConstantSource;
     bool m_containerRateWritten = false;  // the rate of the container was written into the stream (updateFPS)
-    int m_containerRateConstant = -1;  // m_rateConstantSource asked: 1 constant, 0 not; -1 not asked yet
-    double m_speedChangedFrom = 0;  // speedChangedFrom()
+    int m_containerRateConstant = -1;     // m_rateConstantSource asked: 1 constant, 0 not; -1 not asked yet
+    double m_speedChangedFrom = 0;        // speedChangedFrom()
     int64_t m_pcrIncPerFrame;
     int64_t m_pcrIncPerField;
     // What a scan says of the stream (streamReport.h): a reader that knows its pictures gives them as they begin,
@@ -446,7 +446,7 @@ class MPEGStreamReader : public AbstractStreamReader
     // whether a mark is on another clock than the hole whose marks a walk began after (byte from)
     [[nodiscard]] bool otherClock(int64_t from, const LossMark& mark, int64_t& decodedTo) const;
     std::vector<int64_t> m_clockStarts;  // LOSS_MARK_CLOCK: the bytes where the clock goes on anew, in order
-    int64_t m_lossBaseDts = 0;  // and of the decoding times
+    int64_t m_lossBaseDts = 0;           // and of the decoding times
     std::vector<int64_t> m_baseDtsCandidates;
     bool m_afterLoss = false;     // a loss lies behind, and no key picture came since
     bool m_lossDtsMoved = false;  // its decoding times were moved already (lossMove)
@@ -458,7 +458,7 @@ class MPEGStreamReader : public AbstractStreamReader
     int64_t m_lossAtByte = -1;
     int64_t m_lossMovedByte = -1;
     int64_t m_lossTimedByte = -1;  // the same, or the one it was at that time already
-    int m_lossOutcome = 0;        // takeLossOutcome
+    int m_lossOutcome = 0;         // takeLossOutcome
     // of the loss behind: the time of the pictures lost (-1: not to be told), the count before its first loss and
     // the highest count of its marks after it, and the last PES before a loss (its byte, decoding time, whether it is
     // timed, and the count there)

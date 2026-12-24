@@ -560,9 +560,11 @@ void SingleFileMuxer::writeForcedVobSub(const int streamIndex, const MediaPacket
     if (forced.failed || !source || !source->vobSubFileOutput())
         return;
     std::vector<VobSubForcedTrack::Unit> units;
-    forced.track.push(
-        {avPacket.presentTime, avPacket.shownDuration, std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize), {}},
-        units);
+    forced.track.push({avPacket.presentTime,
+                       avPacket.shownDuration,
+                       std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize),
+                       {}},
+                      units);
     if (units.empty())
         return;
     if (!forced.open)
@@ -614,8 +616,9 @@ bool SingleFileMuxer::muxPacket(MediaPacket& avPacket)
     if (const auto forced = m_forcedPgs.find(avPacket.trackNo); forced != m_forcedPgs.end())
     {
         std::deque<PgsForcedFilter::Segment> segments;
-        forced->second.track.push(avPacket.payload, static_cast<size_t>(avPacket.payloadSize), internalClockToPts(avPacket.presentTime),
-                                  internalClockToPts(avPacket.decodeTime), segments);
+        forced->second.track.push(avPacket.payload, static_cast<size_t>(avPacket.payloadSize),
+                                  internalClockToPts(avPacket.presentTime), internalClockToPts(avPacket.decodeTime),
+                                  segments);
         if (!segments.empty())
             writeForcedPgs(avPacket.trackNo, segments);
     }
@@ -623,7 +626,8 @@ bool SingleFileMuxer::muxPacket(MediaPacket& avPacket)
     // decoder handed the pair reports inconsistent timestamps or refuses the file outright. Each
     // output of this track says which of the two it wants, so the same packet can go to the file
     // holding the pair and to the file holding its own half, in one pass over the source.
-    const bool isCore = (avPacket.packetFlags & MediaPacket::IS_CORE_PACKET) || isTrueHDCorePacket(avPacket.payload, avPacket.payloadSize);
+    const bool isCore = (avPacket.packetFlags & MediaPacket::IS_CORE_PACKET) ||
+                        isTrueHDCorePacket(avPacket.payload, avPacket.payloadSize);
     bool rez = true;
     for (StreamInfo* streamInfo : m_streamInfo[avPacket.trackNo])
         if (streamInfo->takes(isCore))
@@ -656,10 +660,10 @@ bool SingleFileMuxer::muxPacketTo(StreamInfo* streamInfo, MediaPacket& avPacket)
     // made against what is really about to be written.
     const uint8_t* outData = avPacket.payload;
     auto* const vobSub = dynamic_cast<MatroskaCopyStreamReader*>(streamInfo->m_codecReader);
-    const int outSize =
-        vobSub && vobSub->vobSubFileOutput()
-            ? vobSub->packVobSub(avPacket.presentTime, avPacket.payload, static_cast<size_t>(avPacket.payloadSize), &outData)
-            : avPacket.producer->prepareDemuxPacket(avPacket.payload, avPacket.payloadSize, &outData);
+    const int outSize = vobSub && vobSub->vobSubFileOutput()
+                            ? vobSub->packVobSub(avPacket.presentTime, avPacket.payload,
+                                                 static_cast<size_t>(avPacket.payloadSize), &outData)
+                            : avPacket.producer->prepareDemuxPacket(avPacket.payload, avPacket.payloadSize, &outData);
 
     // If the frame would overflow the output buffer, force a flush first.
     // The buffer is blockSize + MAX_AV_PACKET_SIZE + ADD_DATA_SIZE; frames
@@ -879,8 +883,8 @@ bool SingleFileMuxer::close()
                 }
                 if (why.empty() && nameTaken(newName, streamInfo))
                     why = "another track has that name";
-                // the same name (a gap that rounds to 0 ms, a name that says it already): nothing to rename, and the
-                // file is not deleted under its own name
+                    // the same name (a gap that rounds to 0 ms, a name that says it already): nothing to rename, and
+                    // the file is not deleted under its own name
 #ifdef _WIN32
                 const bool sameName = strToLowerCase(newName) == strToLowerCase(old);
 #else
@@ -901,9 +905,8 @@ bool SingleFileMuxer::close()
                                        << (!cut                      ? " the start of the film"
                                            : m_cut == Cut::AtPicture ? " the first picture"
                                                                      : " the cut")
-                                       << ", which its name "
-                                       << "does not say (" << why << "). Give the track timeshift=" << ms
-                                       << "ms when it is muxed again.");
+                                       << ", which its name " << "does not say (" << why
+                                       << "). Give the track timeshift=" << ms << "ms when it is muxed again.");
             }
             if (streamInfo->m_part > 1)
             {

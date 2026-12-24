@@ -56,7 +56,7 @@ class PictureHoles
         bool clean = false;
         int64_t from = 0;  // the last time shown before it, and the first one after it
         int64_t to = 0;
-        int64_t step = 0;  // the step of the times around it
+        int64_t step = 0;      // the step of the times around it
         int64_t longerBy = 0;  // how much longer it is than its pictures at that step
         // up to four pictures before it, in decoding order; of a clean hole, then those read after its first picture
         // after it but shown before it
@@ -1249,13 +1249,13 @@ class SoundTimes
         std::vector<Time> doubt;  // those after them that step by more than a second, not sure yet
         int count = 0;            // how many times it has, up to SOUND_STEP_SURE
         int64_t lost = 0;
-        bool loss = false;           // packets were lost since the last one kept
-        int64_t lossAt = INT64_MIN;  // the first time after a loss of which it is not known what the reader does
+        bool loss = false;                // packets were lost since the last one kept
+        int64_t lossAt = INT64_MIN;       // the first time after a loss of which it is not known what the reader does
         int64_t lossFrom = INT64_MIN;     // the time before it
         int64_t noted = INT64_MIN;        // the last time given to note
         int64_t notedBefore = INT64_MIN;  // and the one before that
-        bool restarted = false;      // the times began anew within the file
-        int steps = 0;               // how often its clock went back
+        bool restarted = false;           // the times began anew within the file
+        int steps = 0;                    // how often its clock went back
         std::vector<Told> pictureLost;
         std::vector<std::pair<int64_t, int64_t>> soundLost;  // soundLost
         // the times from which on that of the picture went back and this one not yet (stepBack)

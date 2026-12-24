@@ -38,14 +38,7 @@ class AC3Codec
         badSum
     };
 
-    AC3Codec()
-        : m_fscod(0),
-          m_frmsizecod(0),
-          m_bsmod(0),
-          m_acmod(0),
-          m_sample_rate(0),
-          m_frame_size(0),
-          m_samples(0)
+    AC3Codec() : m_fscod(0), m_frmsizecod(0), m_bsmod(0), m_acmod(0), m_sample_rate(0), m_frame_size(0), m_samples(0)
     {
         m_downconvertToAC3 = m_true_hd_mode = false;
         m_state = AC3State::stateDecodeAC3;
@@ -159,7 +152,7 @@ class AC3Codec
     bool m_atmosProbed;      // the probe has ended: what it found stays
     static constexpr int ATMOS_MIN_HITS = 2;
     static constexpr int ATMOS_PROBE_FRAMES = 10;
-    static constexpr int ATMOS_AC3_KEY = 3 << 3;  // the AC-3 frames, counted apart from the E-AC-3 substreams
+    static constexpr int ATMOS_AC3_KEY = 3 << 3;     // the AC-3 frames, counted apart from the E-AC-3 substreams
     uint8_t m_atmosFramesSeen[ATMOS_AC3_KEY + 1]{};  // frames looked at, by substream
     // The Atmos marker of the frames in [frame, end), each read once and in order, by a codec of its own. True when the
     // data held the whole probe: m_isAtmos and m_jocObjects are then set from it. Otherwise nothing is changed.

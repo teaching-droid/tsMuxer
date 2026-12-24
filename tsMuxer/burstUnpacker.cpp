@@ -582,8 +582,8 @@ void BurstUnpacker::keepGaps(std::vector<std::pair<int64_t, int64_t>>& gaps)
     gaps.resize(left);
 }
 
-void BurstUnpacker::afterRead(const int rez, MediaPacket& avPacket, const int64_t at, const Clock& clock, const int track,
-                              const bool quiet, const int64_t gapsTakenNs)
+void BurstUnpacker::afterRead(const int rez, MediaPacket& avPacket, const int64_t at, const Clock& clock,
+                              const int track, const bool quiet, const int64_t gapsTakenNs)
 {
     const double seconds = static_cast<double>(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
     const bool frame = rez == 0 && avPacket.payloadSize > 0;
@@ -670,7 +670,8 @@ void BurstUnpacker::afterRead(const int rez, MediaPacket& avPacket, const int64_
         }
         if (zeros > 0 && !quiet && m_zeroEndsSaid <= CUTS_SAID)
         {
-            const double frameSeconds = static_cast<double>(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
+            const double frameSeconds =
+                static_cast<double>(avPacket.presentTime - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ;
             if (++m_zeroEndsSaid > CUTS_SAID)
                 LTRACE(LT_WARN, 2, "Warning: more DTS frames of track " << track << " end so: they are not listed.");
             else

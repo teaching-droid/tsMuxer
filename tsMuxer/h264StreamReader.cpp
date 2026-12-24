@@ -454,16 +454,16 @@ void H264StreamReader::hrdWarning()
 // delimiter. Returns the bytes put in front.
 int H264StreamReader::addFrameData(MediaPacket& avPacket)
 {
-    if (!m_addDataInPackets || !m_needSeiCorrection || m_mvcSubStream || m_mvcPrimaryStream || avPacket.payloadSize <= 0 ||
-        (m_addDataDtsKnown && avPacket.decodeTime == m_addDataDts))
+    if (!m_addDataInPackets || !m_needSeiCorrection || m_mvcSubStream || m_mvcPrimaryStream ||
+        avPacket.payloadSize <= 0 || (m_addDataDtsKnown && avPacket.decodeTime == m_addDataDts))
         return 0;
     // The stream's own delimiter stays a packet of its own, first in the frame, and the units go in front of the
     // packet after it: so only what tsMuxeR writes is put in front of a packet (MediaPacket::addedBytes), and the
     // delimiter keeps the framing the source gave it.
     const int startCode = avPacket.payloadSize >= 4 && avPacket.payload[0] == 0 && avPacket.payload[1] == 0
-                              ? (avPacket.payload[2] == 1                            ? 3
+                              ? (avPacket.payload[2] == 1                               ? 3
                                  : avPacket.payload[2] == 0 && avPacket.payload[3] == 1 ? 4
-                                                                                  : 0)
+                                                                                        : 0)
                               : 0;
     if (startCode > 0 && startCode < avPacket.payloadSize)
     {
@@ -1103,7 +1103,8 @@ bool H264StreamReader::addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextN
         if (!m_noRoomSaid)
             LTRACE(LT_WARN, 2,
                    "Warning: H.264 stream (track " << m_streamIndex << "): SPS were left without the frame rate "
-                                                   << m_fps << " where the read buffer had no room for the "
+                                                   << m_fps
+                                                   << " where the read buffer had no room for the "
                                                       "longer parameter set. The times of the pictures are not "
                                                       "changed by it.");
         m_noRoomSaid = true;
@@ -3159,8 +3160,7 @@ void H264StreamReader::onMoveBuffer(const std::ptrdiff_t delta)
         m_priorityNalAddr += delta;
     if (m_OffsetMetadataPtsAddr)
         m_OffsetMetadataPtsAddr += delta;
-    for (auto& at : m_spsWrittenAt)
-        at += delta;
+    for (auto& at : m_spsWrittenAt) at += delta;
 }
 
 void H264StreamReader::onShiftBuffer(const int offset)
@@ -3176,11 +3176,10 @@ void H264StreamReader::onShiftBuffer(const int offset)
         m_OffsetMetadataPtsAddr = nullptr;
     // the data from offset on goes to the front of the buffer; what lies before it is gone
     const uint8_t* kept = m_tmpBuffer + offset;
-    m_spsWrittenAt.erase(std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(),
-                                        [kept](const uint8_t* at) { return at < kept; }),
-                         m_spsWrittenAt.end());
-    for (auto& at : m_spsWrittenAt)
-        at -= offset;
+    m_spsWrittenAt.erase(
+        std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(), [kept](const uint8_t* at) { return at < kept; }),
+        m_spsWrittenAt.end());
+    for (auto& at : m_spsWrittenAt) at -= offset;
 }
 
 bool H264StreamReader::isPriorityData(MediaPacket* packet)

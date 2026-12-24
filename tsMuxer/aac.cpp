@@ -211,10 +211,7 @@ uint8_t* AACCodec::findAacFrame(uint8_t* buffer, const uint8_t* end, const uint8
 }
 
 // The 13-bit frame length of an ADTS header: the low 2 bits of byte 3, byte 4 and the top 3 bits of byte 5.
-int AACCodec::getFrameSize(const uint8_t* buffer)
-{
-    return (buffer[3] & 0x03) << 11 | buffer[4] << 3 | buffer[5] >> 5;
-}
+int AACCodec::getFrameSize(const uint8_t* buffer) { return (buffer[3] & 0x03) << 11 | buffer[4] << 3 | buffer[5] >> 5; }
 
 // Reads an ADTS header at buffer. Each field is stored as soon as it is read; a field that does not fit before end, a
 // sample rate index without a rate, or channel configuration 0 without a channel layout gives false, and the fields

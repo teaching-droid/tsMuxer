@@ -101,7 +101,7 @@ class HEVCStreamReader final : public MPEGStreamReader
     }
     // Each picture is a field (VUI field_seq_flag), for a Matroska output to say so; the disc path is left as it was
     [[nodiscard]] bool fieldCoded() const { return m_sps && m_sps->field_seq_flag; }
-    bool m_fieldsOnDiscSaid = false;  // the warning that a disc takes no HEVC fields was given
+    bool m_fieldsOnDiscSaid = false;               // the warning that a disc takes no HEVC fields was given
     void warnSizeChangeOnDisc(const uint8_t* at);  // at each SPS (at: where it lies): a change of the picture size
     unsigned m_firstSpsWidth = 0;
     unsigned m_firstSpsHeight = 0;
@@ -115,7 +115,7 @@ class HEVCStreamReader final : public MPEGStreamReader
     void onShiftBuffer(int offset) override;
     void onMoveBuffer(std::ptrdiff_t delta) override;
     bool m_rateFromProbe = false;  // the rate was taken from the stream before it was read, not from fps=
-    bool m_noRoomSaid = false;   // an SPS was left without the rate, the read buffer having no room for it
+    bool m_noRoomSaid = false;     // an SPS was left without the rate, the read buffer having no room for it
     bool isIFrame() override { return m_lastIFrame; }
 
     void updateStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextNal, int oldSpsLen) override;

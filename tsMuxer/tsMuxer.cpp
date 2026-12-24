@@ -1321,7 +1321,8 @@ void TSMuxer::sendAheadFinalizeFront()
     }
     // A pass that follows one made earlier may not stretch past the 0.1 s a PCR interval is allowed to take.
     if (!p.first)
-        cand = smallerOf(cand, m_saPrevPcr + largerOf(PCR_MAX_INTERVAL - PCR_INTERVAL_MARGIN, p.oldPcr - m_saPrevOldPcr));
+        cand =
+            smallerOf(cand, m_saPrevPcr + largerOf(PCR_MAX_INTERVAL - PCR_INTERVAL_MARGIN, p.oldPcr - m_saPrevOldPcr));
     int64_t newPcr = p.oldPcr;
     if (cand < p.oldPcr)
     {
@@ -1846,7 +1847,8 @@ void TSMuxer::addData(const uint8_t pesStreamID, const int pid, MediaPacket& avP
     if (m_inplacePending)
     {
         // the PES already streams straight into m_outBuf
-        emitInplacePayload(avPacket.payload, avPacket.payloadSize, (avPacket.packetFlags & MediaPacket::PRIORITY_DATA) != 0);
+        emitInplacePayload(avPacket.payload, avPacket.payloadSize,
+                           (avPacket.packetFlags & MediaPacket::PRIORITY_DATA) != 0);
         return;
     }
     int beforePesLen = static_cast<int>(m_pesData.size());
@@ -2912,8 +2914,8 @@ bool TSMuxer::muxPacket(MediaPacket& avPacket)
     }
 
     bool newPES = false;
-    if (avPacket.decodeTime != streamInfo.m_dts || avPacket.presentTime != streamInfo.m_pts || tsIndex != m_lastTSIndex ||
-        avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME)
+    if (avPacket.decodeTime != streamInfo.m_dts || avPacket.presentTime != streamInfo.m_pts ||
+        tsIndex != m_lastTSIndex || avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME)
     {
         writePESPacket();
         newPES = true;
@@ -3005,8 +3007,9 @@ bool TSMuxer::muxPacket(MediaPacket& avPacket)
         finishFileBlock(avPacket.presentTime, newPCR, false);  // interleave SSIF here
     }
     else if (!(m_inplacePending && m_midPesPCR) &&
-             (newPCR - m_lastPCR >= m_pcr_delta || (newPES && (m_cbrBitrate == -1 || m_maxBitrate != -1) &&
-                                                    newPCR > m_lastPCR && nextPCRChanceTooLate(tsIndex, avPacket.decodeTime))))
+             (newPCR - m_lastPCR >= m_pcr_delta ||
+              (newPES && (m_cbrBitrate == -1 || m_maxBitrate != -1) && newPCR > m_lastPCR &&
+               nextPCRChanceTooLate(tsIndex, avPacket.decodeTime))))
     {
         if (m_interliaveBlockSize == 0 || avPacket.trackNo == m_mainStreamIndex)
         {
@@ -3056,7 +3059,8 @@ bool TSMuxer::muxPacket(MediaPacket& avPacket)
     if (avPacket.shownDuration > 0)
         m_endStreamDTS = avPacket.decodeTime + avPacket.shownDuration;
     else if (streamInfo.m_mpegReader)
-        m_endStreamDTS = avPacket.decodeTime + static_cast<int64_t>(INTERNAL_PTS_FREQ / streamInfo.m_mpegReader->getFPS());
+        m_endStreamDTS =
+            avPacket.decodeTime + static_cast<int64_t>(INTERNAL_PTS_FREQ / streamInfo.m_mpegReader->getFPS());
     else
         m_endStreamDTS = avPacket.decodeTime;
 
@@ -3085,8 +3089,8 @@ void TSMuxer::reportFrame(const MediaPacket& avPacket, const int pid, const int6
         codec = info->second.m_codecReader->getCodecInfo().displayName;
     std::ostringstream head;
     head << "pes	" << m_muxedPacketCnt.size() << '	' << m_muxedPacketCnt[m_muxedPacketCnt.size() - 1]
-         << '	' << pid << '	' << codec << '	' << ((avPacket.packetFlags & MediaPacket::IS_IFRAME) ? "key" : "") << '	' << pts
-         << '	' << dts << '	' << doubleToStr(time, 6) << '	';
+         << '	' << pid << '	' << codec << '	' << ((avPacket.packetFlags & MediaPacket::IS_IFRAME) ? "key" : "")
+         << '	' << pts << '	' << dts << '	' << doubleToStr(time, 6) << '	';
     m_reportFrameHead = head.str();
     m_reportFrameTail = '	' + std::to_string(m_lastPCR) + '	' +
                         doubleToStr(static_cast<double>(dts - clock) / 90.0, 3) + "			";

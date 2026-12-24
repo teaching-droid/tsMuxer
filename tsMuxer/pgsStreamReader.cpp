@@ -614,7 +614,7 @@ bool PGSStreamReader::renderTwoObjects(const int64_t inTime)
         TextToPGSConverter::windowDrawTime(pixels[0]) + TextToPGSConverter::windowDrawTime(pixels[1]);
     const int64_t decodeDuration =
         largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height),
-              decodeTime[0] + decodeTime[1]) +
+                 decodeTime[0] + decodeTime[1]) +
         drawTime;
     int64_t pts = gridTime(inTime);
     int64_t dts = pts - decodeDuration;
@@ -799,7 +799,8 @@ void PGSStreamReader::renderTextShow(int64_t inTime)
     const int64_t decodeTime = TextToPGSConverter::objectDecodeTime(objectPixels);
     const int64_t drawTime = TextToPGSConverter::windowDrawTime(objectPixels);
     const int64_t decodeDuration =
-        largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height), decodeTime) +
+        largerOf(TextToPGSConverter::windowDrawTime(static_cast<double>(m_scaled_width) * m_scaled_height),
+                 decodeTime) +
         drawTime;
     int64_t pts = gridTime(inTime);
     int64_t dts = pts - decodeDuration;

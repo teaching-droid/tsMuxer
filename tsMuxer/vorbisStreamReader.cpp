@@ -442,7 +442,8 @@ int VorbisStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, M
                 m_oggPrevBlock = block;
             }
         }
-        const int h = oggPageHeader(dst, dstEnd, {avPacket.payloadSize}, 0, m_granulePos, avPacket.payload, avPacket.payloadSize);
+        const int h =
+            oggPageHeader(dst, dstEnd, {avPacket.payloadSize}, 0, m_granulePos, avPacket.payload, avPacket.payloadSize);
         m_lastPage.assign(dst, dst + h);
         m_lastPage.insert(m_lastPage.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
         m_lastPageHeader = h;

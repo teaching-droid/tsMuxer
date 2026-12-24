@@ -2080,8 +2080,7 @@ void TSDemuxer::ShownStep::noteTime(const int64_t pts, const int64_t dts, const 
             dtsRise = (dts - firstDts) / (count - 1 - firstDtsAt);
     }
     if (firstOnlyDts && shownOfDecoded.size() < 64)
-        shownOfDecoded.push_back(shownOfDecoded.empty() ? pts
-                                                        : shownOfDecoded[0] + clockDelta(pts, shownOfDecoded[0]));
+        shownOfDecoded.push_back(shownOfDecoded.empty() ? pts : shownOfDecoded[0] + clockDelta(pts, shownOfDecoded[0]));
     // (one that carries a decoding time in its first PES only has them in its first picture only)
     decodeTimes = decodeTimes || (hasDts && count > 1);
     if (!decodeTimes)
@@ -2966,9 +2965,11 @@ void TSDemuxer::endJoinFile()
             const int kind = nextStart & JOIN_KIND;
             int64_t latest = INT64_MIN;
             bool leftOut = true;  // places before the latest time shown of this file are left out (or not known)
-            if (const int64_t hole = noHole ? INT64_MIN : shownHole(tail, end, static_cast<int>((std::min)(shown.count, int64_t{INT32_MAX})),
-                                               shown.decodeTimes, pictureStep, kind != JOIN_ON ? &latest : nullptr,
-                                               kind == JOIN_IDR_HELD);
+            if (const int64_t hole =
+                    noHole ? INT64_MIN
+                           : shownHole(tail, end, static_cast<int>((std::min)(shown.count, int64_t{INT32_MAX})),
+                                       shown.decodeTimes, pictureStep, kind != JOIN_ON ? &latest : nullptr,
+                                       kind == JOIN_IDR_HELD);
                 hole != INT64_MIN && (kind != JOIN_ON ? latest : hole - pictureStep) <= MOST_LEAD)
             {
                 leadHere = kind != JOIN_ON ? latest : hole - pictureStep;
@@ -3055,7 +3056,8 @@ void TSDemuxer::endJoinFile()
         else if (!clockWentBack)
         {
             const auto tail = m_joinShownTail.find(byOwn ? own->first : m_firstVideoPid);
-            m_joinBase += leadChange(tail != m_joinShownTail.end() ? &tail->second : nullptr, fileDts.second, step, counted);
+            m_joinBase +=
+                leadChange(tail != m_joinShownTail.end() ? &tail->second : nullptr, fileDts.second, step, counted);
         }
         // ** AND THE SOUND LAYS IT WHERE THE PICTURES AGREE. ** The rules above can lay a split recording a picture
         // or more off (an open group of pictures cut near its start, a short file, decoding times left out). The base
@@ -3154,7 +3156,9 @@ void TSDemuxer::endJoinFile()
         int64_t base = baseIn - m_trueHdLess + last - fileDts.first;
         const int64_t on = clockDelta(m_joinVideoStart, last + line.shift());
         m_trueHdRunsOn = m_joinVideoStart != -1 && on > ownStep / 2 && on < ownStep + ownStep / 2;
-        base += m_trueHdRunsOn ? on : ownStep + leadChange(&lined->second.lineTail, last, ownStep, counted && lined->first == laidPid);
+        base += m_trueHdRunsOn
+                    ? on
+                    : ownStep + leadChange(&lined->second.lineTail, last, ownStep, counted && lined->first == laidPid);
         m_trueHdLess = m_joinBase - base;
     }
     // ** THE SUBTITLES OF THE NEXT FILE ON THE CLOCK OF THIS ONE. ** Where a recording was split into files inside a
@@ -6877,10 +6881,11 @@ void TSDemuxer::demuxOnePacket(uint8_t* pkt, const int pid, DemuxedData& demuxed
                                 // soon as their order lets them)
                                 if (++counted.countedLearnt == 2 * TIMES)
                                 {
-                                    const auto fine = counted.countedFine.first > 0 ? counted.countedFine
-                                                                                    : counted.fineStep();
+                                    const auto fine =
+                                        counted.countedFine.first > 0 ? counted.countedFine : counted.fineStep();
                                     const int64_t depth = ShownStep::stepsOf((std::max)(counted.reorder, 1) * 2, fine);
-                                    if (fine.first > 0 && (counted.countedFloor < 0 || counted.countedFloor > 2 * depth))
+                                    if (fine.first > 0 &&
+                                        (counted.countedFloor < 0 || counted.countedFloor > 2 * depth))
                                         counted.countedFloor = 0;
                                 }
                             }

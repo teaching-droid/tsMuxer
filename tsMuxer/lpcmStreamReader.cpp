@@ -1986,7 +1986,7 @@ int LPCMStreamReader::readSourcePacket(MediaPacket& avPacket)
             }
         }
     }
-    applyTimeGaps();           // as in the base class
+    applyTimeGaps();                 // as in the base class
     avPacket.packetFlags = m_flags;  // + MediaPacket::IS_COMPLETE_FRAME | MediaPacket::FORCE_NEW_FRAME;
     avPacket.trackNo = m_streamIndex;
     avPacket.codecNumber = getCodecInfo().codecID;

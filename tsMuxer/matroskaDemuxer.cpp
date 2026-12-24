@@ -2022,9 +2022,8 @@ int64_t MatroskaDemuxer::lastTimeCounted() const
 // The latest packet time is kept for getDemuxedTime.
 int64_t MatroskaDemuxer::blockPacketPts(const int64_t timecode, const int64_t shiftNs)
 {
-    const int64_t pts = timecode == TIME_UNSET
-                            ? TIME_UNSET
-                            : toInternalTime(timecode) + shiftNs * (INTERNAL_PTS_FREQ / 1000000) / 1000;
+    const int64_t pts =
+        timecode == TIME_UNSET ? TIME_UNSET : toInternalTime(timecode) + shiftNs * (INTERNAL_PTS_FREQ / 1000000) / 1000;
     if (pts != TIME_UNSET)
     {
         if (m_demuxedTime < 0)
@@ -3594,8 +3593,8 @@ void MatroskaDemuxer::readAfterClusters(const uint32_t wanted)
     // Said once per file (sayOnce): with a Matroska output the file is opened once for each track, and the line came
     // once for each.
     if (wanted == kIdInfo ? m_infoRead : num_tracks > 0)
-        sayOnce(std::string("Matroska: the ") + (wanted == kIdInfo ? "segment information" : "track list") +
-                " of " + m_sourceName + " follows the clusters, and is read there.");
+        sayOnce(std::string("Matroska: the ") + (wanted == kIdInfo ? "segment information" : "track list") + " of " +
+                m_sourceName + " follows the clusters, and is read there.");
 }
 
 // The chapters of a Matroska file, read wherever the Chapters element is. They used to be read only while the header
@@ -4328,33 +4327,33 @@ static bool vfwVc1FirstShown(EbmlScan& scan, const int64_t from, const int64_t s
     };
     std::vector<Picture> pictures;
     bool ok = true;
-    walkTrackBlocks(scan, from, segmentEnd, 64, video->number,
-                    [&](const int64_t t, int64_t, bool, const int laces)
-                    {
-                        // The block's data follows its 2 byte timestamp and its flags, from where the walk stands.
-                        uint8_t data[256];
-                        scan.f.seek(scan.pos + 3);
-                        const int got = laces == 1 ? scan.f.read(data, sizeof(data)) : 0;
-                        uint8_t* end = data + (std::max)(got, 0);
-                        uint8_t* frame = data;
-                        if (got >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1)
-                        {
-                            frame = Vc1Unit::findNextStartCode(data, end);
-                            while (frame + 4 < end && frame[3] != static_cast<uint8_t>(Vc1Code::FRAME))
-                                frame = Vc1Unit::findNextStartCode(frame + 4, end);
-                            frame += 4;
-                        }
-                        Vc1FrameHeader picture;
-                        if (frame >= end || picture.readFrame(sequence, frame, end) != 0 ||
-                            (!pictures.empty() && t < pictures.back().time))
-                        {
-                            ok = false;
-                            return false;
-                        }
-                        pictures.push_back(
-                            {t, picture.picType == Vc1PicType::B_TYPE || picture.picType == Vc1PicType::BI_TYPE});
-                        return pictures.size() < PICTURES;
-                    });
+    walkTrackBlocks(
+        scan, from, segmentEnd, 64, video->number,
+        [&](const int64_t t, int64_t, bool, const int laces)
+        {
+            // The block's data follows its 2 byte timestamp and its flags, from where the walk stands.
+            uint8_t data[256];
+            scan.f.seek(scan.pos + 3);
+            const int got = laces == 1 ? scan.f.read(data, sizeof(data)) : 0;
+            uint8_t* end = data + (std::max)(got, 0);
+            uint8_t* frame = data;
+            if (got >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+            {
+                frame = Vc1Unit::findNextStartCode(data, end);
+                while (frame + 4 < end && frame[3] != static_cast<uint8_t>(Vc1Code::FRAME))
+                    frame = Vc1Unit::findNextStartCode(frame + 4, end);
+                frame += 4;
+            }
+            Vc1FrameHeader picture;
+            if (frame >= end || picture.readFrame(sequence, frame, end) != 0 ||
+                (!pictures.empty() && t < pictures.back().time))
+            {
+                ok = false;
+                return false;
+            }
+            pictures.push_back({t, picture.picType == Vc1PicType::B_TYPE || picture.picType == Vc1PicType::BI_TYPE});
+            return pictures.size() < PICTURES;
+        });
     if (!ok || pictures.empty())
         return false;
     int64_t first = INT64_MAX;
@@ -4889,9 +4888,8 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
                 int64_t sz = 0, b = 0;
                 if (!scan.readElement(id, sz, b))
                     return at;
-                if (id == kIdCluster || id == kIdCues || id == kIdTags ||
-                    id == kIdChapters || id == kIdAttachments || id == kIdSeekHead ||
-                    b + sz > fileSize)
+                if (id == kIdCluster || id == kIdCues || id == kIdTags || id == kIdChapters || id == kIdAttachments ||
+                    id == kIdSeekHead || b + sz > fileSize)
                     return at;
                 scan.pos = b + sz;
             }
@@ -5028,9 +5026,8 @@ void MatroskaDemuxer::loadTrackExtras(const std::string& fileName)
                 else if (vid == kIdColour)
                 {
                     static const std::pair<uint32_t, const char*> UINTS[] = {
-                        {kIdMatrixCoefficients, "m"},       {kIdRange, "r"},
-                        {kIdTransferCharacteristics, "t"}, {kIdPrimaries, "p"},
-                        {kIdMaxCLL, "cll"},          {kIdMaxFALL, "fall"}};
+                        {kIdMatrixCoefficients, "m"}, {kIdRange, "r"},    {kIdTransferCharacteristics, "t"},
+                        {kIdPrimaries, "p"},          {kIdMaxCLL, "cll"}, {kIdMaxFALL, "fall"}};
                     static const std::pair<uint32_t, const char*> FLOATS[] = {
                         {kIdPrimaryRChromaticityX, "rx"},   {kIdPrimaryRChromaticityY, "ry"},
                         {kIdPrimaryGChromaticityX, "gx"},   {kIdPrimaryGChromaticityY, "gy"},
@@ -5981,8 +5978,8 @@ bool MatroskaDemuxer::getVideoSpanNano(int64_t& startNano, int64_t& endNano)
         scan.pos = segmentData + cues;
         uint32_t id = 0;
         int64_t size = 0, body = 0;
-        if (blocks == 0 || !scan.readElement(id, size, body) || id != kIdCues || size <= 0 ||
-            size > MAX_CUES_SIZE || size > segmentEnd - body)
+        if (blocks == 0 || !scan.readElement(id, size, body) || id != kIdCues || size <= 0 || size > MAX_CUES_SIZE ||
+            size > segmentEnd - body)
             return false;
         index.resize(static_cast<size_t>(size));
         f.seek(body);
@@ -6127,8 +6124,7 @@ int MatroskaDemuxer::simpleDemuxBlock(DemuxedData& demuxedData, const PIDSet& ac
             const VideoBlock block = m_videoBlocksQueued.front();
             m_videoBlocksQueued.pop_front();
             if (block.packet == m_deliveredPackets - 1 && m_gapVideoTrack >= 0 &&
-                packet.trackNo == m_gapVideoTrack + 1 &&
-                acceptedPIDs.find(packet.trackNo) != acceptedPIDs.end() &&
+                packet.trackNo == m_gapVideoTrack + 1 && acceptedPIDs.find(packet.trackNo) != acceptedPIDs.end() &&
                 m_pidFilters.find(packet.trackNo) == m_pidFilters.end())
                 markVideoBlock(packet.trackNo, block);
             // a block passed on without its marks takes none later
@@ -6741,8 +6737,7 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
             {
                 const uint32_t match =
                     static_cast<uint32_t>(buf[i]) << 24 | buf[i + 1] << 16 | buf[i + 2] << 8 | buf[i + 3];
-                if (haveCues ? match != kIdAttachments && match != kIdCluster && match != kIdSegment
-                             : match != kIdCues)
+                if (haveCues ? match != kIdAttachments && match != kIdCluster && match != kIdSegment : match != kIdCues)
                     continue;
                 uint32_t id = 0;
                 int64_t size = 0, body = 0;
@@ -6751,9 +6746,9 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
                     size > facts.segmentEnd - body || (haveCues && (cuesBody < body || cuesBody >= body + size)) ||
                     !topLevelUpTo(scan, body + size, facts.segmentEnd))
                     continue;
-                if (!haveCues && (!loadCues(body, size) || points.empty() ||
-                                  !clusterAt(scan, facts, points.front().second) ||
-                                  !clusterAt(scan, facts, points.back().second)))
+                if (!haveCues &&
+                    (!loadCues(body, size) || points.empty() || !clusterAt(scan, facts, points.front().second) ||
+                     !clusterAt(scan, facts, points.back().second)))
                     continue;
                 haveCues = !haveCues;
                 cuesBody = body;
@@ -6798,8 +6793,8 @@ bool MatroskaDemuxer::getTrackSteps(const uint32_t trackId, TrackSteps& steps)
         scan.pos = pos;
         if (!scan.readElement(id, size, body))
             break;
-        if (scan.sizeUnknown || size < 0 || body + size > facts.segmentEnd + 1 || body + size <= pos ||
-            id == kIdEBML || id == kIdSegment)
+        if (scan.sizeUnknown || size < 0 || body + size > facts.segmentEnd + 1 || body + size <= pos || id == kIdEBML ||
+            id == kIdSegment)
             return false;
         if (id == kIdCluster)
         {

@@ -397,7 +397,7 @@ class H264StreamReader final : public MPEGStreamReader
     void noteSpsRate(double fps);  // the rate of an SPS as it came: the first kept, a change warned of
     void movedInBuffer(const uint8_t* from, std::ptrdiff_t diff);  // the data from there on moved by diff bytes
     bool m_rateFromProbe = false;  // the rate was taken from the stream before it was read, not from fps=
-    bool m_noRoomSaid = false;   // an SPS was left without the rate, the read buffer having no room for it
+    bool m_noRoomSaid = false;     // an SPS was left without the rate, the read buffer having no room for it
     // Whether the two flags above hold a real stream's values yet, as opposed to the
     // constructor's false. Without it the first SPS was compared against the defaults and
     // reported as a change.

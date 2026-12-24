@@ -2049,7 +2049,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             video->frameLeftOut();
         // A copied track the cut leaves empty counted the blocks read, and had no word that it is empty
         // (reportEmptyTracks)
-        if (auto* copied = dynamic_cast<MatroskaCopyStreamReader*>(packet.producer); copied != nullptr && packet.payloadSize > 0)
+        if (auto* copied = dynamic_cast<MatroskaCopyStreamReader*>(packet.producer);
+            copied != nullptr && packet.payloadSize > 0)
             copied->frameLeftOut(packet);
         // A record of an SRT demux gives its number back: numbered when it was read, the first one written after a cut
         // was numbered 2 or 3, without the byte order mark of the file
@@ -2163,7 +2164,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
             }
             // A WebVTT cue of an MP4 kept as text that starts before the cut and runs past it starts at the cut. Every
             // other subtitle before the cut is left out.
-            if (avPacket.codecNumber == CODEC_S_MKVCOPY && avPacket.presentTime < from && avPacket.presentTime + avPacket.shownDuration > from)
+            if (avPacket.codecNumber == CODEC_S_MKVCOPY && avPacket.presentTime < from &&
+                avPacket.presentTime + avPacket.shownDuration > from)
                 if (auto* copy = dynamic_cast<MatroskaCopyStreamReader*>(avPacket.producer); copy && copy->endsAtCut())
                     copy->reshapeLast(avPacket, from, avPacket.presentTime + avPacket.shownDuration - from);
             if ((avPacket.codecNumber == CODEC_S_PGS ? shownAt : avPacket.presentTime) < from ||
@@ -2229,9 +2231,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
                 auto known = trackOfLayer.find(avPacket.trackNo);
                 if (known == trackOfLayer.end())
                 {
-                    known = trackOfLayer
-                                .emplace(avPacket.trackNo, m_metaDemuxer.trackOfMadeLayer(avPacket.trackNo))
-                                .first;
+                    known =
+                        trackOfLayer.emplace(avPacket.trackNo, m_metaDemuxer.trackOfMadeLayer(avPacket.trackNo)).first;
                     if (known->second >= 0)
                         keptAround[known->second];
                 }
@@ -2324,7 +2325,8 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
         else if (const auto times = subtitleTimes.find(avPacket.trackNo);
                  avPacket.payloadSize > 0 && avPacket.payload != nullptr && times != subtitleTimes.end())
         {
-            const int code = avPacket.payloadSize > 10 && avPacket.payload[0] == 'P' && avPacket.payload[1] == 'G' ? 10 : 0;
+            const int code =
+                avPacket.payloadSize > 10 && avPacket.payload[0] == 'P' && avPacket.payload[1] == 'G' ? 10 : 0;
             if (subtitleUnits.count(avPacket.trackNo) > 0 ||
                 (avPacket.payload[code] == 0x16 && (avPacket.packetFlags & MediaPacket::FORCE_NEW_FRAME) != 0))
                 times->second.push_back(avPacket.presentTime);
@@ -3170,7 +3172,8 @@ void MuxerManager::findCutKeyPictures()
                 // the key picture at 4 s stands some billionths of a second after 4 s. A cut at 4 s then did not
                 // take it as "at or before the cut" and began with the key picture before it, seconds earlier. A key
                 // picture within one tick of the 90 kHz clock after the cut is on the cut.
-                if ((packet.packetFlags & MediaPacket::IS_IFRAME) && packet.presentTime < m_cutStart + INT_FREQ_TO_TS_FREQ)
+                if ((packet.packetFlags & MediaPacket::IS_IFRAME) &&
+                    packet.presentTime < m_cutStart + INT_FREQ_TO_TS_FREQ)
                     found[packet.trackNo] = packet.presentTime;
                 if (packet.presentTime >= m_cutStart)
                     reaches.insert(packet.trackNo);
@@ -3279,13 +3282,13 @@ bool MuxerManager::keptAfterCutStart(MediaPacket& avPacket)
                    "Warning: track " << avPacket.trackNo << " has no key picture at "
                                      << floatToTime(static_cast<double>(key->second) / INTERNAL_PTS_FREQ)
                                      << " in the mux; it begins at the one at "
-                                     << floatToTime(static_cast<double>(avPacket.presentTime) / INTERNAL_PTS_FREQ) << ".");
+                                     << floatToTime(static_cast<double>(avPacket.presentTime) / INTERNAL_PTS_FREQ)
+                                     << ".");
     }
     // A layer keeps every picture of the main video's from its first one on. With its own first picture as the
     // bound, a layer whose pictures are reordered otherwise than the main video's lost the ones decoded after it and
     // shown before it: the enhancement layer of a Dolby Vision file began 2 pictures after its base layer.
-    m_cutVideoFrom[avPacket.trackNo] =
-        m_cutLayers.count(avPacket.trackNo) > 0 ? m_cutVideoStart : avPacket.presentTime;
+    m_cutVideoFrom[avPacket.trackNo] = m_cutLayers.count(avPacket.trackNo) > 0 ? m_cutVideoStart : avPacket.presentTime;
     video->onSplitEvent();
     return true;
 }

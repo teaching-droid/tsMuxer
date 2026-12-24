@@ -761,8 +761,8 @@ int FLACStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Med
 
     m_firstFrame = false;
     FrameFields first;
-    const bool firstRead =
-        avPacket.payload != nullptr && parseFrameHeader(avPacket.payload, avPacket.payload + avPacket.payloadSize, &first) > 0;
+    const bool firstRead = avPacket.payload != nullptr &&
+                           parseFrameHeader(avPacket.payload, avPacket.payload + avPacket.payloadSize, &first) > 0;
     m_variableOut = firstRead && first.variableBlocks;
 
     // If we have stored CodecPrivate data (from MKV), write it as the file header.

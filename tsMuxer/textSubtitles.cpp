@@ -696,7 +696,8 @@ uint8_t* TextToPGSConverter::doConvert(const std::string& text, const TextAnimat
                 LTRACE(LT_WARN, 2, "Warning: a fade of a subtitle is too long to be drawn in full; it is shortened.");
             m_fadeCutSaid = true;
             const int inSteps =
-                wantIn > 0 ? largerOf(1, static_cast<int>(static_cast<int64_t>(budget) * wantIn / (wantIn + wantOut))) : 0;
+                wantIn > 0 ? largerOf(1, static_cast<int>(static_cast<int64_t>(budget) * wantIn / (wantIn + wantOut)))
+                           : 0;
             const int outSteps = largerOf(0, budget - inSteps);
             if (wantIn > inSteps)
             {

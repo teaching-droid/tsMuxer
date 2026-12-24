@@ -1029,7 +1029,8 @@ bool HEVCStreamReader::addStreamFps(void* nalUnit, uint8_t* buff, uint8_t* nextN
         if (!m_noRoomSaid)
             LTRACE(LT_WARN, 2,
                    "Warning: HEVC stream (track " << m_streamIndex << "): SPS were left without the frame rate "
-                                                  << m_fps << " where the read buffer had no room for the "
+                                                  << m_fps
+                                                  << " where the read buffer had no room for the "
                                                      "longer parameter set. The times of the pictures are not "
                                                      "changed by it.");
         m_noRoomSaid = true;
@@ -1086,8 +1087,7 @@ void HEVCStreamReader::movedInBuffer(const uint8_t* from, const std::ptrdiff_t d
 void HEVCStreamReader::onMoveBuffer(const std::ptrdiff_t delta)
 {
     MPEGStreamReader::onMoveBuffer(delta);
-    for (auto& at : m_spsWrittenAt)
-        at += delta;
+    for (auto& at : m_spsWrittenAt) at += delta;
 }
 
 // the data from offset on goes to the front of the buffer; what lies before it is gone
@@ -1095,11 +1095,10 @@ void HEVCStreamReader::onShiftBuffer(const int offset)
 {
     MPEGStreamReader::onShiftBuffer(offset);
     const uint8_t* kept = m_tmpBuffer + offset;
-    m_spsWrittenAt.erase(std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(),
-                                        [kept](const uint8_t* at) { return at < kept; }),
-                         m_spsWrittenAt.end());
-    for (auto& at : m_spsWrittenAt)
-        at -= offset;
+    m_spsWrittenAt.erase(
+        std::remove_if(m_spsWrittenAt.begin(), m_spsWrittenAt.end(), [kept](const uint8_t* at) { return at < kept; }),
+        m_spsWrittenAt.end());
+    for (auto& at : m_spsWrittenAt) at -= offset;
 }
 
 // Both return the DISPLAYED size, i.e. the coded size minus the conformance window, which is what
@@ -2482,7 +2481,8 @@ int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Med
         // own delimiter (VPS SPS PPS AUD CRA). A delimiter was written here as well, and every key picture had two: the
         // second began an access unit of the parameter sets alone. The delimiter stays here, first in the access unit
         // as a delimiter must be, and the stream's own after the parameter sets is left out (skipNal).
-        if (avPacket.payload >= m_buffer && avPacket.payload < m_bufEnd && laterOwnDelimiter(avPacket.payload, m_bufEnd))
+        if (avPacket.payload >= m_buffer && avPacket.payload < m_bufEnd &&
+            laterOwnDelimiter(avPacket.payload, m_bufEnd))
             m_skipSourceAud = true;
         else if (!m_audInsertReported)
         {
@@ -2506,7 +2506,8 @@ int HEVCStreamReader::writeAdditionData(uint8_t* dstBuffer, uint8_t* dstEnd, Med
     // them at every IRAP, as H.264 on a disc already gets them (muxerManager.cpp, setH264SPSCont). An access unit that
     // carries all three of its own is left exactly as it is (intDecodeNAL, setsInAu).
     const bool irapWithoutSets = (V3_flags & BLURAY_OUT) && (avPacket.packetFlags & MediaPacket::IS_IFRAME);
-    const bool needInsSpsPps = (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
+    const bool needInsSpsPps =
+        (m_firstFileFrame || irapWithoutSets) && !(avPacket.packetFlags & MediaPacket::IS_SPS_PPS_IN_GOP);
     if (needInsSpsPps)
     {
         avPacket.packetFlags |= MediaPacket::IS_SPS_PPS_IN_GOP;

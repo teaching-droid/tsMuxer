@@ -1289,9 +1289,10 @@ int METADemuxer::readPacket(MediaPacket& avPacket)
                 // the packet after a gap of a join, now that the other streams have come up to it (below)
                 avPacket = chosen.m_heldPacket;
                 chosen.m_held = false;
-                chosen.m_lastDTS =
-                    avPacket.decodeTime +
-                    (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY ? 0 : avPacket.shownDuration);
+                chosen.m_lastDTS = avPacket.decodeTime +
+                                   (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY
+                                        ? 0
+                                        : avPacket.shownDuration);
                 if (!m_quiet)
                     updateReport(true);
                 return 0;
@@ -1374,7 +1375,9 @@ int METADemuxer::readPacket(MediaPacket& avPacket)
                 // subtitle was read after the other tracks had passed its start.
                 m_codecInfo[minDtsIndex].m_lastDTS =
                     avPacket.decodeTime +
-                    (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY ? 0 : avPacket.shownDuration);
+                    (avPacket.codecNumber == CODEC_S_SRT || avPacket.codecNumber == CODEC_S_MKVCOPY
+                         ? 0
+                         : avPacket.shownDuration);
                 // ** THE SOUND AFTER THE GAP OF A JOIN WAITS FOR ITS TIME. ** A stream is chosen by where its last
                 // packet ends, and where a join put a gap in its times (takeTimeGaps), its next packet comes the gap
                 // later than that. It was handed on at once, ahead of the video before it, and a transport stream
@@ -3082,8 +3085,8 @@ static bool rateIsConstant(AbstractDemuxer& demuxer, const int pid)
         return false;
     }
     // a tick of half a frame or more cannot tell a picture from the next
-    if (pid <= 0 || steps.frame <= 0 ||
-        steps.tolerance < 0 || steps.tolerance >= steps.frame / 2 + steps.frame % 2 || steps.parts.empty())
+    if (pid <= 0 || steps.frame <= 0 || steps.tolerance < 0 || steps.tolerance >= steps.frame / 2 + steps.frame % 2 ||
+        steps.parts.empty())
         return false;
     // a length of a whole number of frames (k at least minFrames), to within the tolerance
     const auto fits = [&](const int64_t length, const int64_t minFrames)
@@ -5174,8 +5177,7 @@ int METADemuxer::addStream(const string& codecName, const string& lineStreamName
                 // which said only that the codec on the line was wrong. It is said what the track is, and which
                 // tracks of the file are AC-3.
                 if (const auto id = trackIt->second.m_srcParams.find("srccodecid");
-                    codecName == "A_AC3" && id != trackIt->second.m_srcParams.end() &&
-                    id->second == kCodecA_TRUEHD)
+                    codecName == "A_AC3" && id != trackIt->second.m_srcParams.end() && id->second == kCodecA_TRUEHD)
                 {
                     std::string ac3;
                     for (const auto& [other, info] : trackList)

@@ -1121,10 +1121,10 @@ int SimplePacketizerReader::flushPacket(MediaPacket& avPacket)
         // says "AC3 stream ... 2 bytes". The cut frame is measured on the bytes in front of the tags only, and the tags
         // are counted as read. Where only tags are held, or no tags, nothing changes.
         //
-        // ** AND SO DOES THE CUT PART BEHIND A WHOLE LAST FRAME. ** The part behind a whole frame was measured on to the
-        // end of the data as well: the three bytes of a cut DTS frame in front of an ID3v1 tag gave no header there,
-        // and the bytes and the tag were left out without the line the file of the codec alone gives. The part is
-        // measured in front of the tags, and the tags are counted as read.
+        // ** AND SO DOES THE CUT PART BEHIND A WHOLE LAST FRAME. ** The part behind a whole frame was measured on to
+        // the end of the data as well: the three bytes of a cut DTS frame in front of an ID3v1 tag gave no header
+        // there, and the bytes and the tag were left out without the line the file of the codec alone gives. The part
+        // is measured in front of the tags, and the tags are counted as read.
         const int64_t tags = endTagBytes();
         const int64_t body = m_tmpBufferLen - tags;
         if (tags > 0 && body > 0)
@@ -1254,8 +1254,8 @@ void SimplePacketizerReader::leaveOutCutFrame(const int64_t bytes, const bool na
     // codec to E-AC-3 from the tag, and the line was "E-AC3 (DD+) stream". The name the last frame sent gave is kept.
     const CodecInfo& info = named && m_sentCodec != nullptr ? *m_sentCodec : getCodecInfo();
     LTRACE(LT_WARN, 2,
-           info.displayName << " stream (track " << m_streamIndex << "): the file ends inside a frame, "
-                                      << bytes << " bytes left out");
+           info.displayName << " stream (track " << m_streamIndex << "): the file ends inside a frame, " << bytes
+                            << " bytes left out");
     m_processedBytes += bytes;
 }
 
@@ -1403,9 +1403,9 @@ uint8_t* SimplePacketizerReader::beforeEndTags(uint8_t* const from, uint8_t* con
 {
     if (!m_lastBlock || m_tail.empty() || from == nullptr || end <= from)
         return end;
-    const int64_t chain =
-        end == m_bufEnd ? chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes)
-                        : tagChainBeforeEnd(m_tail.data(), m_tail.data() + m_tail.size(), m_readBytes);
+    const int64_t chain = end == m_bufEnd
+                              ? chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes)
+                              : tagChainBeforeEnd(m_tail.data(), m_tail.data() + m_tail.size(), m_readBytes);
     if (chain <= 0)
         return end;
     return chain >= end - from ? from : end - chain;
@@ -2754,14 +2754,14 @@ void SimplePacketizerReader::sayLaterFreq(const int firstFreq, const int freq, c
     else if (!m_demuxMode && m_joinSeen)
     {
         m_laterFreqSaid = true;
-        LTRACE(LT_WARN, 2,
-               "Warning: track "
-                   << m_streamIndex << " (" << getCodecInfo().displayName << ") changes its sample rate from "
-                   << firstFreq << " to " << freq << " Hz at "
-                   << floatToTime(static_cast<double>(pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
-                   << ", as a join of files with different rates does. The output gives one rate for the "
-                      "track, the first, so a player may play this part at the wrong speed or not at all. "
-                      "Convert the audio of the joined files to one rate before muxing.");
+        LTRACE(
+            LT_WARN, 2,
+            "Warning: track " << m_streamIndex << " (" << getCodecInfo().displayName
+                              << ") changes its sample rate from " << firstFreq << " to " << freq << " Hz at "
+                              << floatToTime(static_cast<double>(pts - PTS_CONST_OFFSET) / INTERNAL_PTS_FREQ, ',')
+                              << ", as a join of files with different rates does. The output gives one rate for the "
+                                 "track, the first, so a player may play this part at the wrong speed or not at all. "
+                                 "Convert the audio of the joined files to one rate before muxing.");
     }
 }
 
@@ -3070,8 +3070,7 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
                 m_curPos = m_bufEnd;
                 return NEED_MORE_DATA;
             }
-            const bool tookTags =
-                m_lastBlock && chain > m_bufEnd - m_curPos && m_lastFrameEnd > m_readBytes - chain;
+            const bool tookTags = m_lastBlock && chain > m_bufEnd - m_curPos && m_lastFrameEnd > m_readBytes - chain;
             if (!m_lastBlock || junk >= getHeaderLen() || tookTags)
                 LTRACE(LT_INFO, 2,
                        getCodecInfo().displayName
@@ -3095,9 +3094,7 @@ int SimplePacketizerReader::readPacket(MediaPacket& avPacket)
         // that they were. Not for more than a read block.
         {
             const int64_t chain = chainGiven(m_tail, m_buffer, m_bufEnd, m_readBytes);
-            uint8_t* const tags = chain <= 0                       ? m_bufEnd
-                                  : chain >= m_bufEnd - m_curPos ? m_curPos
-                                                                 : m_bufEnd - chain;
+            uint8_t* const tags = chain <= 0 ? m_bufEnd : chain >= m_bufEnd - m_curPos ? m_curPos : m_bufEnd - chain;
             if (tags < m_bufEnd && m_curPos < tags && frameLen + skipBytes + skipBeforeBytes > tags - m_curPos &&
                 wholeFrameSizeAt(m_curPos, tags) != 0 &&
                 (m_lastBlock || m_bufEnd - m_curPos <= DEFAULT_FILE_BLOCK_SIZE))

@@ -158,8 +158,8 @@ std::string mapCueTimes(const std::string& text, F f)
 // The timestamps inside a WebVTT cue (<00:00:01.500>), which Matroska keeps relative to the block, made absolute again
 std::string absoluteCueTimes(const std::string& text, const int64_t start)
 {
-    return mapCueTimes(text, [start](const int64_t ms)
-                       { return clockText(start + ms * (INTERNAL_PTS_FREQ / 1000), true); });
+    return mapCueTimes(text,
+                       [start](const int64_t ms) { return clockText(start + ms * (INTERNAL_PTS_FREQ / 1000), true); });
 }
 
 // The timestamps inside a cue, relative to its block, for the block starting laterMs later and lasting lengthMs. Only

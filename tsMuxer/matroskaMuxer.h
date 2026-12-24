@@ -401,7 +401,7 @@ class MatroskaMuxer final : public AbstractMuxer
     double m_originBeforeSec = 0.0;    // setCutOrigin, in seconds
     int64_t m_treeOriginBeforeNs = 0;  // setCutOrigin: how long before the cut the output begins
     int64_t m_treeCutEndNs = INT64_MAX;
-    bool m_writingPart = false;  // writePartChapters is writing the chapters of one part of a split
+    bool m_writingPart = false;      // writePartChapters is writing the chapters of one part of a split
     int64_t m_partFrom = INT64_MAX;  // where the part was opened, and the part before it ends
     double m_partFromSec = 0;
     double m_partStartSec = 0, m_partEndSec = 0;

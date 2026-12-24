@@ -405,14 +405,13 @@ void MatroskaMuxer::intAddStream(const std::string& /*streamName*/, const std::s
     }
     // The same flags from the meta, which win over the source's: the name alone or =1 sets one, =0 clears it.
     {
-        static const std::pair<const char*, uint32_t> OPTIONS[] = {
-            {"forced", kIdFlagForced},
-            {"hearing-impaired", kIdFlagHearingImpaired},
-            {"visual-impaired", kIdFlagVisualImpaired},
-            {"text-descriptions", kIdFlagTextDescriptions},
-            {"original", kIdFlagOriginal},
-            {"commentary", kIdFlagCommentary},
-            {"enabled", kIdFlagEnabled}};
+        static const std::pair<const char*, uint32_t> OPTIONS[] = {{"forced", kIdFlagForced},
+                                                                   {"hearing-impaired", kIdFlagHearingImpaired},
+                                                                   {"visual-impaired", kIdFlagVisualImpaired},
+                                                                   {"text-descriptions", kIdFlagTextDescriptions},
+                                                                   {"original", kIdFlagOriginal},
+                                                                   {"commentary", kIdFlagCommentary},
+                                                                   {"enabled", kIdFlagEnabled}};
         for (const auto& [option, flagId] : OPTIONS)
             if (const auto it = params.find(option); it != params.end())
                 track.flags[flagId] = it->second.empty() || !defaultParamMeansNo(it->second) ? 1 : 0;
@@ -1342,8 +1341,7 @@ int MatroskaMuxer::writeColourInfo(uint8_t* dst, const MkvTrackInfo& track)
         p += ebml_write_uint(body + p, kIdRange, static_cast<uint64_t>(it->second));
     if (!haveMastering && (srcLight || srcMastering))
     {
-        for (const auto& [key, id] :
-             {std::pair<const char*, uint32_t>{"cll", kIdMaxCLL}, {"fall", kIdMaxFALL}})
+        for (const auto& [key, id] : {std::pair<const char*, uint32_t>{"cll", kIdMaxCLL}, {"fall", kIdMaxFALL}})
             if (const auto it = src(key); it != track.srcColour.end() && it->second > 0)
                 p += ebml_write_uint(body + p, id, static_cast<uint64_t>(it->second));
         if (srcMastering)
@@ -1439,9 +1437,9 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
     if (!track.name.empty())
         pos += ebml_write_string(inner.data() + pos, kIdName, track.name);
     // Text subtitles in WebM are WebVTT, whose blocks hold the cue text as a Matroska text track's do.
-    pos += ebml_write_string(inner.data() + pos, kIdCodecID,
-                             m_webm && track.matroskaCodecID == kCodecS_TEXT_UTF8 ? kCodecD_WEBVTT_SUBTITLES
-                                                                                      : track.matroskaCodecID);
+    pos += ebml_write_string(
+        inner.data() + pos, kIdCodecID,
+        m_webm && track.matroskaCodecID == kCodecS_TEXT_UTF8 ? kCodecD_WEBVTT_SUBTITLES : track.matroskaCodecID);
 
     // Matroska treats a MISSING Language as "eng", so leaving it out does not mean "unknown", it
     // silently claims every untagged track is English. Write "und" instead when we have nothing.
@@ -1507,8 +1505,7 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
             vPos += ebml_write_uint(videoBuf + vPos, kIdFlagInterlaced, 1);
             // The source's field order, which only an interlaced track has.
             if (track.srcFieldOrder >= 0)
-                vPos += ebml_write_uint(videoBuf + vPos, kIdFieldOrder,
-                                        static_cast<uint64_t>(track.srcFieldOrder));
+                vPos += ebml_write_uint(videoBuf + vPos, kIdFieldOrder, static_cast<uint64_t>(track.srcFieldOrder));
         }
         else if (track.codecID == CODEC_V_MPEG2 || track.codecID == CODEC_V_MPEG4_H264 || track.codecID == CODEC_V_VC1)
             vPos += ebml_write_uint(videoBuf + vPos, kIdFlagInterlaced, 2);
@@ -1594,8 +1591,8 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         vPos += writeColourInfo(videoBuf + vPos, track);
 
         // The source's crop and projection (rotation among it), as the source gave them.
-        static constexpr uint32_t CROP_IDS[4] = {kIdPixelCropTop, kIdPixelCropBottom,
-                                                 kIdPixelCropLeft, kIdPixelCropRight};
+        static constexpr uint32_t CROP_IDS[4] = {kIdPixelCropTop, kIdPixelCropBottom, kIdPixelCropLeft,
+                                                 kIdPixelCropRight};
         for (int i = 0; i < 4; ++i)
             if (track.srcCrop[i] > 0)
                 vPos += ebml_write_uint(videoBuf + vPos, CROP_IDS[i], track.srcCrop[i]);
@@ -1609,9 +1606,8 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         // which is how a reference 3D file describes exactly this arrangement; 14 the same with the right eye first,
         // where the base view is the right eye. 13 was written for both, and a player showed each eye the other's view.
         if (track.foldKind == MkvTrackInfo::FoldKind::MvcDependent)
-            vPos += ebml_write_uint(
-                videoBuf + vPos, kIdStereoMode,
-                m_rightEyeFirst ? kStereoBothRightFirst : kStereoBothLeftFirst);
+            vPos += ebml_write_uint(videoBuf + vPos, kIdStereoMode,
+                                    m_rightEyeFirst ? kStereoBothRightFirst : kStereoBothLeftFirst);
         // The source's StereoMode for a picture that holds both views itself (1 to 12: side by side, top and bottom,
         // checkerboard, interleaved rows or columns, anaglyph), which was dropped. 13 and 14 say that a block holds
         // two views, which only the folded 3D track above does.
@@ -1682,8 +1678,7 @@ std::vector<uint8_t> MatroskaMuxer::buildTrackEntry(const MkvTrackInfo& track, i
         pos += ebml_write_uint(inner.data() + pos, kIdMaxBlockAdditionID, track.copyMaxBlockAddId);
     for (const auto& mapping : track.copyAddMappings)
     {
-        pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping,
-                                      static_cast<int>(mapping.size()));
+        pos += ebml_write_master_open(inner.data() + pos, kIdBlockAdditionMapping, static_cast<int>(mapping.size()));
         memcpy(inner.data() + pos, mapping.data(), mapping.size());
         pos += static_cast<int>(mapping.size());
     }
@@ -1832,7 +1827,8 @@ void MatroskaMuxer::feedForcedPgs(MkvTrackInfo& track, const MediaPacket& avPack
         return;
     std::deque<PgsForcedFilter::Segment> segments;
     m_forcedPgs[track.streamIndex].push(avPacket.payload, static_cast<size_t>(avPacket.payloadSize),
-                                        internalClockToPts(avPacket.presentTime), internalClockToPts(avPacket.decodeTime), segments);
+                                        internalClockToPts(avPacket.presentTime),
+                                        internalClockToPts(avPacket.decodeTime), segments);
     if (!segments.empty())
         writeForcedPgs(track.streamIndex, segments);
 }
@@ -2283,8 +2279,7 @@ void MatroskaMuxer::refreshTrackFromReader(MkvTrackInfo& track)
         if (track.matroskaCodecID == kCodecA_EAC3)
             track.matroskaCodecID = kCodecA_AC3;
     }
-    else if (ac3 && track.ac3CoreOfStream < 0 && track.matroskaCodecID == kCodecA_AC3 &&
-             ac3->carriesEac3())
+    else if (ac3 && track.ac3CoreOfStream < 0 && track.matroskaCodecID == kCodecA_AC3 && ac3->carriesEac3())
         track.matroskaCodecID = kCodecA_EAC3;
     // Three formats were labelled as their bigger relatives, because one reader serves both: MPEG-1 video as
     // V_MPEG2, MLP that is not TrueHD as A_TRUEHD, and DTS Express as plain DTS. Matroska names each on its own,
@@ -2941,8 +2936,7 @@ bool readEbmlNumber(const std::vector<uint8_t>& d, size_t& at, const size_t end,
 // ChapterTrack
 bool isChapterMaster(const uint32_t id)
 {
-    return id == kIdEditionEntry || id == kIdChapterAtom || id == 0x80 || id == 0x6944 ||
-           id == 0x6911 || id == 0x8F;
+    return id == kIdEditionEntry || id == kIdChapterAtom || id == 0x80 || id == 0x6944 || id == 0x6911 || id == 0x8F;
 }
 
 std::vector<EbmlNode> parseEbml(const std::vector<uint8_t>& d, size_t at, const size_t end)
@@ -3317,8 +3311,7 @@ bool MatroskaMuxer::writeChapterTree()
             window.playingUntil = m_pauses.playingUntil(winStart, starts);
         }
         moveAtoms(e.children, window, ordered);
-        if (std::any_of(e.children.begin(), e.children.end(),
-                        [](const EbmlNode& c) { return c.id == kIdChapterAtom; }))
+        if (std::any_of(e.children.begin(), e.children.end(), [](const EbmlNode& c) { return c.id == kIdChapterAtom; }))
             kept.push_back(std::move(e));
     }
     if (kept.empty())
@@ -3437,13 +3430,12 @@ void MatroskaMuxer::writeChapters()
         std::vector<uint8_t> atom(64);
         int p = 0;
         p += ebml_write_uint(atom.data() + p, kIdChapterUID, ++uid);
-        p += ebml_write_uint(atom.data() + p, kIdChapterTimeStart,
-                             static_cast<uint64_t>(startSec * 1000000000.0 + 0.5));
+        p +=
+            ebml_write_uint(atom.data() + p, kIdChapterTimeStart, static_cast<uint64_t>(startSec * 1000000000.0 + 0.5));
         // The end the source gave, which was dropped. Optional for chapters that are not ordered (RFC 9559, 20.2.2).
         if (index < m_chapterInfo.size() &&
             m_chapterInfo[index].end > static_cast<int64_t>(startSec * 1000000000.0 + 0.5))
-            p += ebml_write_uint(atom.data() + p, kIdChapterTimeEnd,
-                                 static_cast<uint64_t>(m_chapterInfo[index].end));
+            p += ebml_write_uint(atom.data() + p, kIdChapterTimeEnd, static_cast<uint64_t>(m_chapterInfo[index].end));
         if (!m_webm)  // not a WebM element
             p += ebml_write_uint(atom.data() + p, kIdChapterFlagHidden, 0);
         atom.resize(p);
@@ -3972,8 +3964,7 @@ void MatroskaMuxer::flushCluster()
         const int64_t delta = m_partMinRelMs;
         const int64_t newTc = m_clusterTimecodeMs - delta;
         uint8_t oldBuf[16], newBuf[16];
-        const int oldLen =
-            ebml_write_uint(oldBuf, kIdTimestamp, static_cast<uint64_t>(m_clusterTimecodeMs));
+        const int oldLen = ebml_write_uint(oldBuf, kIdTimestamp, static_cast<uint64_t>(m_clusterTimecodeMs));
         if (delta != INT64_MAX && delta > 0 && newTc >= 0 &&
             ebml_write_uint(newBuf, kIdTimestamp, static_cast<uint64_t>(newTc)) == oldLen &&
             m_clusterBuf.size() >= static_cast<size_t>(CRC_ELEMENT_BYTES + oldLen) &&
@@ -4212,13 +4203,11 @@ void MatroskaMuxer::writeTextBlock(MkvTrackInfo& track, const uint8_t* data, int
     blockHeaderLen += ebml_write_size(blockHeader + blockHeaderLen, blockPayloadSize);
     uint8_t durationElement[16];
     const int durationLen =
-        durationMs > 0 ? ebml_write_uint(durationElement, kIdBlockDuration, static_cast<uint64_t>(durationMs))
-                       : 0;
+        durationMs > 0 ? ebml_write_uint(durationElement, kIdBlockDuration, static_cast<uint64_t>(durationMs)) : 0;
     uint8_t additionsHeader[16];
-    const int additionsHeaderLen =
-        additions.empty()
-            ? 0
-            : ebml_write_master_open(additionsHeader, kIdBlockAdditions, static_cast<int>(additions.size()));
+    const int additionsHeaderLen = additions.empty() ? 0
+                                                     : ebml_write_master_open(additionsHeader, kIdBlockAdditions,
+                                                                              static_cast<int>(additions.size()));
     const int groupPayloadSize =
         blockHeaderLen + blockPayloadSize + durationLen + additionsHeaderLen + static_cast<int>(additions.size());
     uint8_t groupHeader[16];
@@ -4339,8 +4328,9 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
     // Cue points, as RFC 9559 (22.1) recommends: every video keyframe, every subtitle a player can show from, and
     // in a file without video each audio track at most once every 500 ms. Only video keyframes had one, so a player
     // could not seek to a subtitle, and a file of audio alone had no Cues at all.
-    if ((pendingFlags & MediaPacket::IS_IFRAME) && (track.trackType == 1 || track.trackType == MKV_TRACK_TYPE_SUBTITLE ||
-                                                 (track.trackType == 2 && audioCueDue(track, relMs))))
+    if ((pendingFlags & MediaPacket::IS_IFRAME) &&
+        (track.trackType == 1 || track.trackType == MKV_TRACK_TYPE_SUBTITLE ||
+         (track.trackType == 2 && audioCueDue(track, relMs))))
         addCue(track, relMs, -1);
 
     if (m_partOriginPending && drivesSplit(track))
@@ -4377,8 +4367,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
         uint8_t paddingElement[32];
         int paddingLen = 0;
         if (lastFrameMs > 0)
-            paddingLen +=
-                ebml_write_uint(paddingElement, kIdBlockDuration, static_cast<uint64_t>(lastFrameMs));
+            paddingLen += ebml_write_uint(paddingElement, kIdBlockDuration, static_cast<uint64_t>(lastFrameMs));
         if (endPaddingNs > 0)
             paddingLen += ebml_write_sint(paddingElement + paddingLen, kIdDiscardPadding, endPaddingNs);
         // the frame's BlockAdditions as well: the correction part of the last frame of a hybrid WavPack track was lost
@@ -4431,8 +4420,7 @@ void MatroskaMuxer::writeBlock(MkvTrackInfo& track, const uint8_t* frameData, in
                 referenceLen = ebml_write_sint(referenceElement, kIdReferenceBlock, ref != 0 ? ref : -1);
             }
             uint8_t additionsHeader[16];
-            const int additionsHeaderLen =
-                ebml_write_master_open(additionsHeader, kIdBlockAdditions, additions.size());
+            const int additionsHeaderLen = ebml_write_master_open(additionsHeader, kIdBlockAdditions, additions.size());
             const int groupPayloadSize = blockHeaderLen + blockPayloadSize + referenceLen + additionsHeaderLen +
                                          static_cast<int>(additions.size());
             uint8_t groupHeader[16];
@@ -4904,13 +4892,14 @@ bool MatroskaMuxer::muxPacketInternal(MediaPacket& avPacket)
                       std::vector<uint8_t>(p + 4, p + 4 + addSize)};
         // the forced units of DVD subtitles, to a track of their own (the map may grow: `track` stays valid in it)
         if (track.matroskaCodecID == "S_VOBSUB" && !track.forcedDerived && !track.noForcedTrack && !m_webm)
-            feedForcedVobSub(avPacket.trackNo, {avPacket.presentTime, avPacket.shownDuration, held.data, held.additions});
+            feedForcedVobSub(avPacket.trackNo,
+                             {avPacket.presentTime, avPacket.shownDuration, held.data, held.additions});
         bool othersPresent = false;
         for (const auto& [idx, t] : m_tracks) othersPresent |= t.trackType != MKV_TRACK_TYPE_SUBTITLE;
         if (!othersPresent)
         {
-            writeTextBlock(track, held.data.data(), static_cast<int>(held.data.size()), avPacket.presentTime, held.duration,
-                           held.additions);
+            writeTextBlock(track, held.data.data(), static_cast<int>(held.data.size()), avPacket.presentTime,
+                           held.duration, held.additions);
             return true;
         }
         m_heldText.emplace(avPacket.presentTime, std::move(held));
@@ -4928,8 +4917,9 @@ bool MatroskaMuxer::muxPacketInternal(MediaPacket& avPacket)
             writeTextBlock(track, avPacket.payload, avPacket.payloadSize, avPacket.presentTime, avPacket.shownDuration);
             return true;
         }
-        m_heldText.emplace(avPacket.presentTime, HeldText{avPacket.trackNo, avPacket.shownDuration,
-                                                  std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize)});
+        m_heldText.emplace(avPacket.presentTime,
+                           HeldText{avPacket.trackNo, avPacket.shownDuration,
+                                    std::vector<uint8_t>(avPacket.payload, avPacket.payload + avPacket.payloadSize)});
         return true;
     }
 
@@ -4952,7 +4942,8 @@ bool MatroskaMuxer::muxPacketInternal(MediaPacket& avPacket)
             track.pendingFlags = avPacket.packetFlags;
             track.hasPendingFrame = true;
         }
-        track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
+        track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload,
+                                      avPacket.payload + avPacket.payloadSize);
         // A set that can be shown on its own is a random access point, and RFC 9559 (10.4) says a
         // SimpleBlock that is one MUST carry the keyframe flag. The packets of a PGS track never
         // carried it, so no subtitle block was ever marked, and a player seeking into the file had
@@ -4990,13 +4981,13 @@ bool MatroskaMuxer::muxPacketInternal(MediaPacket& avPacket)
     // one of its blocks carried the keyframe flag. Every DTS Express frame decodes on its own.
     // The LPCM reader marks no frame at all, so an LPCM block had no keyframe flag, a file of LPCM alone had no Cues
     // and could not be split. Every PCM frame decodes on its own.
-    if (track.matroskaCodecID == kCodecA_DTS_EXPRESS ||
-        track.matroskaCodecID == kCodecA_PCM_INT_LIT ||
+    if (track.matroskaCodecID == kCodecA_DTS_EXPRESS || track.matroskaCodecID == kCodecA_PCM_INT_LIT ||
         track.matroskaCodecID == kCodecA_PCM_FLOAT_IEEE)
         track.pendingFlags |= MediaPacket::IS_IFRAME;
     if (avPacket.addedBytes > 0 && track.codecID == CODEC_V_MPEG4_H264)
         track.pendingAdded.emplace_back(static_cast<int>(track.pendingFrameData.size()), avPacket.addedBytes);
-    track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload, avPacket.payload + avPacket.payloadSize);
+    track.pendingFrameData.insert(track.pendingFrameData.end(), avPacket.payload,
+                                  avPacket.payload + avPacket.payloadSize);
 
     return true;
 }
@@ -5091,8 +5082,7 @@ void MatroskaMuxer::writeCues()
                 ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueRelativePosition,
                                           static_cast<uint64_t>(cue.relativePosition));
             if (cue.durationMs >= 0)
-                ctpLen +=
-                    ebml_write_uint(ctpBuf + ctpLen, kIdCueDuration, static_cast<uint64_t>(cue.durationMs));
+                ctpLen += ebml_write_uint(ctpBuf + ctpLen, kIdCueDuration, static_cast<uint64_t>(cue.durationMs));
             uint8_t ctpHeader[16];
             const int ctpHeaderLen = ebml_write_master_open(ctpHeader, kIdCueTrackPositions, ctpLen);
             point.insert(point.end(), ctpHeader, ctpHeader + ctpHeaderLen);
@@ -5657,8 +5647,8 @@ void MatroskaMuxer::writeTags()
             uint8_t targetsHeader[16];
             const int targetsHeaderLen = ebml_write_master_open(targetsHeader, kIdTargets, targetsBody);
             uint8_t tagHeader[16];
-            const int tagHeaderLen = ebml_write_master_open(tagHeader, kIdTag,
-                                                            targetsHeaderLen + targetsBody + t.simpleTags.size());
+            const int tagHeaderLen =
+                ebml_write_master_open(tagHeader, kIdTag, targetsHeaderLen + targetsBody + t.simpleTags.size());
             std::vector<uint8_t> raw(tagHeader, tagHeader + tagHeaderLen);
             raw.insert(raw.end(), targetsHeader, targetsHeader + targetsHeaderLen);
             raw.insert(raw.end(), t.targetsRest.begin(), t.targetsRest.end());

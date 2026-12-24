@@ -345,7 +345,7 @@ class AbstractDemuxer
         static constexpr int64_t NEW_FILE = INT64_MIN;
         std::vector<int64_t> times;
         int64_t tick = 1;
-        size_t file = 0;  // the file of the join the last one is from
+        size_t file = 0;            // the file of the join the last one is from
         std::vector<size_t> files;  // the same of each file that has times, in their order
         bool said = false;          // that a pause was closed was told where no sound could tell of it
         // A pause of the picture that is closed because the sound pauses there too: how many times were noted of its
@@ -438,12 +438,12 @@ class AbstractDemuxer
         int64_t from;
         int64_t to;
         int64_t length;
-        size_t part = 0;        // which file of the join that is
-        size_t parts = 1;       // of how many
-        int64_t start = 0;      // where that file starts on the timeline of the join, in ns (INT64_MIN: not known)
-        bool ownSound = false;  // sound of the picture's own file goes on at its own time after a silence there
-        bool left = false;      // the rate spreads it whatever the answer is: nothing is said about it here
-        int steps = 0;          // how often the clock of the picture's file went back before it (ClockSteps)
+        size_t part = 0;          // which file of the join that is
+        size_t parts = 1;         // of how many
+        int64_t start = 0;        // where that file starts on the timeline of the join, in ns (INT64_MIN: not known)
+        bool ownSound = false;    // sound of the picture's own file goes on at its own time after a silence there
+        bool left = false;        // the rate spreads it whatever the answer is: nothing is said about it here
+        int steps = 0;            // how often the clock of the picture's file went back before it (ClockSteps)
         bool besideLoss = false;  // pictures were lost there (SoundTimes::BesideLoss)
     };
     // Whether the sound of this file pauses there. A join of as many files is asked by the file, another one by the

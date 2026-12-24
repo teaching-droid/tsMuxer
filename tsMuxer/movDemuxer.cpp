@@ -105,10 +105,10 @@ struct MovTrack : Track
 
     ~MovTrack() = default;
 
-    std::vector<int64_t> chunkStarts;    // where each chunk starts in the file
-    std::vector<uint32_t> sampleSizes;   // the size of each sample (when oneSampleSize is 0)
-    size_t nextSample = 0;               // the next sample of sampleSizes a reader takes
-    unsigned streamPlace = 0;            // the track's place among the tracks of the file (1-based)
+    std::vector<int64_t> chunkStarts;   // where each chunk starts in the file
+    std::vector<uint32_t> sampleSizes;  // the size of each sample (when oneSampleSize is 0)
+    size_t nextSample = 0;              // the next sample of sampleSizes a reader takes
+    unsigned streamPlace = 0;           // the track's place among the tracks of the file (1-based)
     std::vector<ChunkRun> chunkRuns;
     double fps = 0.0;
     uint32_t oneSampleSize = 0;  // one size for every sample, 0 for a table of sizes
@@ -139,10 +139,10 @@ struct MovTrack : Track
     std::vector<int64_t> fragCto;
     std::vector<size_t> fragRunFirst;
     std::vector<std::pair<size_t, int64_t>> fragHoles;
-    std::string leftOut;       // why the track cannot be read, for a meta line that names it (getTrackList)
-    std::string notMuxed;      // a kind of picture track no reader takes, named in the listing (srcnotsupported)
-    bool hasEditList = false;  // an elst was read for the track
-    bool isOpus = false;       // an Opus sample entry: its dOps (codecPrivate) gives the pre-skip
+    std::string leftOut;          // why the track cannot be read, for a meta line that names it (getTrackList)
+    std::string notMuxed;         // a kind of picture track no reader takes, named in the listing (srcnotsupported)
+    bool hasEditList = false;     // an elst was read for the track
+    bool isOpus = false;          // an Opus sample entry: its dOps (codecPrivate) gives the pre-skip
     std::vector<int> frameSizes;  // how many samples a frame of the sound codec may have (none: not known)
     std::map<std::string, std::string> colour;  // srccolour items (m, t, p, r, cll, fall, rx ... lmin) of the entry
     uint32_t paspH = 0, paspV = 0;              // pasp: the shape of a pixel
@@ -5956,7 +5956,7 @@ int MovDemuxer::readSampleEntry(const BoxHeader& stsd, const int64_t entryNumber
             skipAhead(16);  // samples per packet, bytes per packet, bytes per frame, bytes per sample
         else if (!m_isomBrand && version == 2)
         {
-            readBE32();  // size of the structure
+            readBE32();                                                                        // size of the structure
             const double rate = std::fabs(doubleFromBits(static_cast<uint64_t>(readBE64())));  // its sign left out
             // a rate no int holds: the lowest int; not a number: 0
             st->samplesPerSecond = !(rate > 0) ? 0 : rate < 2147483648.0 ? static_cast<int>(rate) : INT_MIN;
