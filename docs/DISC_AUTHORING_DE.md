@@ -201,8 +201,8 @@ Die grafische Oberfläche bietet dieselben Funktionen ganz ohne Kommandozeile. A
   kannst. Dieselben Informationen werden neben dem Image als `<name>.iso.layerbreak.txt`
   gespeichert. Aktuelle Einschränkung: Bei einer Seamless-Branching-Disc ist die angezeigte
   Zeit die Position innerhalb dieser Segmentdatei, nicht innerhalb des ganzen Films. Eine
-  Zeit für den ganzen Film müsste den Playlists der Disc vertrauen, und viele Discs liefern
-  Köder-Playlists aus; das Tool meldet daher das Segment und lässt dich die Stelle
+  Zeit für den ganzen Film müsste den Playlists der Disc vertrauen, und viele Discs enthalten
+  Playlists, die nicht der Film sind; das Tool meldet daher das Segment und lässt dich die Stelle
   stattdessen über die Kapitel finden.
 - **Fit estimate.** Eine Live-Anzeige zeigt die geschätzte Image-Größe im Verhältnis zur
   Disc-Kapazität an, während du Ordner, Disc-Typ, „Free Sectors" und Schutzzone einträgst:

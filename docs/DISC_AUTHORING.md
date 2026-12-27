@@ -183,8 +183,8 @@ The GUI exposes the same features with no command line. On the "BDMV folder -> I
   you know where to spot-check on a player. The same information is written next to the image
   as `<name>.iso.layerbreak.txt`. Current limitation: on a seamless-branching disc the time
   shown is the position within that segment file, not within the whole movie. A whole-movie
-  time would require trusting the disc's playlists, and many discs ship decoy playlists, so
-  the tool reports the segment and lets you locate it by chapter instead.
+  time would require trusting the disc's playlists, and many discs hold playlists that are not
+  the film, so the tool reports the segment and lets you locate it by chapter instead.
 - **Fit estimate.** A live line shows the estimated image size against the disc's capacity as
   you fill in the folder, disc type, Free Sectors and guard: green when it fits (and how much
   space is left), red when it does not (and by how much). The guard band counts toward the
