@@ -1012,6 +1012,26 @@ void MuxerManager::checkOtherTracks(const vector<StreamInfo>& ci) const
                                << " is not an AVCHD format, the disk will not play in an AVCHD player, which plays "
                                   "H.264 video with AC-3 or LPCM sound. Choose --blu-ray for it, or convert it.");
     }
+    // The two lines of a 3D film in one track name its parts: subTrack=1 is the second view (MVC), subTrack=2 the first
+    // (AVC). With the two numbers swapped, the H.264 line holds the second view, and no line counts as the first view.
+    const auto param = [](const StreamInfo& si, const char* name)
+    {
+        const auto itr = si.m_addParams.find(name);
+        return itr == si.m_addParams.end() ? std::string() : trimStr(itr->second);
+    };
+    const auto swappedPair = [&](const StreamInfo& avc, const StreamInfo& mvc)
+    {
+        return avc.m_codec == h264CodecInfo.programName && param(avc, "subTrack") == "1" &&
+               mvc.m_codec == h264DepCodecInfo.programName && param(mvc, "subTrack") == "2" &&
+               avc.m_streamName == mvc.m_streamName && param(avc, "track") == param(mvc, "track");
+    };
+    if (!avcFound && secondViewAsAvc && mvcFound)
+        for (const StreamInfo& avc : ci)
+            if (std::any_of(ci.begin(), ci.end(), [&](const StreamInfo& mvc) { return swappedPair(avc, mvc); }))
+                THROW(ERR_INVALID_STREAMS_SELECTED,
+                      "The two subTrack numbers of the 3D video are swapped: subTrack=1 is the second view (MVC) and "
+                      "subTrack=2 the first view (AVC). Give the V_MPEG4/ISO/AVC line subTrack=2 and the "
+                      "V_MPEG4/ISO/MVC line subTrack=1.")
     if (!avcFound && mvcFound)
         THROW(ERR_INVALID_STREAMS_SELECTED,
               "Fatal error: MVC depended view track can't be muxed without AVC base view track")
