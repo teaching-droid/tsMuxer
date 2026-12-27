@@ -1513,7 +1513,8 @@ void H264StreamReader::additionalStreamCheck(uint8_t* buff, uint8_t* end)
                 }
                 else if (firstPicture && !m_fieldPicturesSeen)
                 {
-                    const int leading = leadingPicturesOfFirst(slice, nal);
+                    // (without lost ones: the depth comes out larger by those, as their decoding times need it)
+                    const int leading = leadingPicturesOfFirst(slice, nal, false);
                     if (leading >= 0)
                         orderOffset = leading - picOrder;
                 }
@@ -1652,17 +1653,37 @@ int H264StreamReader::getIdrPrevFrames(uint8_t* buff, const uint8_t* bufEnd)
 // it: they follow it in decode order with a lower order count. -2 when a coded field follows: not for such a stream.
 // Counted up to the first picture shown after it, as getIdrPrevFrames does after an IDR. Returns -1 when more data is
 // needed and can come.
-int H264StreamReader::leadingPicturesOfFirst(const SliceUnit& firstSlice, uint8_t* buff)
+// Where data was lost before one of them (lossBefore), some of them can be lost as well: counted by their number, the
+// first picture came early by those, and the earliest of them had no place left before the others. There the places in
+// the order are taken, from the earliest one to the first picture. The pictures after a loss can also be of another
+// period of the order count: none is taken from the next I picture on where the loss lies after the first one (else its
+// count tells its place, and a picture shown before it can be coded as an I picture too), from a picture further before
+// the first one than a decoder holds, or from one whose frame number does not go on from the picture before it with a
+// few pictures lost between them at most: a longer loss can turn its order count round to a place before the first one,
+// and a later file of a join can be of another recording. The frame number can fit by chance as well: nor from one that
+// the shown times around the loss put half a turn or more after that place. withLost: false for the number alone.
+int H264StreamReader::leadingPicturesOfFirst(const SliceUnit& firstSlice, uint8_t* buff, const bool withLost)
 {
+    static constexpr int MAX_PLACES = 16;
+    static constexpr int MAX_LOST = 3;
     const int maxLsb = 1 << firstSlice.getSPS()->log2_max_pic_order_cnt_lsb;
     Poc1State poc1 = m_poc1;  // the counts of type 1 go on from this picture's
+    const int maxFrameNum = 1 << firstSlice.getSPS()->log2_max_frame_num;
+    int nextFrameNum = firstSlice.frame_num + (firstSlice.nal_ref_idc != 0 ? 1 : 0);
+    int64_t earlierByte = -1;
+    int64_t lastByte = byteOf(buff);
+    int lastPlaces = 0;  // of the picture at lastByte, before the first one
+    bool lost = withLost && lossBefore(lastByte);
+    bool lostSince = false;  // after the first picture
     int leading = 0;
+    int furthest = 0;
+    const auto found = [&] { return lost ? (std::max)(leading, furthest) : leading; };
     for (uint8_t* nal = NALUnit::findNextNAL(buff + 4, m_bufEnd); nal < m_bufEnd;
          nal = NALUnit::findNextNAL(nal, m_bufEnd))
     {
         const auto type = static_cast<NALUnit::NALType>(*nal & 0x1f);
         if (type == NALUnit::NALType::nuSliceIDR)
-            return leading;
+            return found();
         if (type != NALUnit::NALType::nuSliceNonIDR && type != NALUnit::NALType::nuSliceA)
             continue;
         SliceUnit slice;
@@ -1672,22 +1693,40 @@ int H264StreamReader::leadingPicturesOfFirst(const SliceUnit& firstSlice, uint8_
         if (rez == NOT_ENOUGH_BUFFER && !m_eof)
             return -1;
         if (rez != 0)
-            return leading;
+            return found();
         if (slice.first_mb_in_slice != 0)
             continue;
         if (slice.m_field_pic_flag)
             return -2;  // coded fields: the two fields of a frame share one time, the rule is for frames only
+        const int64_t atByte = byteOf(nal);
+        lost = lost || (withLost && lossBefore(atByte));
+        const bool lostHere = lost && (lossBetween(lastByte, atByte) || laterFileBetween(lastByte, atByte));
+        if (lostHere && (slice.frame_num - nextFrameNum + maxFrameNum) % maxFrameNum > MAX_LOST)
+            return found();
+        lostSince = lostSince || lostHere;
+        const int64_t shownOver = lostHere ? shownOverLoss(earlierByte, lastByte, atByte) : INT64_MIN;
+        nextFrameNum = slice.frame_num + (slice.nal_ref_idc != 0 ? 1 : 0);
+        earlierByte = lastByte;
+        lastByte = atByte;
         int diff = static_cast<int>(slice.pic_order_cnt_lsb) - static_cast<int>(firstSlice.pic_order_cnt_lsb);
         if (diff >= maxLsb / 2)
             diff -= maxLsb;
         else if (diff < -maxLsb / 2)
             diff += maxLsb;
-        if (diff >= 0)
-            return leading;
+        if (lost && diff == -maxLsb / 2)
+            diff = -diff;  // just half a turn: shown after the first one, as calcPicOrder takes it
+        const int places = -diff >> m_forceLsbDiv;
+        if (diff >= 0 || (lostSince && slice.isIFrame()) || (lost && places > MAX_PLACES))
+            return found();
+        if (shownOver != INT64_MIN && m_pcrIncPerFrame > 0 &&
+            shownOver >= (lastPlaces - places + (maxLsb >> m_forceLsbDiv) / 2) * m_pcrIncPerFrame)
+            return found();
+        lastPlaces = places;
         if (slice.bottom_field_flag == 0)
             leading++;
+        furthest = (std::max)(furthest, places);
     }
-    return m_eof ? leading : -1;
+    return m_eof ? found() : -1;
 }
 
 // The depth checkPyramid will find in the IDR period that begins at this IDR, from the frame pictures after it: up to
@@ -2409,10 +2448,16 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     if (m_joinPos && buff >= m_joinPos)
     {
         static constexpr int MAX_JOIN_PLACES = 16;
+        static constexpr int MAX_PLACES_BEFORE_LOSS = 128;
         if (!slice.isIDR() && !guessOrder && !damaged && !slice.m_field_pic_flag && !m_fieldPicturesSeen &&
             slice.getSPS()->pic_order_cnt_type != 2 && m_ptsGiven && !m_periodOrders.empty())
         {
-            joinStart = m_periodOrders.count(nextPicOrder(slice)) > 0;
+            // (or lies before the first place of a period that lost data: held at that place, the pictures of the file
+            // up to its next key picture came at one time. Not from further before it: that is the count of another
+            // recording, read with the parameter sets of the file before)
+            const int order = nextPicOrder(slice);
+            joinStart =
+                m_periodOrders.count(order) > 0 || (m_lossPeriod && order < 0 && order >= -MAX_PLACES_BEFORE_LOSS);
             // Only at an I picture: a file that begins with other pictures is a stream split by size inside a
             // group, whose pictures go on from the file before (taken for a start, a recording split so had holes in
             // its picture times); it starts where a picture's own order was given before, as it always did.
@@ -2473,10 +2518,12 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
             m_bSliceFound = false;
             m_picOrderOffset = 0;
             m_iFramePtsOffset = 0;
+            m_lossPeriod = false;
             m_periodOrders.clear();
             m_fieldsShown.clear();
         }
     }
+    m_lossPeriod = m_lossPeriod || afterLoss;
 
     // An IDR period can have a deeper B pyramid than the pictures before it: a joined file coded otherwise, or a stream
     // whose first block holds too few pictures to show its depth. Found only at its first deep picture, the larger
@@ -2597,6 +2644,7 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     {
         m_idrSliceCnt++;
         m_picOrderOffset = 0;
+        m_lossPeriod = false;
         m_periodOrders.clear();
     }
     else if (partStart)
@@ -2616,6 +2664,27 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
         if (m_bSliceFound)
         {
             fullPicOrder += m_picOrderOffset;
+            // ** NOT A TURN TOO EARLY AFTER A LONG LOSS. ** Where more pictures were lost than half a turn of the order
+            // count tells apart, the next one was read at a place long past, or before the first one: it and the
+            // pictures after it came at one time, or early up to the next key picture. The shown times around the loss
+            // tell its place; it is taken where it lies whole turns further on, else an IDR picture was lost as well
+            // and the count is another one. Not with pulldown: the times do not count the pictures there.
+            if (afterLoss && !guessOrder && !partStart && !slice.m_field_pic_flag && !m_fieldPicturesSeen &&
+                m_pulldownMaxFields <= 2 && slice.getSPS()->pic_order_cnt_type != 2 && !m_periodOrders.empty())
+            {
+                static constexpr int64_t MAX_STEPS = 128;
+                const int maxLsb = 1 << slice.getSPS()->log2_max_pic_order_cnt_lsb;
+                const int turn = maxLsb >> m_forceLsbDiv;
+                const int64_t steps = shownStepsOverLoss(pictureByte);
+                const int further =
+                    steps > 0 && steps <= MAX_STEPS ? m_lastPicOrder + static_cast<int>(steps) - fullPicOrder : 0;
+                if (turn > 0 && further > 0 && further % turn == 0)
+                {
+                    prevPicOrderCntMsb += further / turn * maxLsb;
+                    fullPicOrder += further;
+                    m_lossBridged = true;
+                }
+            }
             if (fullPicOrder < 0)
                 fullPicOrder = 0;
         }
@@ -2675,6 +2744,7 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     if (m_periodOrders.size() >= 4096)
         m_periodOrders.erase(m_periodOrders.begin());
     m_periodOrders.insert(fullPicOrder);
+    m_lastPicOrder = fullPicOrder;
 
     // increase PTS/DTS
     m_curDts += m_lastDtsInc;
@@ -2757,6 +2827,7 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     }
     // after a loss: the key picture goes on at its PES time, and the pictures after it with it (lossMove)
     int64_t dtsMove = 0;
+    m_dtsTakenBack = lossStart;  // only after a loss, where its place is counted anew: that can have put it early
     if (const int64_t move =
             lossMove(pictureByte, slice.isIDR() || (slice.isIFrame() && !damaged), m_curPts, m_curDts, &dtsMove);
         move > 0)
@@ -2768,7 +2839,8 @@ int H264StreamReader::processSliceNal(uint8_t* buff, const bool auFirst)
     }
     // the decoding times alone, where the order count kept the presentation times through the loss: the pictures
     // lost are counted, so the times shown stay as they are (coded fields, which the restart above leaves out)
-    if (dtsMove > 0)
+    // (or taken back, where the move of the key picture put them ahead of the source's)
+    if (dtsMove != 0)
     {
         m_curDts += dtsMove;
         m_frameNum += static_cast<int>(dtsMove / m_pcrIncPerFrame);

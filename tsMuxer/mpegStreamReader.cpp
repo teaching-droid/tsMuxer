@@ -275,6 +275,57 @@ bool MPEGStreamReader::lossBefore(const int64_t atByte) const
     return false;
 }
 
+bool MPEGStreamReader::lossBetween(const int64_t from, const int64_t to) const
+{
+    return std::any_of(
+        m_lossMarks.begin(), m_lossMarks.end(), [=](const LossMark& mark)
+        { return (mark.kind & 3) == LOSS_MARK_AFTER && !mark.clean && mark.atByte > from && mark.atByte <= to; });
+}
+
+int64_t MPEGStreamReader::shownStepsOverLoss(const int64_t atByte) const
+{
+    if (m_pcrIncPerFrame <= 0 || afterJoinStart(atByte))
+        return 0;
+    const LossMark* before = m_lossBeforeMark.atByte >= 0 ? &m_lossBeforeMark : nullptr;
+    const LossMark* after = nullptr;
+    for (const LossMark& mark : m_lossMarks)
+    {
+        if (mark.atByte > atByte)
+            break;
+        if (mark.clean)
+            continue;
+        if ((mark.kind & 3) == LOSS_MARK_BEFORE && mark.atByte <= m_lastPictureByte)
+            before = &mark;
+        else if ((mark.kind & 3) == LOSS_MARK_AFTER && mark.atByte > m_lastPictureByte)
+            after = &mark;
+    }
+    if (before == nullptr || after == nullptr || ((before->kind | after->kind) & LOSS_MARK_UNTIMED) != 0)
+        return 0;
+    // (only where the picture read last is the one the PES before the loss gives its time to)
+    if (std::count_if(std::begin(m_recentPictures), std::end(m_recentPictures),
+                      [=](const PictureAt& picture) { return picture.byte >= before->atByte; }) != 1)
+        return 0;
+    const int64_t time = after->pts - before->pts;
+    return time > 0 ? (time + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame : 0;
+}
+
+int64_t MPEGStreamReader::shownOverLoss(const int64_t earlier, const int64_t last, const int64_t atByte) const
+{
+    const LossMark* before = nullptr;
+    const LossMark* after = nullptr;
+    for (const LossMark& mark : m_lossMarks)
+    {
+        if (mark.clean || (mark.kind & LOSS_MARK_UNTIMED) != 0)
+            continue;
+        if ((mark.kind & 3) == LOSS_MARK_BEFORE && mark.atByte > (std::max)(earlier, m_lastPictureByte) &&
+            mark.atByte <= last)
+            before = &mark;
+        else if ((mark.kind & 3) == LOSS_MARK_AFTER && mark.atByte > last && mark.atByte <= atByte)
+            after = &mark;
+    }
+    return before != nullptr && after != nullptr ? after->pts - before->pts : INT64_MIN;
+}
+
 void MPEGStreamReader::notePicture(const int64_t atByte, const int64_t pts, const int64_t dts)
 {
     m_recentPictures[m_recentNext] = PictureAt{atByte, pts, dts};
@@ -784,6 +835,8 @@ int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, 
     size_t taken = 0;
     takeLossMarks(atByte, pts, ofThis, beforeOfThis, taken);
     const bool timed = ofThis != nullptr && (ofThis->kind & LOSS_MARK_UNTIMED) == 0;
+    const bool bridged = m_lossBridged;
+    m_lossBridged = false;
     int64_t move = 0;
     m_shownBack = 0;
     bool movedHere = false;
@@ -878,6 +931,13 @@ int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, 
         if (dtsMove != nullptr && timed && m_marksDecode && m_lossBaseKnown && m_pcrIncPerFrame > 0 &&
             dtsAhead > m_pcrIncPerFrame / 2 && dtsAhead <= 10 * INTERNAL_PTS_FREQ && (!clean || move > 0))
             *dtsMove = (dtsAhead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame;
+        // ** THE MOVE CAN PUT THE DECODING TIME AHEAD. ** A key picture whose presentation time alone stood early, as
+        // where a picture shown before it was lost as well, was moved with its decoding time: that came ahead of the
+        // source's by the move, and every picture shown as soon as it is decoded came late by it, onto the time of
+        // the next one. What it is ahead is taken back, no more than the move.
+        else if (dtsMove != nullptr && timed && m_marksDecode && m_lossBaseKnown && m_pcrIncPerFrame > 0 && !clean &&
+                 m_dtsTakenBack && move > 0 && -dtsAhead > m_pcrIncPerFrame / 2)
+            *dtsMove = -(std::min)(move, (-dtsAhead + m_pcrIncPerFrame / 2) / m_pcrIncPerFrame * m_pcrIncPerFrame);
     }
     else if (m_afterLoss && dtsMove != nullptr && timed && !byDecoding && m_marksDecode && m_lossBaseKnown &&
              !m_lossDtsMoved && m_pcrIncPerFrame > 0)
@@ -893,6 +953,11 @@ int64_t MPEGStreamReader::lossMove(const int64_t atByte, const bool keyPicture, 
             m_lossDtsMoved = true;
         }
     }
+    // (put at its own time by whole turns of the order count: the sound that waits for the end of this loss goes on
+    // now. Told at the next key picture only, it came early by the loss up to there, or to the end.)
+    if (bridged && m_afterLoss && timed && m_lossBaseKnown &&
+        std::llabs(ofThis->pts - pts - m_lossBase) <= m_pcrIncPerFrame / 2)
+        endLoss(1);
     if (m_afterLoss && pts - m_lossAt > 10 * INTERNAL_PTS_FREQ)
     {
         m_afterLoss = false;  // no key picture within 10 s: the marks have ended

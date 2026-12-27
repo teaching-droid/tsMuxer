@@ -324,6 +324,16 @@ class MPEGStreamReader : public AbstractStreamReader
         int64_t dtsAfter;  // how far its decoding time stands after this one's in the count
     };
     [[nodiscard]] bool lossBefore(int64_t atByte) const;
+    // whether one of the losses still ahead lies between the pictures at these two bytes
+    [[nodiscard]] bool lossBetween(int64_t from, int64_t to) const;
+    // how many pictures after the one read last the picture at atByte is shown, those lost between them counted, by the
+    // times of the PES around the loss; 0 where no loss lies between them or the times are not known
+    [[nodiscard]] int64_t shownStepsOverLoss(int64_t atByte) const;
+    // the time shown from the picture at last, the last one before a loss still ahead, to the one at atByte, the first
+    // one after it, by the PES of the two; earlier: the picture before last. INT64_MIN: not known
+    [[nodiscard]] int64_t shownOverLoss(int64_t earlier, int64_t last, int64_t atByte) const;
+    bool m_dtsTakenBack = false;  // whether the next lossMove can give a dtsMove below 0 (set by the H.264 reader)
+    bool m_lossBridged = false;   // whether its picture was put at its own time after a long loss (set by that reader)
     int64_t lossMove(int64_t atByte, bool keyPicture, int64_t pts, int64_t dts, int64_t* dtsMove = nullptr,
                      const std::vector<ReadAfter>* readAfter = nullptr, int64_t* shownMove = nullptr);
     // The second field of a frame begins at atByte: a PES time of it is no time of a frame (once, in their order)

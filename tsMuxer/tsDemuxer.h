@@ -468,6 +468,18 @@ class TSDemuxer final : public AbstractDemuxer
         int64_t firstDts = -1;
         int64_t firstDtsAt = -1;
         int64_t dtsRise = -1;
+        // ** NOT ACROSS A LOSS. ** Where packets of the track were lost between the first pictures of a file, the step
+        // held the time of the pictures lost as well: the next file of a recording split there was not seen to go
+        // straight on, its sound was laid late by them, and the time lost, not made up yet at the end of the file, was
+        // not made up in the next one either. It is then taken from the next two PES with a decoding time that have no
+        // loss between them, where the first one is a whole number of theirs, more than the PES it was taken over.
+        int64_t packetsLost = 0;    // of the track, up to the PES before
+        bool lostSinceDts = false;  // since the last PES with a decoding time,
+        int64_t lastDts = -1;       // that time
+        int64_t lastDtsAt = -1;     // and its PES number
+        int64_t acrossTime = 0;     // the time dtsRise was taken over where that was across a loss,
+        int64_t acrossSteps = 0;    // the PES it was taken over,
+        bool riseAnew = false;      // and whether it was then taken anew
         // ** AND THE LAST DECODING TIME OF A FILE WITHOUT THEM. ** Its last time shown less the lead was taken for it:
         // a file cut before a key picture ends with B pictures shown before its last P picture, and its last decoding
         // time is that of the last B picture, two pictures later; the next file of the join was laid that much early,
@@ -478,7 +490,8 @@ class TSDemuxer final : public AbstractDemuxer
         [[nodiscard]] int64_t lastDecode() const;  // -1: not known
         // of such a file: the first PES that carry one (number, time)
         std::vector<std::pair<int64_t, int64_t>> decodes;
-        void noteTime(int64_t pts, int64_t dts, bool hasDts);
+        // lost: the packets of the track lost so far
+        void noteTime(int64_t pts, int64_t dts, bool hasDts, int64_t lost);
         [[nodiscard]] int64_t decodeStep() const;
         // the step as a fraction (ticks, steps) where the times step evenly but for their rounding to the clock: the
         // lead and the last decoding time were counted in whole ticks a step, up to 34 ticks off over 45 pictures
@@ -490,7 +503,7 @@ class TSDemuxer final : public AbstractDemuxer
         {
             if (!decodeTimes)
                 return step > 0 ? step : taken;
-            const int64_t d = firstNoDts ? decodeStep() : takenShown ? dtsRise : 0;
+            const int64_t d = firstNoDts ? decodeStep() : takenShown || riseAnew ? dtsRise : 0;
             return d > 0 ? d : taken;
         }
         [[nodiscard]] int64_t lead() const;  // 0 where the first PES carries a decoding time or it is not known
@@ -511,6 +524,10 @@ class TSDemuxer final : public AbstractDemuxer
         bool hevc = false;
         bool avcFrames = false;
         std::vector<int64_t> shownOfDecoded;  // the times shown of its first PES, of a file with decoding times
+        // ** AFTER A LOSS THEIR PLACE IS THAT OF THEIR DECODING TIME. ** Counted by their number, the pictures lost
+        // among them were missing, the least lead came out too short, and the file was taken for one of a longer lead.
+        std::vector<int64_t> decodedAfterLoss;  // of each: its decoding time after the first one's; -1 before a loss
+        bool lostAmongShown = false;
         [[nodiscard]] int64_t extraLead() const;
         [[nodiscard]] bool extraKnown() const
         {
@@ -776,11 +793,12 @@ class TSDemuxer final : public AbstractDemuxer
     // (counted: where given, takes the decoding time of the first PES of a file without DTS, its step and whether its
     // PES hold fields: ShownStep::countedStart, countedFine; shown: where given, takes its first time shown, as
     // endJoinFile takes it, of its program where ofProgram, -1 not known; kind: where given, the kind of its first
-    // picture, JoinStart; firstTimes: where given with shown, the first PTS of each PID)
+    // picture, JoinStart; firstTimes: where given with shown, the first PTS of each PID; extra: where given, how much
+    // later than its first decoding time it begins by ShownStep::extraLead)
     [[nodiscard]] int64_t fileVideoStart(const std::string& fileName, int videoPid, ShownStep* counted = nullptr,
                                          int64_t* shown = nullptr, bool ofProgram = false, int* kind = nullptr,
-                                         std::map<int, int64_t>* firstTimes = nullptr,
-                                         CountedVideo* pictures = nullptr) const;
+                                         std::map<int, int64_t>* firstTimes = nullptr, CountedVideo* pictures = nullptr,
+                                         int64_t* extra = nullptr) const;
     void endJoinFile();
     void countSplitPacket(uint8_t* data, const uint8_t* end, int64_t carried);
     [[nodiscard]] int64_t joinedFileSpan(int64_t end, int64_t firstPicture, bool sameProgram) const;
