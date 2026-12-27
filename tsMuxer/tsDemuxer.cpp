@@ -1667,6 +1667,33 @@ void TSDemuxer::noteReorder(ShownStep& shown, const uint8_t* pkt, const int pid,
     shown.avcFrames = type == StreamType::VIDEO_H264 && framesOnly;
 }
 
+// After a hit of a search, so many bytes are read one by one before the next search: where the byte looked for comes
+// close together, a search for each costs more than reading on.
+static constexpr ptrdiff_t READ_ON = 16;
+
+// The last byte of the next start code (00 00 01) that ends at from or later, or end where there is none. The two bytes
+// before from are in the data.
+static const uint8_t* startCodeEnd(const uint8_t* from, const uint8_t* const end)
+{
+    while (from < end)
+    {
+        from = static_cast<const uint8_t*>(memchr(from, 1, static_cast<size_t>(end - from)));
+        if (from == nullptr)
+            return end;
+        for (const uint8_t* const stop = end - from > READ_ON ? from + READ_ON : end; from < stop; ++from)
+            if (*from == 1 && from[-1] == 0 && from[-2] == 0)
+                return from;
+    }
+    return end;
+}
+
+// the four bytes before p, as the walks below keep them; all four have to be in the data
+static uint32_t lastFour(const uint8_t* const p)
+{
+    return static_cast<uint32_t>(p[-4]) << 24 | static_cast<uint32_t>(p[-3]) << 16 | static_cast<uint32_t>(p[-2]) << 8 |
+           p[-1];
+}
+
 void TSDemuxer::CountedVideo::beginPes(const StreamType videoType, PESPacket* pes)
 {
     type = videoType;
@@ -1683,8 +1710,26 @@ void TSDemuxer::CountedVideo::beginPes(const StreamType videoType, PESPacket* pe
 void TSDemuxer::CountedVideo::read(const uint8_t* p, const uint8_t* const end)
 {
     static constexpr size_t MOST_HEADER = 256;
+    // Outside a header nothing is kept of the bytes up to the next start code, so they are passed over at once. The
+    // first three bytes of a piece are read one by one: a start code can end in the data read before or in the first
+    // two bytes, and the walk acts on the byte after it; and the search and lastFour read up to three bytes before p,
+    // which have to lie in this piece.
+    const uint8_t* const whole = end - p > 3 ? p + 3 : end;
     for (; p < end; ++p)
     {
+        if (!inHeader && p >= whole)
+        {
+            const uint8_t* const one = startCodeEnd(p - 1, end);
+            const uint8_t* const code = one < end ? one + 1 : end;
+            if (code > p)
+            {
+                bytesRead += code - p;
+                window = lastFour(code);
+                p = code;
+                if (p == end)
+                    break;
+            }
+        }
         ++bytesRead;
         window = window << 8 | *p;
         if (inHeader)
@@ -2267,8 +2312,23 @@ void TSDemuxer::readFieldCount(FieldCount& count, const bool whole)
 
 void TSDemuxer::countFields(FieldCount& count, const uint8_t* p, const uint8_t* const end)
 {
+    // In the state Idle (after the head that is kept of a slice or a parameter set, and anywhere in a unit of another
+    // kind) nothing is kept of the bytes up to the next start code, so they are passed over at once. The first three
+    // bytes of a piece are read one by one, for the reasons given in CountedVideo::read.
+    const uint8_t* const whole = end - p > 3 ? p + 3 : end;
     for (; p < end; ++p)
     {
+        if (count.state == FieldCount::State::Idle && p >= whole)
+        {
+            const uint8_t* const one = startCodeEnd(p, end);
+            if (one > p)
+            {
+                count.window = lastFour(one);
+                p = one;
+                if (p == end)
+                    break;
+            }
+        }
         const uint8_t b = *p;
         if (count.state == FieldCount::State::Head)
         {
@@ -5265,9 +5325,16 @@ bool TSDemuxer::checkForRealM2ts(const uint8_t* buffer, const uint8_t* end, cons
         if (end - buffer < 2 * step)
             return false;
         std::vector<int64_t> hits(static_cast<size_t>(step));
-        for (const uint8_t* cur = buffer; cur < end; ++cur)
-            if (*cur == 0x47)
-                ++hits[static_cast<size_t>((cur - buffer) % step)];
+        // after a sync byte the next bytes are read one by one (READ_ON): a block can be full of them
+        for (const uint8_t* cur = buffer; cur < end;)
+        {
+            cur = static_cast<const uint8_t*>(memchr(cur, 0x47, static_cast<size_t>(end - cur)));
+            if (cur == nullptr)
+                break;
+            for (const uint8_t* const stop = end - cur > READ_ON ? cur + READ_ON : end; cur < stop; ++cur)
+                if (*cur == 0x47)
+                    ++hits[static_cast<size_t>((cur - buffer) % step)];
+        }
         const int64_t best = *std::max_element(hits.begin(), hits.end());
         return 2 * best >= (end - buffer) / step;
     };
