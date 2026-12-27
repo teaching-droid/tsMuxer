@@ -12,7 +12,7 @@
 
 * **The warning about a sound rate that an AVCHD disc cannot hold named a Blu-ray disc.** It now names an AVCHD disc.
 
-* **The navigation files of a disc image were written after its video.** They now come first, where a player reads them.
+* **"BDMV folder to ISO" (--bdmv-to-iso) wrote the navigation files of the disc after its video.** They now come first, where a player reads them.
 
 * **A job that replaced a disc folder or an image and was stopped or failed could leave neither the old disc nor the new one.** The old one now stays until the new one is complete.
 
