@@ -1,3 +1,386 @@
+## tsMuxeR 4.1.0-rc1
+
+### Blu-ray and DVD
+
+* **A job that picks a title by its number could write the wrong title.** When a drive could not fully read a DVD title set or a Blu-ray playlist, such a job could write another title, or only part of the right one, without an error. It now ends with an error.
+
+* **One video file of a DVD that could not be opened ended the listing of the whole disc.** The titles are now listed, with a warning that names the file.
+
+* **A Blu-ray .m2ts that had lost some bytes was refused.** It is now read.
+
+* **IG (Interactive Graphics) streams are read from .mnu files,** for Blu-ray, TS and M2TS output.
+
+* **The warning about a sound rate that an AVCHD disc cannot hold named a Blu-ray disc.** It now names an AVCHD disc.
+
+* **The navigation files of a disc image were written after its video.** They now come first, where a player reads them.
+
+* **A job that replaced a disc folder or an image and was stopped or failed could leave neither the old disc nor the new one.** The old one now stays until the new one is complete.
+
+* **title=main could take a title whose clips are not all in the folder,** and the job stopped. It now takes a version of that title that is complete.
+
+* **A chapter mark before the start of its part was listed at about 26.5 hours,** and a Matroska file made in the window got a chapter there.
+
+* **A chapter after the end of the title was left out without a word.** A warning now names it.
+
+* **--bdmv-to-iso to a name without .iso crashed.** It is now refused, with the name to give.
+
+* **On Windows, a disc folder on a path of 260 characters or more was not recognised.**
+
+* **The length of some DVD titles was wrong with --show-title.**
+
+* **On a disc with a picture-in-picture video, the Dolby Vision layer was marked as a picture-in-picture video too,** and both pointed to the same place in the playlist.
+
+* **A title added to an existing disc folder replaced the title list of the disc (index.bdmv), so a player reached only the new title.** The titles already there now stay.
+
+* **--bdmv-to-iso refuses a folder whose stream files cannot be read.**
+
+* **H.264 on a Blu-ray lacked seek points in its first 250 pictures, and in every later file of a join, where the video sends its settings only once and its key frames are not IDR pictures.** It now has one at every key frame.
+
+* **On Windows, a mux into a disc folder that was there already stopped with an error when a source name held letters outside the system's code page.**
+
+### Sound and picture in step
+
+* **A short pause in the picture, while the sound went on, was closed,** so the picture ran ahead of the sound. Matroska output now keeps such a pause. TS, M2TS and Blu-ray output cannot keep a gap of more than 0.7 s between two pictures, so it is closed there with a warning.
+
+* **Chapters after a pause shared by picture and sound came later than their picture** by the length of the pause.
+
+* **The picture came late by 0.2 to 0.4 s, to the end of the file, where several pictures were lost right after a pause shared by picture and sound.**
+
+* **The sound of a Blu-ray playlist whose clips are joined seamlessly ran ahead of the picture** a little more at each joint, up to almost a second over 60 clips.
+
+* **A demux with --cut-start named the sound files with the delay of the uncut track,** so files muxed again from them were out of step.
+
+* **Joined H.264 or HEVC transport streams could go out of step.** After or before a file whose decoding times run further ahead, its picture came late or early against the sound, or sound frames were lost at the join.
+
+* **TrueHD joined from files with different sample rates could go out of sync,** and joins of M2TS or MKV files gave no warning when the sample rate changed.
+
+* **AC-3 with a damaged header in the middle could come one frame early after it.**
+
+* **A mux warns when the frame rate of a source is not constant, or is not that of the output, unless `fps=` sets the rate,** and says by how much the picture ends early or late.
+
+* **After a join of MPEG-2 or VC-1 transport streams, the sound could be out of step with the picture,** mostly by one picture, and by several where the files carry few or no decoding times.
+
+* **After a file that ends inside a sound frame, the sound of the next file in a join could be out of step by one to three pictures.**
+
+* **TrueHD and its AC-3 core moved away from the picture, and from each other, over many joined files or play items.**
+
+* **In a join with merge-ac3-track, after a pause of more than 10 s in the sound of one of the files, the AC-3 core came early by the length of the pause.**
+
+### Transport stream
+
+* **In a TS, the warning for an audio track cut inside a frame also counted the tags after it.**
+
+* **A cut AV1 recording lost its first group of pictures, or showed no picture at all.** It now starts with its first key frame, in step with the sound. (#57) Thanks to @Moonghost-coder.
+
+* **After packets lost in a TS or M2TS, picture and sound could be out of step to the end.** Both now go on at their own time, also in a join, a playlist and a recording of several programs. (#75) Thanks to @Moonghost-coder.
+
+* **A transport stream of 204-byte packets had no length in the listing, and video without a frame rate of its own was muxed at 25 fps from it.** (#46) Thanks to @Moonghost-coder.
+
+* **A transport stream that begins inside a packet had no length either, and one with a damaged first packet could be refused.**
+
+* **A join of transport streams with different packet lengths lost most of the later files,** although the job ended as a success.
+
+* **Sound and subtitles taken from a recording of several programs could be hours away from the picture.**
+
+* **One packet lost in an LPCM track ended the whole job.** The damaged frame is now left out, with a warning.
+
+* **LPCM whose frames are not 5 ms long, as from some M2TS files, got wrong times.** A disc now always gets frames of 5 ms.
+
+* **AAC in LATM could stay silent after one lost packet.**
+
+* **With a --start-time near 0, the first decoding times were written about 26.5 hours late.** The start time is now raised where needed, with a warning.
+
+### Matroska
+
+* **A chapter just before the first picture of a part was in no part** of a Matroska file split at chapters.
+
+* **A subtitle whose duration was given as unknown ended the mux with an error.**
+
+* **Subtitles timed more than 20.2 days in were lost,** and the job ended with an error.
+
+* **A negative duration, frame rate or time scale in a file was used without its sign.** It now counts as not given.
+
+* **On Linux and macOS, Matroska files linked to each other were not joined:** only the first was read, with a warning that the next is not in its folder.
+
+* **After damaged blocks in a Matroska file that is muxed alone, the sound came early to the end.** It now goes on at its own time, and a warning says where blocks were lost.
+
+* **In a join of Matroska files with PCM sound, the sound of the next file could come up to 0.1 s early.**
+
+* **MPEG-2 video in some Matroska files was refused.**
+
+### MP4
+
+* **A file was refused when one of its tracks gave no sizes of its samples, or held an empty box.** It now opens with a warning, and its other tracks can be used.
+
+* **A text track of a file written in fragments was refused ("invalid stts index"),** or gave broken text where the fragments have 64-bit sizes.
+
+* **AAC sound whose description is cut off was refused,** or taken for another kind of AAC.
+
+* **Swedish and two more languages of old QuickTime files got a language code that is out of date or does not exist ("sve").** They now get the code in use ("swe").
+
+* **With keep-text, WebVTT from an MP4 file stays WebVTT,** with its cue settings and ids.
+
+* **A fragmented MP4 file with a missing fragment went out of step.** Each track now goes on at its own time, with a warning.
+
+* **Some MP4 files whose sound or subtitles start after the picture listed too short a duration.**
+
+### VC-1
+
+* **fps= on some VC-1 streams ended tsMuxeR with an abort or a crash.**
+
+* **After a damaged sequence header, the pictures up to the next header got wrong times.** Such a header is now not used, with a warning.
+
+* **A file whose first sequence header was damaged was refused, even with good headers after it.** It is now muxed, with a warning.
+
+* **A join of files in which one VC-1 stream had a damaged header could end with an error.** It is now muxed, with a warning.
+
+* **A stream that changes to Main profile in the middle could be muxed, although no output can hold it.** The job now ends with an error.
+
+* **Streams of the Simple and Main profiles whose header breaks a rule are now named in the listing,** and refused with a message that says why.
+
+### Video
+
+* **An HEVC stream without its parameter sets (VPS, SPS or PPS) no longer ends as a success with no video.** The job stops and names the missing parameter sets. A VVC or H.264 stream without its SPS or PPS is now refused with that reason.
+
+* **The listing of MPEG-2 video gave the level as a code number, as Main@8 for Main profile at Main level,** and listed 4:2:2 and multi-view video as Reserved. It now names the level and these profiles, as Main@Main, Main@High or 4:2:2@Main.
+
+* **A cut or a split part of some HEVC and H.264 streams could not be decoded,** as the settings sent once at the start were missing. They are now written there; on a Blu-ray, HEVC of this kind can now be started anywhere.
+
+* **HDR10 values that an MKV or MP4 file gives only in the header of the track were lost in the output.**
+
+* **HEVC from some Matroska files got two delimiters at each key frame.**
+
+* **HEVC and VVC pictures before the first parameter sets were muxed, although nothing can decode them.** They are now left out.
+
+* **Some HEVC recordings whose key pictures are all open (CRA) got wrong times.**
+
+* **The second view of a 3D film alone on an H.264 line was muxed, although nothing can play it.** It is now refused.
+
+* **A Dolby Vision layer made for a stream that begins before its first parameter sets came early against the sound.** The pictures that cannot be decoded are now left out of both.
+
+* **A cut of a 3D film whose second view cannot be decoded gave no warning.**
+
+* **A demux of H.264 or HEVC named a frame rate in the log that was not in the stream.** The rate is now written into a stream that has none. (#81) Thanks to @oniiz86.
+
+* **HDR10+ was not named in the listing of some HEVC files.** (#81) Thanks to @oniiz86.
+
+* **The warning that Dolby Vision profile 5 has no fallback now also shows for MKV output and demux.**
+
+* **An IVF file whose codec name is in small letters (av01, vp80, vp90) was not recognised.** It is now read.
+
+* **Some AV1 files were refused or came out damaged:** .ivf files with a very large first frame and some Annex B files were refused, video of more than one layer lost pictures, and TS or M2TS made from an MKV or MP4 track without its own sequence header did not play.
+
+* **An AV1 demux wrote a broken file when a frame was larger than 32 KB.**
+
+* **TS, M2TS and demux output of AV1 from MKV or MP4 began with an extra sequence header that could be wrong.**
+
+* **The AV1 listing shows the level as 5.0, not 12.**
+
+* **A demux of VP8 or VP9 to .ivf wrote 0 as the number of frames.**
+
+* **H.264 that holds both views of a 3D film on one line gives a warning.**
+
+* **A 3D mux with its two subTrack numbers swapped wrote each view in the place of the other.** It is now refused, with a message that gives the right numbers.
+
+### Audio
+
+* **Bad AC-3 or E-AC-3 frames near the start or the end caused faults.** A bad frame near the end lost the sound after it, or a short track failed. With one near the start, DD+ 7.1 got the wrong stream type in TS or M2TS, and DD+ showed too low a rate in the Decoding line.
+
+* **TrueHD joined from several files could lose the sound of the later files.**
+
+* **TrueHD in a TS, M2TS or MKV file that ends with a tag of up to 2 MB is now cut before the tag, as a TrueHD file is.**
+
+* **A TrueHD track with down-to-ac3 marked secondary was named TrueHD in the warning,** though it is written as AC-3.
+
+* **Some DTS-HD High Resolution tracks were listed as DTS Ex.**
+
+* **A DTS Express file shorter than 1 MB was written as plain DTS,** as primary and as secondary audio, and its warnings on a Blu-ray disc judged it as DTS.
+
+* **On Windows, converting the sound of a source on a path of 260 characters or more (convert=, stereo=, --convert-audio) was refused** as a track of a playlist or a disc. A source that does not exist got the same wrong reason; it now says there is no such file.
+
+* **AC-3 and DTS packed as PCM, as recorded from a digital output, stayed PCM when muxed from Matroska, MOV and M2TS files, and DTS from WAV files too.** It is now taken out and muxed as AC-3 or DTS.
+
+* **The AC-3 core of a TrueHD track came later at each joint of a playlist,** up to about half a second at the end of a film.
+
+* **Some kinds of AAC (such as 7.1 from current encoders, LD, ELD and USAC) were written as another kind.** Such a track is now refused with the reason; `convert=` converts it.
+
+* **AAC that gives its speaker layout only in its first frame lost it in a cut or split.** Every frame now carries it.
+
+* **A FLAC demux of a cut or a join gave the length of the first or whole source in its header.**
+
+* **The dropped-bytes warning missed a cut last AC-3, E-AC-3 or DTS frame after other damage.**
+
+* **In a TS, the tags at the end of an audio track were reported as a bad frame.**
+
+* **E-AC-3 with Atmos was listed without Atmos in some files.**
+
+* **TrueHD without an AC-3 core was missing, and the job ended with an error, when a playlist plays only a part of a clip.**
+
+* **A TrueHD track with an AC-3 core was refused for Matroska output when the first clip of a playlist or join did not have the track.**
+
+* **With `convert=` or `--convert-audio`, a read error in a source went unnoticed: the job ended without an error, and the converted sound was cut short.** It now ends with an error that names the file. When ffmpeg cannot encode 5.1 to AC-3 at a low rate, the message now says so and names the usual rates.
+
+### Subtitles
+
+* **A --cut-start that fell between the parts of a PGS subtitle lost that subtitle.**
+
+* **A small, damaged PGS file could take gigabytes of memory,** and large forced pictures took long. (#71) Thanks to @Moonghost-coder.
+
+* **With forced-pictures, the first forced picture after a damaged part of a .sup file was written in two pieces and could not be shown.** (#73) Thanks to @Moonghost-coder.
+
+* **After a lost packet in a PGS track of a transport stream, the job stopped, or all later subtitles were lost.** Only the damaged picture is now left out, with a warning.
+
+* **DVB subtitles with lost or damaged data were drawn wrongly or lost.** The lines that came whole are now shown.
+
+* **After damage in a .sub file, each later DVD subtitle took the time of the one before.**
+
+* **DVD subtitles drawn at 1920x1080 for a transport stream could stop the job.**
+
+* **On Windows, a subtitle with a very long line was left out.** It is now drawn smaller, with a warning where it does not fit.
+
+* **An S_SUP line, or a BDN XML file on a PGS line, gave an empty subtitle track and a success.** Both are now refused.
+
+* **A large PGS subtitle picture, also one drawn from text subtitles, could be broken in the output when a subtitle track from another file was muxed with it.**
+
+* **With forced-pictures, PGS subtitle parts were packed together, and a large picture was refused for TS and Blu-ray.**
+
+* **An SRT file demuxed with a cut start did not number its subtitles from 1.**
+
+* **A .vtt or .ass file demuxed with a cut start lost its header.**
+
+* **In WebM, a "<" in a subtitle that is not a tag could hide part of the line.**
+
+* **On Windows, a fonts-dir on a path of 260 characters or more was reported as not a folder, and its fonts were not used.**
+
+### Joins
+
+* **A join of files could, rarely, lose up to 2 MB at the end of a file without a message.**
+
+* **A join of playlists that hold another codec on a track stopped in the middle.** It is now refused before anything is written, with the reason. Playlists that go on from each other in one clip no longer repeat pictures at the joint.
+
+* **A join of files with another codec on an AV1 or VP9 line was not refused.**
+
+* **A join of VP8, VP9 or AV1 .ivf files took only the first file.**
+
+* **A join of an AV1 .obu file with an MKV or MP4 file is refused with a message.**
+
+* **In a join of MPEG-2 files with different headers, a sequence end code is written between them.**
+
+* **In a join of MP4 files without video, the subtitles of a later file started again at 0.**
+
+* **Joining dual-layer Dolby Vision MKV files no longer reports missing pictures and no longer puts the later files late.**
+
+### Command line
+
+* **A save-srt name that led through a link to the output, or to the file of another track's save-srt, was not refused;** where the output was the link, the subtitles were written over the output. Both are now refused.
+
+* **save-srt could overwrite a file the job reads,** such as the chapter file or a file of the disc. The job is refused now.
+
+* **A transport stream whose name ends in .m2ts or .mpg, used as the source and given as the output too, was overwritten.** The job is refused now, and the source is kept.
+
+* **A split job could overwrite or delete its own source where the source was named in another way than the output,** as by its short name or through a link. The job is refused now.
+
+* **A demux could write two tracks into one file,** as of a.ac3, another a.ac3 and a_2.ac3, or of a .sup and its .forced.sup. Each track has a file of its own now.
+
+* **A demux could write the forced pictures of a track, or a part of a large .wav file, over one of its own sources** in the output folder.
+
+* **--scan also checks the tracks:** whether the frame rate is constant, gaps, key frames, HDR, the length of each track, subtitles and chapters, and the bitrate against the limit of a Blu-ray disc. `--json --scan` gives the numbers as a JSON document.
+
+* **When a --batch was ended by force, its running job went on and replaced its output.** The job now stops as well, and the old output stays. (#70) Thanks to @Moonghost-coder.
+
+* **`tsMuxeR film.mkv out.mkv` stopped for every source with text subtitles.** A Matroska output now keeps them as text; a transport stream draws them, or leaves them out with a message. (#72) Thanks to @Moonghost-coder.
+
+* **Several errors ended with an exit code other than the one the help gives,** such as a full drive while a Matroska file is written (now 3). (#74) Thanks to @Moonghost-coder.
+
+* **An option written in the place of the output, as in `tsMuxeR film.meta --blu-ray`, made a folder of that name.** It is now refused.
+
+* **`tsMuxeR --help film.mkv` was refused.** It now shows the help.
+
+* **--playlist-clips=whole on a playlist given in place of the meta file did nothing.**
+
+* **A job stopped while its output was being finished left the new file behind.** It is now removed; once the new output is in place, the job counts as a success.
+
+* **A stopped --make-sample left a cut-off .zip behind.**
+
+* **--scan said "no warnings" for some jobs that a mux refuses,** such as an output that is one of the sources.
+
+* **A track without any data in the part that was read was blamed on a wrong codec.** The message now says that there is no data.
+
+* **On Windows, --report ended with a crash when a source was given in place of the meta file.**
+
+* **On Windows, a meta file not in UTF-8 whose source names hold special letters did not mux.**
+
+* **An output or a save-srt file named by a symbolic link replaced the link.** The file the link leads to is now written.
+
+* **A second run that writes the same output at the same time is refused (exit code 3).**
+
+* **With a pipe or a device as the meta file or as a source, a job could hang, or end with "No tracks selected" or another message that did not name the reason.** It is now refused at once, with a message that says to save it to a file first. A listing through a pipe, which worked for some files, is refused too.
+
+### Window
+
+* **The window can demux without the chapter files:** untick "Write the chapter files" in the Chapters group. (#82) Thanks to @Madforger.
+
+* **A new program icon, new track icons and new sounds.** The About box names the license and links to it.
+
+* **Some tooltips and lists kept the old language after a language change.**
+
+* **A file that holds no chapters, such as a SubRip or ASS subtitle or a video file, was taken into the chapter list.**
+
+* **Corrected German texts of the window.**
+
+* **Aborting a job or the queue could remove files the job had not made, or leave parts of its output behind.** It now removes only its own files, and jobs already done leave the queue at once.
+
+* **The window crashed at its end when "Build the meta file from the settings" was unticked.**
+
+* **A file added while another one was still being examined could get the tracks of the other.** Adding now waits until the examination has ended, and Esc stops an examination.
+
+* **"Preview with its delay" played without sound beside a text subtitle that is written twice.**
+
+* **"Languages to take" did not match all codes of a language, such as fr and fra,** and was not taken over from older settings.
+
+* **"Add" and "Join" opened in the folder of the last dialog after a file was dropped or given at the start.**
+
+* **On Windows, the first start made an old registry key that was not there before.** (#77) Thanks to @oniiz86.
+
+* **On Windows 7, the window opened 8 pixels further to the right at each start.**
+
+* **A window that does not lie wholly on the screen is brought back into it at the next start.**
+
+### Other
+
+* **After a read error on a drive or network share, a demux, a mux with a cut, or a listing could end without an error although the result was incomplete.** They now end with an error that names the file, and the byte where it is known.
+
+* **On Linux and macOS, a playlist or joined files could stop early** on a slow or network drive.
+
+* **A VOB or MPG file with a damaged packet, shorter than its own header, ended the job with an error.** Such a packet is now left out with a warning that names the file.
+
+* **On Windows, some subtitle files and disc labels in the Windows-1252 code page were read as UTF-8,** and some of their letters came out wrong.
+
+* **Make a sample could crash on some damaged MP4 or MOV files.** It also no longer says that the index of such a file alone is too large when the data in front of it is what does not fit.
+
+* **Make a sample took a file whose data cannot be read, and the sample was of no use.** Such a file is now refused with a message.
+
+* **Make a sample now takes MP4 and MOV files whose index comes after the frames.**
+
+* **Make a sample now takes more damaged files, with a warning that says what is missing.**
+
+* **The Windows package of two single-file programs is no longer made.** The standard Windows zip has the same two programs, `tsMuxeR.exe` and `tsMuxerGUI.exe`, and also runs without installing.
+
+* **The Docker image is no longer published.** The image of 4.0.0 stays available as `ghcr.io/teaching-droid/tsmuxer:4.0.0`.
+
+### Known issues
+
+* **In some joins of transport streams, the sound of a later file is further off its picture than in 4.0.0:**
+  * Recordings from different stations: by up to about 65 ms more with AC-3, and about 40 ms more with MPEG audio (MP2)
+  * H.264 or HEVC, a recording split in two with pictures missing at the split: by up to 0.1 s more, in rare cases up to 0.8 s
+  * MPEG audio (MP2), a few joins of recordings of one station, mostly RAI: by up to 3 pictures more
+  * A recording split into several files, where the sound packets differ in length: by up to 0.4 s more at each split (seen only with test files)
+  * Files without decoding times, damaged at their very end: by up to 0.3 s more (seen only with test files)
+
+* **H.264 recordings with packets lost within the first second of a file:** in some of them the picture is up to 0.3 s off the sound from there on, more than in 4.0.0 (seen only with test files)
+
+* **Joins of two different H.264 recordings where the second begins between two key pictures:** in some of them the picture pauses up to 1.6 s longer at the join than in 4.0.0, or a short first file plays too slowly (seen only with test files)
+
 ## tsMuxeR 4.0.0
 
 **4.0.0 fixes 66 faults of earlier versions and brings 37 new features and improvements**, each listed below. Two cases are not fixed in this version: they are listed under Known issues at the end. Tests cannot find every fault, so some may remain: if something does not work as it should, please report it, as docs/REPORTING_A_PROBLEM.md describes.
