@@ -3,6 +3,9 @@
 #include "vod_common.h"
 #include <fs/file.h>
 
+#include "jsonListing.h"
+
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -20,6 +23,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -30,6 +34,47 @@
 using namespace std;
 
 bool sLastMsg = false;
+
+void progressLineBack()
+{
+    // --json: the lines are kept for the document and none is shown, so there is no line to go back over. On Windows,
+    // the row kept within the buffer (below) moved the cursor up a row in a full console, and the document began over
+    // the line above.
+    if (jsonListing::active)
+    {
+        sLastMsg = false;
+        return;
+    }
+#ifdef _WIN32
+    // The row below the last progress line. Once the screen is full, a message after a progress line scrolls and
+    // leaves the cursor on that same row, so the row alone took the message for the progress line: sLastMsg is
+    // checked too. Not a console (the window reads a pipe): nothing to move.
+    static SHORT lastProgressY = 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    const HANDLE consoleOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (GetConsoleScreenBufferInfo(consoleOutput, &csbi))
+    {
+        if (!sLastMsg && csbi.dwCursorPosition.Y == lastProgressY)
+        {
+            csbi.dwCursorPosition.X = 0;
+            csbi.dwCursorPosition.Y--;
+            SetConsoleCursorPosition(consoleOutput, csbi.dwCursorPosition);
+        }
+        // On the last row of a full buffer the line scrolls and leaves the cursor on that row: Y + 1 is never reached
+        else
+            lastProgressY =
+                static_cast<SHORT>((std::min)(csbi.dwCursorPosition.Y + 1, static_cast<int>(csbi.dwSize.Y) - 1));
+    }
+    sLastMsg = false;
+#else
+    // ESC M takes the cursor up a line, over the last progress line, and CR to its start, in case keys typed during
+    // the run were echoed after it. In a file or a pipe they are bytes in front of the next line, and a script that
+    // reads "NN.N% complete" at the start of a line missed every one.
+    if (!sLastMsg && isatty(STDOUT_FILENO))
+        std::cout << "\x1bM\r";
+    sLastMsg = false;
+#endif
+}
 
 namespace traceWarnings
 {

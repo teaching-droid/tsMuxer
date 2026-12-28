@@ -9,9 +9,6 @@
 
 #include <fs/textfile.h>
 #include <types/types.h>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -1159,7 +1156,6 @@ METADemuxer::METADemuxer(const BufferedReaderManager& readManager)
     m_HevcFound = false;
     m_MvcFound = false;
     m_totalSize = 0;
-    m_lastProgressY = 0;
     m_lastReadRez = 0;
 }
 
@@ -9230,35 +9226,11 @@ void METADemuxer::updateReport(const bool checkTime)
             progress = (std::max)(progress, m_lastProgress);
             m_lastProgress = progress;
         }
-        lineBack();
+        progressLineBack();
         cout << doubleToStr(progress, 1) << "% complete" << std::endl;
         diagReport::progress(progress);
         m_lastReportTime = currentTime;
     }
-}
-
-void METADemuxer::lineBack()
-{
-#ifdef _WIN32
-    CONSOLE_SCREEN_BUFFER_INFO csbi;
-    const HANDLE consoleOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    GetConsoleScreenBufferInfo(consoleOutput, &csbi);
-    if (csbi.dwCursorPosition.Y == m_lastProgressY)
-    {
-        csbi.dwCursorPosition.X = 0;
-        m_lastProgressY = csbi.dwCursorPosition.Y;
-        csbi.dwCursorPosition.Y--;
-        SetConsoleCursorPosition(consoleOutput, csbi.dwCursorPosition);
-    }
-    else
-        m_lastProgressY = csbi.dwCursorPosition.Y + 1;
-#else
-    // ESC M takes the cursor up a line, over the last progress line. In a file or a pipe it is two bytes in front of
-    // the next line, and a script that reads "NN.N% complete" at the start of a line missed every one.
-    if (!sLastMsg && isatty(STDOUT_FILENO))
-        std::cout << "\x1bM";
-    sLastMsg = false;
-#endif
 }
 
 // ------------------- StreamInfo ---------------------

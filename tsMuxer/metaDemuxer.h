@@ -451,7 +451,6 @@ class METADemuxer final : public AbstractDemuxer
     ContainerToReaderWrapper m_containerReader;
     // Subtitle tracks with a negative timeshift, read by a demuxer of their own (see addStream)
     ContainerToReaderWrapper m_shiftedSubReader;
-    int m_lastProgressY;
     std::chrono::steady_clock::time_point m_lastReportTime;
     std::set<std::string> m_timelinesReported;  // the Matroska files whose play timeline was said in the log
     bool m_keepEditions = false;                // --keep-editions (setKeepEditions)
@@ -516,7 +515,6 @@ class METADemuxer final : public AbstractDemuxer
                                              const std::map<std::string, std::string>& addParams,
                                              const std::string& codecStreamName, bool quiet = false);
     inline void updateReport(bool checkTime);
-    void lineBack();
     // wholeTrack: the data is all the track holds (the probe read the file to its end)
     // Whether the container file declares its track pid as AV1 (TrackInfo::m_av1Declared)
     [[nodiscard]] bool containerDeclaresAv1(const std::string& fileName, int pid) const;

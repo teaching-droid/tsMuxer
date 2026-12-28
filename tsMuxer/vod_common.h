@@ -17,6 +17,10 @@
 
 #if 1
 extern bool sLastMsg;
+// Before a "NN.N% complete" line: on a terminal, takes the cursor back over the last progress line, so that each one
+// replaces the one before instead of adding a line. Not after another message (sLastMsg), and not into a file or pipe,
+// where a script or the window reads every line.
+void progressLineBack();
 // The lines of warnings a run has shown. A scan (--scan) ends with them: how many there were, and the lines once more,
 // as they are what a scan is run for and stand far up in a long log. Counted are the lines shown with LT_WARN or
 // LT_ERROR; a warning of several lines counts with each of them. The texts are kept only when keep is set, and the
