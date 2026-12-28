@@ -75,6 +75,7 @@ jobs:
       with:
         # a version with a hyphen, such as 1.2.0-rc1, is a pre-release
         prerelease: ${{ contains(github.ref_name, '-') }}
+        draft: true
         files: |
           build/bin/${{ env.ASSET }}
           build/bin/${{ env.ASSET }}.sha256
