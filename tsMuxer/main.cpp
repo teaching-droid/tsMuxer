@@ -2807,6 +2807,13 @@ static bool imageCopyStopped()
     return true;
 }
 
+// One "NN.N% complete" line of the copy of --bdmv-to-iso, over the one before on a terminal as the mux writes them
+static void printCopyProgress(const int tenths)
+{
+    progressLineBack();
+    cout << tenths / 10 << '.' << tenths % 10 << "% complete" << std::endl;
+}
+
 static bool writeSsifGroup(IsoWriter* iso, const string& srcRoot, const BdSsifGroup& g, vector<uint8_t>& buf,
                            int64_t& written, const int64_t total, int& lastTenths, int64_t& dataStartLbn)
 {
@@ -2854,7 +2861,7 @@ static bool writeSsifGroup(IsoWriter* iso, const string& srcRoot, const BdSsifGr
                 if (tenths != lastTenths)
                 {
                     lastTenths = tenths;
-                    cout << tenths / 10 << '.' << tenths % 10 << "% complete" << std::endl;
+                    printCopyProgress(tenths);
                 }
             }
         }
@@ -3026,7 +3033,11 @@ static void markOutputInPlace();
 // "100.0% complete" was printed when the sources were read, and a job that then failed, a track found empty, an image
 // too big for the disc, had shown it before its error. The progress lines stop at 99.9 percent, and this is printed
 // once every final check has passed, right before the job says it has succeeded. A job that fails never shows it.
-static void reportJobComplete() { cout << "100.0% complete" << std::endl; }
+static void reportJobComplete()
+{
+    progressLineBack();
+    cout << "100.0% complete" << std::endl;
+}
 
 // The folder in which a run of --inner-only whose image did not fit the disc keeps its disc: <name>.tsmuxer-inner
 // beside the image <name>.iso (see keepInnerDisc)
@@ -4229,6 +4240,8 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
         CopyStopWatch& operator=(const CopyStopWatch&) = delete;
     };
     auto copyStopWatch = std::make_unique<CopyStopWatch>();
+    // the first progress line goes below whatever was printed before the copy, which need not have been an LTRACE
+    sLastMsg = true;
     for (auto& item : items)
     {
         // Layer-fit: start the file after the break instead of splitting it, when it fits there.
@@ -4289,7 +4302,7 @@ static int buildGuardedIso(const GuardedIsoOptions& opt, bool* sizeRefused)
                 if (tenths != lastTenths)
                 {
                     lastTenths = tenths;
-                    cout << tenths / 10 << '.' << tenths % 10 << "% complete" << std::endl;
+                    printCopyProgress(tenths);
                 }
             }
         }
