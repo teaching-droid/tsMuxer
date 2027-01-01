@@ -2418,6 +2418,19 @@
                </property>
               </widget>
              </item>
+             <item>
+              <widget class="QCheckBox" name="checkBoxCutAtKey">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+               <property name="toolTip">
+                <string>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</string>
+               </property>
+               <property name="text">
+                <string>Start every track at the key picture</string>
+               </property>
+              </widget>
+             </item>
             </layout>
            </item>
            <item>
@@ -3437,6 +3450,7 @@ p, li { white-space: pre-wrap; }
   <tabstop>comboBoxMeasure</tabstop>
   <tabstop>checkBoxCut</tabstop>
   <tabstop>checkBoxCutInside</tabstop>
+  <tabstop>checkBoxCutAtKey</tabstop>
   <tabstop>fontSettingsTableView</tabstop>
   <tabstop>fontButton</tabstop>
   <tabstop>colorButton</tabstop>

@@ -3480,6 +3480,16 @@ Mantener la imagen en torno a 66 GB (las dos primeras capas, seleccionables como
         <translation>Marcado, el vídeo de un corte contiene solo las imágenes que se muestran entre su inicio y su final, como en versiones anteriores: se pierden las imágenes desde el inicio hasta la siguiente imagen clave, y también las que se muestran justo antes del final. Sin marcar, el vídeo empieza en la imagen clave anterior al inicio y, en un disco Blu-ray o AVCHD, conserva además las imágenes que necesita el final. Un disco reproduce solo el corte; una salida TS, M2TS o Matroska muestra también las imágenes anteriores al inicio y termina como con la casilla marcada.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Empezar todas las pistas en la imagen clave</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Marcado, todas las pistas de un corte empiezan en una imagen clave del vídeo: el sonido y los subtítulos empiezan con la imagen. Es la imagen clave anterior al inicio o, con la casilla de arriba marcada, la primera posterior. Sin marcar, el sonido y los subtítulos empiezan en el inicio del corte, y la imagen hasta un grupo de imágenes antes o después.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Inicio</translation>

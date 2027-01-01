@@ -3480,6 +3480,16 @@ Build the ISO anyway?</source>
         <translation>כשמסומן, הווידאו של חיתוך מכיל רק את התמונות שמוצגות בין ההתחלה לסוף שלו, כמו בגרסאות קודמות: התמונות מההתחלה ועד תמונת המפתח הבאה הולכות לאיבוד, וכך גם אלה שמוצגות ממש לפני הסוף. כשלא מסומן, הווידאו מתחיל בתמונת המפתח שלפני ההתחלה, ובדיסק Blu-ray או AVCHD הוא שומר גם את התמונות שהסוף צריך. דיסק מנגן רק את החיתוך; פלט TS, M2TS או Matroska מציג גם את התמונות שלפני ההתחלה, ומסתיים כמו כשהתיבה מסומנת.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>התחל כל רצועה בתמונת המפתח</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>כשמסומן, כל רצועה של חיתוך מתחילה בתמונת מפתח של הווידאו: הקול והכתוביות מתחילים יחד עם התמונה. זו תמונת המפתח שלפני ההתחלה, או כשהתיבה שמעל מסומנת, הראשונה שאחריה. כשלא מסומן, הקול והכתוביות מתחילים בתחילת החיתוך, והתמונה עד קבוצת תמונות אחת לפניהם או אחריהם.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>הַתחָלָה</translation>

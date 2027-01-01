@@ -3480,6 +3480,16 @@ Build the ISO anyway?</source>
         <translation>勾选时，剪切的视频只包含在其起点与终点之间显示的画面，与早期版本相同：从起点到下一个关键帧之间的画面会丢失，终点前刚显示的画面也会丢失。不勾选时，视频从起点之前的关键帧开始；在 Blu-ray 或 AVCHD 光盘上，还会保留终点所需的画面。光盘只播放剪切范围；TS、M2TS 或 Matroska 输出还会显示起点之前的画面，其结尾与勾选此项时相同。</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>所有轨道从关键帧开始</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>勾选时，剪切的所有轨道都从视频的一个关键帧开始：声音和字幕与画面同时开始。该关键帧为起点之前的关键帧；若同时勾选上方的选项，则为起点之后的第一个关键帧。不勾选时，声音和字幕从剪切起点开始，画面则可能比它们早或晚最多一组画面。</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>开始</translation>

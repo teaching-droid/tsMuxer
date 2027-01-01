@@ -8,6 +8,7 @@
 #include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -886,7 +887,9 @@ void MuxerManager::checkIgTracks(const vector<StreamInfo>& ci) const
             THROW(ERR_USAGE, "A timeshift of " << si.m_timeShift / (INTERNAL_PTS_FREQ / 1000)
                                                << " ms puts the start of the IG track " << si.m_streamName
                                                << " before 0. Use one nearer to 0.")
-        if ((m_cutStart > 0 && first < m_cutStart) ||
+        // a cut at 0 (--cut-at-key, m_cutFromZero) keeps every track from 0. A --cut-at-key cut not moved yet (a demux
+        // checks its tracks first) is checked once it has been, in preinitMux.
+        if ((m_cutStart > 0 && !(m_cutAtKey && !m_cutKeySearched) && first < (m_cutFromZero ? 0 : m_cutStart)) ||
             (m_cutEnd > 0 && reader->getFileTimes().lastPresent + si.m_timeShift >= m_cutEnd))
             THROW(ERR_USAGE, "The cut would leave out a part of the IG track "
                                  << si.m_streamName << ". Leave out --cut-start and --cut-end, or the IG track.")
@@ -2166,7 +2169,7 @@ void MuxerManager::doMux(const string& outFileName, FileFactory* fileFactory)
                 anyAfterCutStart = true;
             // A video stream begins at its key picture at or before the cut (findCutKeyPictures), the rest at the cut
             const auto key = m_cutKeyFrom.find(avPacket.trackNo);
-            int64_t from = key != m_cutKeyFrom.end() ? key->second : m_cutStart;
+            int64_t from = key != m_cutKeyFrom.end() ? key->second : m_cutFromZero ? 0 : m_cutStart;
             // A Matroska file keeps its times in whole milliseconds, and the picture times are worked out from the
             // frame rate, so a key picture at 2043.708 ms is stored, listed and given as 2044 ms. A cut at that time
             // was taken to be after the picture, and the video began at the next key picture, 2 s later, with
@@ -2756,6 +2759,7 @@ void MuxerManager::warnUnknownMuxOpts(const string& opts)
                                                       "--chapters-file",
                                                       "--constant-iso-hdr",
                                                       "--custom-chapters",
+                                                      "--cut-at-key",
                                                       "--cut-end",
                                                       "--cut-pictures",
                                                       "--convert-audio",
@@ -2836,6 +2840,8 @@ void MuxerManager::parseMuxOpt(const string& opts)
         }
         else if (paramPair[0] == "--no-asyncio")
             setAsyncMode(false);
+        else if (paramPair[0] == "--cut-at-key")
+            m_cutAtKey = true;  // a cut moved to a key picture (moveCutStartToKeyPicture)
         else if (paramPair[0] == "--keep-editions")
         {
             m_keepEditions = true;
@@ -3102,33 +3108,11 @@ bool MuxerManager::isCutVideo(const BaseAbstractStreamReader* reader)
            dynamic_cast<const VideoCopyStreamReader*>(reader) != nullptr;
 }
 
-// ** --cut-pictures=cover: THE PICTURE OF A --cut-start BEGINS AT THE KEY PICTURE AT OR BEFORE THE CUT. ** A video that
-// is not encoded again can begin only at a key picture, and it began at the first one after the cut: the pictures
-// between the cut and that key picture were in no part of a film cut in two, up to a group of pictures, 0.44 s
-// on a DVD source. It now begins at the last key picture at or before the cut, so that every picture after the cut is
-// there; the sound and the subtitles still begin at the cut, and a disc playlist starts playing at the first picture
-// shown at or after it (TSMuxer::setCutPlayTimes), so a player does not show the pictures before it.
-//
-// That key picture is known only once a picture decoded after the cut has been read, and the muxer asks a reader for
-// what goes with a packet when it takes it, from the reader's state at that moment, so the packets cannot be held back
-// until then. The sources are read up to the cut by a pass of their own first, from the same meta file and with the
-// same settings, which gives the same times: each video's last key picture with a time at or before the cut. Should
-// the mux not meet a key picture at that time, it begins at the first one after it, as before at worst.
-void MuxerManager::findCutKeyPictures()
+// A pass of its own over the sources, before the mux (findCutKeyPictures, moveCutStartToKeyPicture), from the same
+// meta file and with the same settings, which gives the same times. Each packet goes to onPacket until it returns
+// false or the sources end. Returns why the sources could not be read, or nothing.
+std::string MuxerManager::readCutPass(const std::function<bool(const MediaPacket&)>& onPacket) const
 {
-    if (m_cutStart <= 0 || !m_cutCover || m_metaFileName.empty())
-        return;
-    const std::vector<StreamInfo>& main = m_metaDemuxer.getStreamInfo();
-    std::set<int> own;  // the videos that begin at a key picture of their own
-    for (const StreamInfo& si : main)
-        if (isCutVideo(si.m_streamReader) && m_cutLayers.count(si.m_streamReader->getStreamIndex()) == 0)
-            own.insert(si.m_streamReader->getStreamIndex());
-    if (own.empty())
-        return;
-    LTRACE(LT_INFO, 2,
-           "Looking for the key picture at or before --cut-start ("
-               << floatToTime(static_cast<double>(m_cutStart) / INTERNAL_PTS_FREQ) << ")...");
-
     // The pass says nothing: what its readers have to say, the mux says again
     struct NullBuffer final : std::streambuf
     {
@@ -3151,7 +3135,6 @@ void MuxerManager::findCutKeyPictures()
             traceWarnings::silent = wasSilent;
         }
     };
-    std::map<int, int64_t> found;
     std::string failure;
     {
         Silence silence;
@@ -3162,7 +3145,7 @@ void MuxerManager::findCutKeyPictures()
             pass.setQuiet(true);
             pass.openFile(m_metaFileName);
             std::vector<StreamInfo>& ci = pass.getCodecInfo();
-            if (ci.size() != main.size())
+            if (ci.size() != m_metaDemuxer.getStreamInfo().size())
                 throw std::runtime_error("the meta file gave other tracks");
             for (size_t i = 0; i < ci.size(); ++i)
             {
@@ -3174,36 +3157,15 @@ void MuxerManager::findCutKeyPictures()
                 else if (auto* ac3 = dynamic_cast<AC3StreamReader*>(ci[i].m_streamReader))
                     ac3->lookForTrueHD();
             }
-            // A picture decoded after the cut is shown after it as well, and so is every one after it
-            std::set<int> past;
-            std::set<int> reaches;  // the videos with a picture shown at or after the cut
             MediaPacket packet;
-            while (past.size() < own.size() && pass.readPacket(packet) != BufferedReader::DATA_EOF)
+            while (pass.readPacket(packet) != BufferedReader::DATA_EOF)
             {
                 // a stop request is acted on here too: the search reads a source as far as the cut, which can be an
                 // hour into it, and a request that came after a conversion (which watches for it) waited for that.
                 // It ends the search; the job ends after it (below, outside the catch of the search)
-                if (stopSignal() != 0)
+                if (stopSignal() != 0 || !onPacket(packet))
                     break;
-                if (own.count(packet.trackNo) == 0)
-                    continue;
-                // ** A KEY PICTURE ON THE CUT IS THE ONE THE PICTURE BEGINS WITH. ** The time of a picture is counted
-                // from the length of a frame, and where a file gives that length rounded (a Matroska file, in ns),
-                // the key picture at 4 s stands some billionths of a second after 4 s. A cut at 4 s then did not
-                // take it as "at or before the cut" and began with the key picture before it, seconds earlier. A key
-                // picture within one tick of the 90 kHz clock after the cut is on the cut.
-                if ((packet.packetFlags & MediaPacket::IS_IFRAME) &&
-                    packet.presentTime < m_cutStart + INT_FREQ_TO_TS_FREQ)
-                    found[packet.trackNo] = packet.presentTime;
-                if (packet.presentTime >= m_cutStart)
-                    reaches.insert(packet.trackNo);
-                if (packet.decodeTime > m_cutStart)
-                    past.insert(packet.trackNo);
             }
-            // A video that ends before the cut keeps the rule of inside: it gives nothing, and a cut at or past the
-            // end of the sources is refused as before, with the output that was there kept
-            for (auto it = found.begin(); it != found.end();)
-                it = reaches.count(it->first) != 0 ? std::next(it) : found.erase(it);
         }
         catch (const std::exception& e)
         {
@@ -3217,6 +3179,181 @@ void MuxerManager::findCutKeyPictures()
     // the search was ended by a stop request (above): the job ends here, the readers of the search closed
     if (stopSignal() != 0)
         THROW(ERR_COMMON, "The job was stopped by " << stopSignalName(stopSignal()) << " before it was finished.")
+    return failure;
+}
+
+// ** --cut-at-key: EVERY STREAM BEGINS AT A KEY PICTURE. ** A video that is not encoded again can only begin at a key
+// picture, so, without this option, the picture begins before the sound with cover, and after it with inside, by up to
+// a group of pictures, often several seconds. --cut-at-key moves --cut-start to the time of the main video's key
+// picture that cover begins at, the last one at or before it, or, with inside, to the first one at or after it. It does
+// so once the meta file is read and before anything takes the cut (the chapters, the disc playlist, the size estimate),
+// so the cut is then as if --cut-start had been that time: the picture, the sound and the subtitles all begin there,
+// and the cover pass is not needed (findCutKeyPictures).
+void MuxerManager::moveCutStartToKeyPicture()
+{
+    if (!m_cutAtKey || m_cutMoved)
+        return;
+    m_cutKeySearched = true;
+    if (m_cutStart <= 0)
+    {
+        LTRACE(LT_WARN, 2, "Warning: --cut-at-key does nothing without --cut-start.");
+        return;
+    }
+    // The main video only: its readers have read nothing yet, so a Dolby Vision enhancement layer is not known for
+    // one, and the layers are found again once they have (findCutLayers in doMux)
+    findCutLayers(m_metaDemuxer.getStreamInfo());
+    const int mainVideo = m_cutMainVideo;
+    m_cutLayersKnown = false;
+    m_cutLayers.clear();
+    m_cutMainVideo = -1;
+    if (mainVideo < 0)
+        return;  // no video to wait for: the cut is where it was asked
+    if (!m_discovered)
+        m_discoveryData = m_metaDemuxer.discoverStreams();
+    m_discovered = true;
+    const bool before = m_cutCover;
+    LTRACE(LT_INFO, 2,
+           "Looking for the key picture at or " << (before ? "before" : "after") << " --cut-start ("
+                                                << floatToTime(static_cast<double>(m_cutStart) / INTERNAL_PTS_FREQ)
+                                                << ")...");
+    // A picture less than half a millisecond from the cut is at it, as in the mux: a Matroska file keeps its times in
+    // whole milliseconds (see doMux)
+    constexpr int64_t near = INTERNAL_PTS_FREQ / 2000;
+    int64_t key = 0;
+    bool found = false;
+    bool reaches = false;  // before: the video has a picture shown at or after the cut
+    const std::string failure = readCutPass(
+        [&](const MediaPacket& packet)
+        {
+            if (packet.trackNo != mainVideo)
+                return true;
+            const bool isKey = (packet.packetFlags & MediaPacket::IS_IFRAME) != 0;
+            if (!before)
+            {
+                if (!isKey || packet.presentTime < m_cutStart - near)
+                    return true;
+                key = packet.presentTime;
+                found = true;
+                return false;
+            }
+            if (isKey && packet.presentTime <= m_cutStart + near)
+            {
+                key = packet.presentTime;
+                found = true;
+            }
+            if (packet.presentTime >= m_cutStart - near)
+                reaches = true;
+            // A picture decoded after the cut is shown after it as well, and so is every one after it
+            return packet.decodeTime <= m_cutStart + near;
+        });
+    m_cutPassFailed = !failure.empty();  // the start falls back to inside, with its messages
+    if (!failure.empty())
+    {
+        LTRACE(LT_WARN, 2,
+               "Warning: the key picture " << (before ? "before" : "after") << " --cut-start could not be found ("
+                                           << failure
+                                           << "). The picture begins at the first key picture after the cut, the "
+                                              "sound and subtitles at the cut.");
+        return;
+    }
+    // No key picture after the cut, or a video that ends before it: the mux says so, as with inside. A cover video
+    // with no key picture at or before the cut keeps the cover pass (findCutKeyPictures). One that ends before the cut
+    // does not: that pass would read the sources to their end again and find the same.
+    m_cutPastMainVideo = before && !reaches;
+    if (!found || m_cutPastMainVideo)
+        return;
+    m_cutMoved = true;
+    // ** A KEY PICTURE AT 0 IS CUT AT AS WELL. ** The time of a source is counted from its first key picture, so a
+    // recording that begins inside a group of pictures has its sound before 0, up to a group of pictures, which would
+    // begin before the picture. A cut at 0 is a cut at 1 tick that keeps every track from 0 (doMux), as a cut at 1 tick
+    // alone would drop a sound frame at 0. A key picture before 0 (a video moved earlier by a timeshift) cannot be cut
+    // at: nothing is cut at the start, and that is said.
+    if (key < -near)
+    {
+        LTRACE(LT_WARN, 2,
+               "Warning: with --cut-at-key, the cut begins at the key picture at or before --cut-start, which is "
+                   << llround(static_cast<double>(-key) * 1000.0 / INTERNAL_PTS_FREQ)
+                   << " ms before the start of the sources, where nothing can be cut: the start is not cut, and the "
+                      "picture can begin before the sound and subtitles.");
+        m_cutStart = 0;
+        return;
+    }
+    const int64_t ms = llround(static_cast<double>(key - m_cutStart) * 1000.0 / INTERNAL_PTS_FREQ);
+    if (ms != 0)
+        LTRACE(LT_INFO, 2,
+               "The picture, sound and subtitles begin at the key picture at "
+                   << floatToTime(static_cast<double>((std::max)(key, int64_t{0})) / INTERNAL_PTS_FREQ) << ", "
+                   << std::llabs(ms) << " ms " << (ms > 0 ? "after" : "before") << " --cut-start.");
+    if (key <= near)
+    {
+        m_cutStart = 1;
+        m_cutFromZero = true;
+    }
+    else
+        m_cutStart = key;
+    if (m_cutEnd > 0 && m_cutEnd <= m_cutStart)
+        THROW(ERR_USAGE, "Nothing to mux: with --cut-at-key, the cut begins at the key picture "
+                             << (before ? "at or before" : "at or after") << " --cut-start, at "
+                             << floatToTime(static_cast<double>(m_cutStart) / INTERNAL_PTS_FREQ)
+                             << ", which is not before --cut-end ("
+                             << floatToTime(static_cast<double>(m_cutEnd) / INTERNAL_PTS_FREQ) << ").")
+}
+
+// ** --cut-pictures=cover: THE PICTURE OF A --cut-start BEGINS AT THE KEY PICTURE AT OR BEFORE THE CUT. ** A video that
+// is not encoded again can begin only at a key picture, and it began at the first one after the cut: the pictures
+// between the cut and that key picture were in no part of a film cut in two, up to a group of pictures, 0.44 s
+// on a DVD source. It now begins at the last key picture at or before the cut, so that every picture after the cut is
+// there; the sound and the subtitles still begin at the cut, and a disc playlist starts playing at the first picture
+// shown at or after it (TSMuxer::setCutPlayTimes), so a player does not show the pictures before it.
+//
+// That key picture is known only once a picture decoded after the cut has been read, and the muxer asks a reader for
+// what goes with a packet when it takes it, from the reader's state at that moment, so the packets cannot be held back
+// until then. The sources are read up to the cut by a pass of their own first, from the same meta file and with the
+// same settings, which gives the same times: each video's last key picture with a time at or before the cut. Should
+// the mux not meet a key picture at that time, it begins at the first one after it, as before at worst.
+void MuxerManager::findCutKeyPictures()
+{
+    // --cut-at-key whose pass failed: this one would fail as well, and say so a second time
+    if (m_cutStart <= 0 || !m_cutCover || m_cutMoved || (m_cutAtKey && m_cutPassFailed) || m_cutPastMainVideo ||
+        m_metaFileName.empty())
+        return;
+    const std::vector<StreamInfo>& main = m_metaDemuxer.getStreamInfo();
+    std::set<int> own;  // the videos that begin at a key picture of their own
+    for (const StreamInfo& si : main)
+        if (isCutVideo(si.m_streamReader) && m_cutLayers.count(si.m_streamReader->getStreamIndex()) == 0)
+            own.insert(si.m_streamReader->getStreamIndex());
+    if (own.empty())
+        return;
+    LTRACE(LT_INFO, 2,
+           "Looking for the key picture at or before --cut-start ("
+               << floatToTime(static_cast<double>(m_cutStart) / INTERNAL_PTS_FREQ) << ")...");
+
+    std::map<int, int64_t> found;
+    // A picture decoded after the cut is shown after it as well, and so is every one after it
+    std::set<int> past;
+    std::set<int> reaches;  // the videos with a picture shown at or after the cut
+    const std::string failure = readCutPass(
+        [&](const MediaPacket& packet)
+        {
+            if (own.count(packet.trackNo) == 0)
+                return true;
+            // ** A KEY PICTURE ON THE CUT IS THE ONE THE PICTURE BEGINS WITH. ** The time of a picture is counted
+            // from the length of a frame, and where a file gives that length rounded (a Matroska file, in ns),
+            // the key picture at 4 s stands some billionths of a second after 4 s. A cut at 4 s then did not
+            // take it as "at or before the cut" and began with the key picture before it, seconds earlier. A key
+            // picture within one tick of the 90 kHz clock after the cut is on the cut.
+            if ((packet.packetFlags & MediaPacket::IS_IFRAME) && packet.presentTime < m_cutStart + INT_FREQ_TO_TS_FREQ)
+                found[packet.trackNo] = packet.presentTime;
+            if (packet.presentTime >= m_cutStart)
+                reaches.insert(packet.trackNo);
+            if (packet.decodeTime > m_cutStart)
+                past.insert(packet.trackNo);
+            return past.size() < own.size();
+        });
+    // A video that ends before the cut keeps the rule of inside: it gives nothing, and a cut at or past the end of the
+    // sources is refused as before, with the output that was there kept
+    for (auto it = found.begin(); it != found.end();)
+        it = reaches.count(it->first) != 0 ? std::next(it) : found.erase(it);
     m_cutPassFailed = !failure.empty();
     if (!failure.empty())
     {

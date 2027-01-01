@@ -3372,6 +3372,16 @@
         <translation>Marcado, o vídeo de um corte contém apenas as imagens mostradas entre o seu início e o seu fim, como nas versões anteriores: as imagens do início até a próxima imagem-chave são perdidas, assim como as mostradas logo antes do fim. Desmarcado, o vídeo começa na imagem-chave antes do início e, em um disco Blu-ray ou AVCHD, também mantém as imagens de que o fim precisa. Um disco reproduz apenas o corte; uma saída TS, M2TS ou Matroska também mostra as imagens antes do início e termina como com a caixa marcada.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Começar todas as faixas na imagem-chave</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Marcado, todas as faixas de um corte começam em uma imagem-chave do vídeo: o som e as legendas começam com a imagem. É a imagem-chave antes do início ou, com a caixa acima marcada, a primeira depois dele. Desmarcado, o som e as legendas começam no início do corte, e a imagem até um grupo de imagens antes ou depois deles.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Início</translation>

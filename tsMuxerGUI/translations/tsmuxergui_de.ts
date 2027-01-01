@@ -3480,6 +3480,16 @@ ISO trotzdem erstellen?</translation>
         <translation>Angehakt enthält das Video eines Schnitts nur die Bilder, die zwischen seinem Anfang und seinem Ende gezeigt werden, wie in früheren Versionen: Die Bilder vom Anfang bis zum nächsten Schlüsselbild gehen verloren, ebenso die kurz vor dem Ende gezeigten. Nicht angehakt beginnt das Video beim Schlüsselbild vor dem Anfang, und auf einer Blu-ray- oder AVCHD-Disc behält es auch die Bilder, die das Ende braucht. Eine Disc spielt nur den Schnitt ab; eine TS-, M2TS- oder Matroska-Ausgabe zeigt auch die Bilder vor dem Anfang und endet wie mit gesetztem Haken.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Jede Spur beim Schlüsselbild beginnen</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Angehakt beginnt jede Spur eines Schnitts bei einem Schlüsselbild des Videos: Ton und Untertitel beginnen mit dem Bild. Es ist das Schlüsselbild vor dem Anfang, oder mit dem Haken darüber das erste danach. Nicht angehakt beginnen Ton und Untertitel am Anfang des Schnitts, und das Bild bis zu einer Bildgruppe davor oder danach.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Start</translation>

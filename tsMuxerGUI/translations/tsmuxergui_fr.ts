@@ -3480,6 +3480,16 @@ Créer l'ISO malgré tout ?</translation>
         <translation>Coché, la vidéo d&apos;une coupe ne contient que les images affichées entre son début et sa fin, comme dans les versions précédentes : les images du début jusqu&apos;à l&apos;image clé suivante sont perdues, ainsi que celles affichées juste avant la fin. Décoché, la vidéo commence à l&apos;image clé qui précède le début et, sur un disque Blu-ray ou AVCHD, elle garde aussi les images dont la fin a besoin. Un disque ne lit que la coupe ; une sortie TS, M2TS ou Matroska montre aussi les images avant le début, et se termine comme avec la case cochée.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Commencer toutes les pistes à l&apos;image clé</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Coché, toutes les pistes d&apos;une coupe commencent à une image clé de la vidéo : le son et les sous-titres commencent avec l&apos;image. C&apos;est l&apos;image clé qui précède le début ou, avec la case du dessus cochée, la première qui le suit. Décoché, le son et les sous-titres commencent au début de la coupe, et l&apos;image jusqu&apos;à un groupe d&apos;images avant ou après eux.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Début</translation>

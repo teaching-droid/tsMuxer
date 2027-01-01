@@ -2269,6 +2269,13 @@ All parameters in this group start with two dashes:
                       picture, and those shown just before --cut-end, are in no
                       part. The sound and subtitles start and stop at the cut
                       either way.
+--cut-at-key          Start every track of a cut at a key picture of the main
+                      video: the picture, the sound and the subtitles all begin
+                      there. With --cut-pictures=cover, the key picture at or
+                      before --cut-start, so nothing inside the cut is lost;
+                      with --cut-pictures=inside, the first one at or after
+                      it. Without it, the sound and subtitles begin at
+                      --cut-start.
 --split-duration      Split the output into several files, with each of them being
                       <n> seconds long. A unit may follow: ms, s, min or h.
 --lang-codes=<form>   Which form a language READ from a source is reported in.
@@ -8906,6 +8913,9 @@ static int runTsMuxer(int argc, char** argv)
             if (muxerManager.getTrackCnt() == 0)
                 THROW(ERR_USAGE, "No tracks selected")
             reportOptionsIgnored(muxerManager, autoChapterLen, false, false, false, fileExt2);
+            if (g_scan)
+                refuseUnwritablePlace(outputGiven, true, muxerManager.splitWritesParts(true));
+            muxerManager.moveCutStartToKeyPicture();  // after the checks: it reads the sources up to the cut
             // Same list the Blu-ray path hands to createMPLSFile. checkBluRayMux() has already
             // parsed --custom-chapters out of the meta above, whatever the output format is.
             muxerManager.moveChaptersByCut(customChapterList, chapterInfo);
@@ -8915,8 +8925,6 @@ static int runTsMuxer(int argc, char** argv)
                 muxerManager.setChapterInfo(chapterInfo);
             muxerManager.setFinishingNote(
                 "Finishing the output: writing the index, closing the file and checking the tracks...");
-            if (g_scan)
-                refuseUnwritablePlace(outputGiven, true, muxerManager.splitWritesParts(true));
             FinishWatch finishWatch;  // (see FinishWatch)
             muxerManager.doMux(keepOld.forFile(dstFile, muxerManager.sourceSize(), muxerManager.splitWritesParts(true)),
                                nullptr);
@@ -8960,6 +8968,37 @@ static int runTsMuxer(int argc, char** argv)
                 discMeta = discMetaForMux(muxerManager);
             else
                 warnMetaDirIgnored(muxerManager);
+            // output path - is checked for invalid characters on our platform
+            string dstFile = unquoteStr(argv[2]);
+
+            if (!isValidFileName(dstFile))
+                throw UsageError(string("The output file name is empty or contains characters that "
+                                        "cannot be used: \"") +
+                                 dstFile + "\"");
+
+            refuseSourceAsOutput(muxerManager, outputGiven, discMeta);
+            refuseSaveSrtClash(muxerManager, outputGiven, keepOld);
+            const string outputRoot = dstFile;  // the image or the disc folder, before dstFile names its first clip
+            string innerImage;                  // --inner-only: the name step 2 writes the image to (KeepOldOutput)
+
+            // ** BEFORE THE DESTINATION IS CREATED, NOT AFTER. ** This stood below the block that
+            // creates the output image, so a meta that selects no tracks replaced an existing .iso
+            // with a stub and then refused. The capacity guard just below already had this right.
+            if (muxerManager.getTrackCnt() == 0)
+                THROW(ERR_USAGE, "No tracks selected")
+            // Refused when the muxer was set up, which an ISO image of the same name did not survive
+            if (muxerManager.keepEditions())
+                THROW(ERR_USAGE, "--keep-editions applies to a Matroska output (.mkv) only.")
+            const bool innerIso = innerOnlyIsoAsked(muxerManager, dt, dstFile);
+            // --inner-only makes the image in two steps, the second from the files the first wrote: a run that writes
+            // nothing has none to lay out
+            if (innerIso && g_scan)
+                THROW(ERR_USAGE,
+                      "--scan does not lay out an image of --inner-only, which is made from a disc folder "
+                      "written first. Scan the job without --inner-only for the size of the disc.")
+            // --cut-at-key reads the sources up to the cut, so after the checks above, and before the chapters,
+            // the disc's marks and the size estimate take the cut
+            muxerManager.moveCutStartToKeyPicture();
             // The Matroska branch above hands this list over because Matroska WRITES chapters. A
             // transport stream has nowhere to put them, so this branch never did, and the disc
             // path passes the same list separately to createMPLSFile.
@@ -9001,35 +9040,6 @@ static int runTsMuxer(int argc, char** argv)
                            "Warning: the mux has 3D (MVC) video and HEVC video. HEVC needs a UHD disc, and a UHD "
                            "disc cannot carry 3D, so players show this disc in 2D.");
             }
-
-            // output path - is checked for invalid characters on our platform
-            string dstFile = unquoteStr(argv[2]);
-
-            if (!isValidFileName(dstFile))
-                throw UsageError(string("The output file name is empty or contains characters that "
-                                        "cannot be used: \"") +
-                                 dstFile + "\"");
-
-            refuseSourceAsOutput(muxerManager, outputGiven, discMeta);
-            refuseSaveSrtClash(muxerManager, outputGiven, keepOld);
-            const string outputRoot = dstFile;  // the image or the disc folder, before dstFile names its first clip
-            string innerImage;                  // --inner-only: the name step 2 writes the image to (KeepOldOutput)
-
-            // ** BEFORE THE DESTINATION IS CREATED, NOT AFTER. ** This stood below the block that
-            // creates the output image, so a meta that selects no tracks replaced an existing .iso
-            // with a stub and then refused. The capacity guard just below already had this right.
-            if (muxerManager.getTrackCnt() == 0)
-                THROW(ERR_USAGE, "No tracks selected")
-            // Refused when the muxer was set up, which an ISO image of the same name did not survive
-            if (muxerManager.keepEditions())
-                THROW(ERR_USAGE, "--keep-editions applies to a Matroska output (.mkv) only.")
-            const bool innerIso = innerOnlyIsoAsked(muxerManager, dt, dstFile);
-            // --inner-only makes the image in two steps, the second from the files the first wrote: a run that writes
-            // nothing has none to lay out
-            if (innerIso && g_scan)
-                THROW(ERR_USAGE,
-                      "--scan does not lay out an image of --inner-only, which is made from a disc folder "
-                      "written first. Scan the job without --inner-only for the size of the disc.")
 
             if (dt != DiskType::NONE)
             {
@@ -9378,6 +9388,7 @@ static int runTsMuxer(int argc, char** argv)
             sMuxer.setDemuxFolder(outputGiven);
             if (g_scan)
                 refuseUnwritablePlace(outputGiven, false);
+            sMuxer.moveCutStartToKeyPicture();  // after the checks: it reads the sources up to the cut
             const std::string demuxDir = keepOld.forDemuxFolder(dstFile, sMuxer.sourceSize());
             createDir(demuxDir, true);
             sMuxer.setFinishingNote("Finishing the demux: closing the track files and checking the tracks...");

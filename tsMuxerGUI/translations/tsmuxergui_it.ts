@@ -3372,6 +3372,16 @@
         <translation>Se spuntato, il video di un taglio contiene solo le immagini mostrate tra il suo inizio e la sua fine, come facevano le versioni precedenti: si perdono le immagini dall&apos;inizio fino all&apos;immagine chiave successiva e quelle mostrate subito prima della fine. Se non spuntato, il video inizia dall&apos;immagine chiave prima dell&apos;inizio e, su un disco Blu-ray o AVCHD, conserva anche le immagini necessarie alla fine. Un disco riproduce solo il taglio; un&apos;uscita TS, M2TS o Matroska mostra anche le immagini prima dell&apos;inizio, e termina come con la casella spuntata.</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>Inizia ogni traccia dall&apos;immagine chiave</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>Se spuntato, ogni traccia di un taglio inizia da un&apos;immagine chiave del video: l&apos;audio e i sottotitoli iniziano con l&apos;immagine. È l&apos;immagine chiave prima dell&apos;inizio o, con la casella sopra spuntata, la prima dopo. Se non spuntato, l&apos;audio e i sottotitoli iniziano all&apos;inizio del taglio, e l&apos;immagine fino a un gruppo di immagini prima o dopo.</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>Inizio</translation>

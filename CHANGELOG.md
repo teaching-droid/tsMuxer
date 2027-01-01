@@ -1,3 +1,9 @@
+## Unreleased
+
+### Command line
+
+* **--cut-at-key starts every track of a cut at a key picture.** A video that is not encoded again can only begin at a key picture, so, since 2.19.0, the picture of a cut and its sound began apart, by up to a group of pictures, often several seconds. Up to 2.18.0, every track began at the cut, but the video with pictures that cannot be decoded up to its next key picture. `--cut-at-key` moves the start of the cut to a key picture of the main video, and the picture, the sound and the subtitles all begin there: with `--cut-pictures=cover`, the default, the key picture at or before `--cut-start`, which keeps everything inside the cut, and with `inside`, the first one at or after it. The chapters and a disc playlist follow the new start. In the window, it is the box "Start every track at the key picture" beside the cut times.
+
 ## tsMuxeR 4.1.0-rc1
 
 ### Blu-ray and DVD

@@ -3372,6 +3372,16 @@
         <translation>勾選時，剪輯的視訊只包含其開始與結束之間顯示的畫面，與舊版相同: 從開始到下一個關鍵畫面之間的畫面會遺失，結束前顯示的畫面也一樣。未勾選時，視訊從開始之前的關鍵畫面起始，在 Blu-ray 或 AVCHD 光碟上還會保留結束所需的畫面。光碟只播放剪輯範圍；TS、M2TS 或 Matroska 輸出也會顯示開始之前的畫面，結束方式則與勾選方塊時相同。</translation>
     </message>
     <message>
+        <location filename="../tsmuxerwindow.ui" line="2430"/>
+        <source>Start every track at the key picture</source>
+        <translation>所有軌道從關鍵畫面開始</translation>
+    </message>
+    <message>
+        <location filename="../tsmuxerwindow.ui" line="2427"/>
+        <source>Ticked, every track of a cut begins at a key picture of the video: the sound and subtitles begin with the picture. It is the key picture before the start; with the box above ticked, the first one after it. Unticked, the sound and subtitles begin at the start of the cut, and the picture up to one group of pictures before or after them.</source>
+        <translation>勾選時，剪輯的所有軌道都從視訊的一個關鍵畫面開始: 聲音和字幕與畫面同時開始。該關鍵畫面為開始之前的關鍵畫面；若同時勾選上方方塊，則為開始之後的第一個關鍵畫面。未勾選時，聲音和字幕從剪輯開始處開始，畫面則可能比它們早或晚最多一組畫面。</translation>
+    </message>
+    <message>
         <location filename="../tsmuxerwindow.ui" line="2343"/>
         <source>Start</source>
         <translation>開始</translation>
